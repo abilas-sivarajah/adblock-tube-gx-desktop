@@ -39,4 +39,14 @@ Sprung aus dem Fenster gerutscht war. Jetzt läuft der Zeitstempel in allen weit
 ohne Sprung weiter (auch über die Ersatz-Stücke), ein Stück behält seinen Zeitstempel. Getestet in
 `test/twitch-adblock.test.js` (Zeitstempel-Fälle).
 
+Dazu (ebenfalls 2026-12-02):
+- **Kurz warten statt doppelt:** Liegt jede werbefreie Quelle ein Stück hinter dem, was der Player schon
+  hat, bleibt seine Playlist einmal (`T.lagWait`, 1,5 s) unverändert – der Player hat noch Vorlauf, und
+  meist hat die Quelle bis zur nächsten Abfrage aufgeholt. Erst danach wird wie bisher trotzdem gewechselt.
+  Hat der Player gerade die Qualität gewechselt, bekommt er so lange die aktuelle Quelle ohne Werbung.
+  (`ctx.lagSince`, `tl.texts`, Ereignis `lag-wait`)
+- **Qualitätswechsel direkt nach dem Quellwechsel:** Eine Playlist, die der Player seit dem Wechsel noch
+  nicht hatte (die andere Qualität), bekommt auch die Stücke der neuen Quelle vor dem Wechsel – vorher
+  begann sie erst am Wechsel, und der Player übersprang die Lücke bis dorthin (~2 s).
+
 `test-e2e/twitch-ad-test.mjs` spielt Werbepausen im echten Programm durch (MPEG-TS- und fMP4-Kanäle).

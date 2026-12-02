@@ -19,19 +19,23 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
   tw.playlist = (session) => {
     const end = tw.head - (tw.lag[session] ?? 0);
     const ad = tw.ads.has(session);
+    // [adFrom]: Werbung erst ab diesem Stück (davor stehen noch Live-Stücke im Fenster, wie bei Twitch)
+    const adFrom = tw.adFrom ?? -Infinity;
     const tailLive = tw.tailLive.has(session);
     let b = `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${end - 5 + offsetOf(session)}\n`;
     if (ad || tailLive || tw.tagsOnly.has(session)) {
       b += `#EXT-X-DATERANGE:ID="stitched-ad-${tw.head}",CLASS="twitch-stitched-ad",START-DATE="${new Date(T0).toISOString()}",DURATION=${tw.adDuration.toFixed(1)},X-TV-TWITCH-AD-RADS-TOKEN="rads-tok-${tw.head}",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL",X-TV-TWITCH-AD-POD-POSITION="0",X-TV-TWITCH-AD-POD-LENGTH="1"\n`;
     }
     for (let n = end - 5; n < end; n++) {
-      const segAd = ad || (tailLive && n < end - 2);
+      const segAd = (ad && n >= adFrom) || (tailLive && n < end - 2);
       b += `#EXT-X-PROGRAM-DATE-TIME:${new Date(T0 + n * 2000).toISOString()}\n${segAd ? '#EXTINF:2.000,Amazon|1' : '#EXTINF:2.000,live'}\nhttps://video-edge.example/${session}/${n}.ts\n`;
     }
     return b;
   };
   const master = (session) => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=60.000\n' +
-    `https://video-weaver.example.hls.ttvnw.net/v1/playlist/${session}-720.m3u8\n`;
+    `https://video-weaver.example.hls.ttvnw.net/v1/playlist/${session}-720.m3u8\n` +
+    '#EXT-X-STREAM-INF:BANDWIDTH=1427999,RESOLUTION=852x480,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="480p30",FRAME-RATE=30.000\n' +
+    `https://video-weaver.example.hls.ttvnw.net/v1/playlist/${session}-480.m3u8\n`;
   const fakeFetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input.url;
     let body;
@@ -54,7 +58,7 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
         body = JSON.stringify({ data: { streamPlaybackAccessToken: { value: v.playerType, signature: 'sig', authorization: { isForbidden: false } } } });
       }
     } else if (url.includes('usher.ttvnw.net/')) body = master(new URL(url).searchParams.get('token'));
-    else if (url.includes('/v1/playlist/')) body = tw.playlist(url.split('/').pop().replace('-720.m3u8', ''));
+    else if (url.includes('/v1/playlist/')) body = tw.playlist(url.split('/').pop().replace(/-(720|480)\.m3u8$/, ''));
     else throw new Error('unerwartet: ' + url);
     return new Response(body, { status: 200 });
   };
@@ -69,7 +73,10 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
   const usher = 'https://usher.ttvnw.net/api/channel/hls/streamer.m3u8?token=native&sig=x&supported_codecs=avc1';
   const media = 'https://video-weaver.example.hls.ttvnw.net/v1/playlist/native-720.m3u8';
   tw.start = () => self.fetch(usher);
-  tw.refresh = async () => self.__abTwitchTest.parseMedia(await (await self.fetch(media)).text(), media);
+  tw.refresh = async (quality = 720) => {
+    const url = media.replace('-720.', `-${quality}.`);
+    return self.__abTwitchTest.parseMedia(await (await self.fetch(url)).text(), url);
+  };
   tw.testApi = self.__abTwitchTest;
   return tw;
 }
@@ -91,13 +98,17 @@ test('Zweite 360p-Brücke, wenn die erste auch Werbung hat', async () => {
   assert.ok(tw.events.some((e) => e.event === 'bridge' && e.on));
 });
 
-test('Brücke, die ein paar Sekunden zurückliegt, sofort statt schwarz', async () => {
-  const tw = fakeTwitch();
+test('Brücke, die ein paar Sekunden zurückliegt: kurz warten, dann sie statt schwarz', async () => {
+  const tw = fakeTwitch({ timing: { lagWait: 40 } });
   await tw.start();
-  await tw.refresh();
+  const before = await tw.refresh();
   for (const s of ['native', ...ALL_HQ, 'picture-by-picture']) tw.ads.add(s);
   tw.lag.autoplay = 3; // 6 s hinter dem, was der Player schon hat
   tw.head++;
+  const w = await tw.refresh();
+  assert.deepEqual(w.segs.map((s) => s.uri), before.segs.map((s) => s.uri), 'erst einmal nichts Neues (der Player hat noch Vorlauf)');
+  assert.ok(tw.events.some((e) => e.event === 'lag-wait'));
+  await new Promise((r) => setTimeout(r, 50));
   const p = await tw.refresh();
   assert.equal(holds(p), 0, 'kein schwarzes Bild');
   assert.match(last(p).uri, /\/autoplay\//);
@@ -344,7 +355,7 @@ function assertSmoothTime(p, seen, what) {
 }
 
 test('Brücke liegt ein paar Sekunden zurück: die Zeitstempel laufen trotzdem ohne Sprung weiter', async () => {
-  const tw = fakeTwitch();
+  const tw = fakeTwitch({ timing: { lagWait: 0 } });
   await tw.start();
   const seen = new Map();
   assertSmoothTime(await tw.refresh(), seen, 'vorher');
@@ -385,4 +396,68 @@ test('Schwarzes Ersatzbild: die Zeitstempel laufen durch, danach geht es live oh
     assertSmoothTime(p, seen, 'nach der Werbung');
   }
   assert.match(last(await tw.refresh()).uri, /\/native\//, 'live auf der eigenen Sitzung');
+});
+
+test('Brücke nur ein Stück zurück: einmal warten, dann weiter ohne Wiederholung', async () => {
+  const tw = fakeTwitch();
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of ['native', ...ALL_HQ, 'picture-by-picture']) tw.ads.add(s);
+  tw.lag.autoplay = 1;
+  tw.head++;
+  const w = await tw.refresh();
+  assert.match(last(w).uri, /\/native\/49\.ts$/, 'der Player behält, was er hat');
+  assert.equal(holds(w), 0);
+  tw.head++;
+  const p = await tw.refresh();
+  assert.match(last(p).uri, /\/autoplay\/50\.ts$/, 'die Brücke hat aufgeholt');
+  assertSmoothTime(p, seen, 'Wechsel');
+  const content = Array.from(p.segs, (s) => Number(/\/(\d+)\.ts$/.exec(s.uri)[1]));
+  assert.deepEqual(content, [...content].sort((a, b) => a - b), 'kein Stück doppelt');
+  assert.equal(new Set(content).size, content.length, 'kein Stück doppelt');
+});
+
+test('Qualitätswechsel gleich nach dem Wechsel der Quelle: die neue Qualität hat auch die Sekunden davor', async () => {
+  const tw = fakeTwitch();
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of ['native', ...ALL_HQ, 'picture-by-picture']) tw.ads.add(s);
+  tw.head++;
+  const p = await tw.refresh();
+  assert.match(last(p).uri, /\/autoplay\//);
+  assertSmoothTime(p, seen, 'Wechsel auf die Brücke');
+  const switchAt = p.segs.find((s) => s.disc);
+  assert.ok(switchAt, 'Wechsel hinter einer Unterbrechung');
+  const q = await tw.refresh(480);
+  assert.ok(q.segs[0].pdt < switchAt.pdt, 'die 480p-Playlist beginnt vor dem Wechsel');
+  assert.equal(last(q).seq, last(p).seq);
+  assertSmoothTime(q, seen, '480p');
+  tw.head++;
+  assertSmoothTime(await tw.refresh(480), seen, '480p weiter');
+});
+
+
+test('Qualitätswechsel, während die Brücke ein Stück zurückliegt: auch die neue Qualität wartet kurz', async () => {
+  const tw = fakeTwitch();
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of ['native', ...ALL_HQ, 'picture-by-picture']) tw.ads.add(s);
+  tw.lag.autoplay = 1;
+  tw.adFrom = 50;
+  tw.head++;
+  const w = await tw.refresh(480); // erste Abfrage dieser Qualität
+  assert.ok(tw.events.some((e) => e.event === 'lag-wait'), 'wartet statt sofort umzuschalten');
+  assert.equal(holds(w), 0);
+  assert.ok(!w.segs.some((s) => s.ad), 'ohne Werbung');
+  assert.match(last(w).uri, /\/native\/49\.ts$/, 'nur was der Player schon hat');
+  assertSmoothTime(w, seen, '480p beim Warten');
+  tw.head++;
+  const p = await tw.refresh(480);
+  assert.match(last(p).uri, /\/autoplay\/50\.ts$/, 'die Brücke hat aufgeholt');
+  const content = Array.from(p.segs, (s) => Number(/\/(\d+)\.ts$/.exec(s.uri)[1]));
+  assert.equal(new Set(content).size, content.length, 'kein Stück doppelt');
+  assertSmoothTime(p, seen, '480p auf der Brücke');
 });

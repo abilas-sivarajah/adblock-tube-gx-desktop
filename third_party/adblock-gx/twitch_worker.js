@@ -59,6 +59,7 @@
         nativeClean: 3,       // own session ad-free for this many new playlists -> back to it
         nativeTail: 2,        // ... or this many live segments behind the ad, while the ad is still in the window
         bridgeWait: 2500,     // longest a player request waits for the 360p bridges (the first ad-free one wins)
+        lagWait: 1500,        // an ad-free source a few seconds behind: wait this long for it to catch up
         spoofWait: 1500       // longest a player request waits for the ad-spoofing report
     }, INIT.timing || {});
     const AD_TEXT = /stitched-ad|X-TV-TWITCH-AD|\/adsquared\/|SCTE35-OUT|EXT-X-CUE-OUT|CLASS="twitch-(?:stitched-)?ad(?:-|")|"MIDROLL"/i;
@@ -573,7 +574,7 @@
     function newTimeline(source) {
         return {source: source, switched: false, epoch: 0, offset: 0, dsShift: 0, boundary: -Infinity,
                 lastOut: -1, lastDs: 0, lastEnd: 0, lastHoldAt: 0, holdSeq: 0, hist: new Map(),
-                pdtShift: 0, outEnd: 0};
+                pdtShift: 0, outEnd: 0, texts: new Map()};
     }
 
     // The first segment of `segs` the player does not have yet (by time), or null if there is none.
@@ -671,6 +672,21 @@
                 if (e.ad || e.out !== (prev.length ? prev[0].out : cur[0].out) - 1) break;
                 prev.unshift(e);
             }
+            if (!prev.length && cur[0].out === tl.boundary && tl.lastOut >= 0) {
+                // a playlist the player has not had since the switch (the other quality): it gets the
+                // new source's segments before the switch as well, so the player finds the time it
+                // continues from (it used to skip ahead to the switch). Never a number it had before.
+                const had = hist.length ? hist[hist.length - 1].out : -Infinity;
+                const b = cur[0];
+                segs.forEach(function (s) {
+                    const out = s.seq + tl.offset;
+                    if (out >= tl.boundary || out <= had || s.ad || s.ds + tl.dsShift !== b.ds) return;
+                    prev.push({out: out, ds: b.ds - 1, disc: false, map: s.map, key: s.key, seq: s.seq,
+                               tags: strip ? s.tags.filter(function (l) { return !isAdLine(l); }) : s.tags,
+                               uri: s.uri, dur: s.dur, pdt: s.pdt, ad: false, epoch: tl.epoch - 0.5,
+                               opdt: s.pdt !== null ? s.pdt + tl.pdtShift : null});
+                });
+            }
             const room = Math.max(src.segs.length, 4) - cur.length;
             entries = (room > 0 ? prev.slice(-room) : []).concat(cur);
         }
@@ -681,11 +697,13 @@
             tl.lastOut = last.out;
             tl.lastDs = last.ds;
             if (last.opdt !== null) tl.outEnd = last.opdt + last.dur * 1000;
+            ctx.lagSince = 0;
         }
         if (last.pdt !== null) tl.lastEnd = Math.max(tl.lastEnd, last.pdt + last.dur * 1000);
-        if (verbatim) return verbatim;
         const header = strip ? src.header.filter(function (l) { return !isAdLine(l); }) : src.header;
-        return render(header, entries, cur.length && !strip ? src.tail : []);
+        const text = verbatim || render(header, entries, cur.length && !strip ? src.tail : []);
+        tl.texts.set(url, {text: text, at: Date.now()});
+        return text;
     }
 
     // Black, silent segments instead of the ad - as many as real time has passed, so the player's
@@ -717,10 +735,13 @@
         tl.switched = true;
         if (last.pdt !== null) tl.lastEnd = Math.max(tl.lastEnd, last.pdt + last.dur * 1000);
         tl.hist.set(url, entries);
+        ctx.lagSince = 0;
         const td = Math.max(2, Math.ceil(parseFloat((src.header.find(function (l) {
             return l.startsWith('#EXT-X-TARGETDURATION:');
         }) || ':2').split(':')[1]) || 2));
-        return render(['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:' + td, '#EXT-X-MEDIA-SEQUENCE:'], entries, []);
+        const text = render(['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:' + td, '#EXT-X-MEDIA-SEQUENCE:'], entries, []);
+        tl.texts.set(url, {text: text, at: Date.now()});
+        return text;
     }
 
     // The hold segment with its timestamps moved on by n * 1.024 s (90 kHz clock, 33 bits).
@@ -1153,8 +1174,25 @@
             const out = use(picks[i], false);  // null: nothing newer than what the player has yet
             if (out) return out;
         }
-        // ad-free but a few seconds behind: switch right away anyway - a few seconds twice beats
-        // the whole ad break in black (it used to wait up to 6 s on the hold)
+        // ad-free but a few seconds behind: the player still has a few seconds in its buffer, so its
+        // playlist stays as it is for one refresh (T.lagWait) - mostly the source has caught up by then
+        // and nothing comes twice. Then switch anyway - a few seconds twice beat the ad break in black.
+        if (picks.length && tl.source !== 'hold' && tl.lastOut >= 0 && T.lagWait > 0 &&
+            (!ctx.lagSince || Date.now() - ctx.lagSince < T.lagWait)) {
+            // the playlist the player has just had - or, for one it has not had lately (it changed the
+            // quality), the current source without its ads
+            const kept = tl.texts.get(url);
+            let keep = kept && Date.now() - kept.at < 4000 ? kept.text : null;
+            if (!keep) {
+                const own = tl.source === nid ? nat : cur && cur.id === tl.source ? cur.parsed : null;
+                keep = own ? serve(ctx, url, tl.source, own, {strip: true}) : null;
+            }
+            if (keep) {
+                if (!ctx.lagSince) ctx.lagSince = Date.now();
+                report('lag-wait', {type: picks[0].type});
+                return keep;
+            }
+        }
         for (let i = 0; i < picks.length; i++) {
             const out = use(picks[i], true);
             if (out) return out;
