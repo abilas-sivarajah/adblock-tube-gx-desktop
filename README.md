@@ -1,6 +1,6 @@
 # 🖥️ GX Tube Desktop – YouTube und Twitch ohne Werbung, gesteuert vom Handy
 
-Desktop-App für Windows, Linux und macOS: ein werbefreier YouTube-Player, den du mit der
+Desktop-App für Windows und Linux: ein werbefreier YouTube-Player, den du mit der
 [GX Tube Android-App](https://github.com/abilas-sivarajah/adblock-tube-gx) fernsteuerst –
 so wie die echte YouTube-App einen Fernseher oder die PlayStation steuert.
 Am Handy suchen, tippen, auf dem PC läuft's. Pause, Vorspulen, Lautstärke, Warteschlange: alles vom Sofa.
@@ -20,11 +20,9 @@ Live-Streams, VODs und Chat, die Werbung entfernt der Twitch-Werbeblocker aus
 |---|---|
 | **Windows** | `GXTube-Setup-….exe` (installiert und aktualisiert sich selbst) oder `GXTube-…-portable.exe` (ohne Installation) |
 | **Linux** | `GXTube-…-x86_64.AppImage` (ausführbar machen, aktualisiert sich selbst) oder `GXTube-…-amd64.deb` |
-| **macOS** | `GXTube-…-mac.dmg` |
 
 - **Windows:** SmartScreen meldet „Unbekannter Herausgeber“ → *Weitere Informationen* → *Trotzdem ausführen*.
   Beim ersten Start fragt die **Windows-Firewall** → Zugriff für **private Netzwerke erlauben**, sonst findet das Handy den PC nicht.
-- **macOS:** Die App ist nicht signiert → beim ersten Mal Rechtsklick → *Öffnen*.
 - **Linux (Ubuntu 24.04+):** Startet das AppImage nicht, mit `--no-sandbox` starten.
 
 Jeder Push auf `main` baut automatisch eine neue Version (GitHub Actions).
@@ -191,7 +189,7 @@ npm run smoke           # App starten und wie das Handy fernsteuern (Linux ohne 
 npm run test:account    # Code fürs Handy, Anmeldefenster und Laden mit Konto durchspielen (ohne echtes Konto)
 npm run test:channel    # Kanalseite, Abonnieren, Abo-Videos auf der Startseite
 npm run test:twitch-ads # Twitch-Werbepausen im echten Programm durchspielen (unsichtbar; MPEG-TS- und fMP4-Kanal)
-npm run dist:win        # Windows-Installer → dist/  (auch dist:linux, dist:mac)
+npm run dist:win        # Windows-Installer → dist/  (auch dist:linux)
 
 # Fehlersuche: Video wie vom Handy abspielen, abgelehnte Anfragen anzeigen
 npm run debug:play -- <Video-ID> [Sekunden]
