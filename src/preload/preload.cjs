@@ -100,6 +100,7 @@ contextBridge.exposeInMainWorld('gx', {
   onTwitchAccount: on('twitch:account'),
   onTwitchLogin: on('twitch:login'),
   onTwitchFollows: on('twitch:follows'),
+  onTwitchRaid: on('twitch:raid'),
 
   onLoading: on('player:loading'),
   onSource: on('player:source'),

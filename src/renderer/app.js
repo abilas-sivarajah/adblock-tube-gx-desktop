@@ -188,6 +188,7 @@ function bindEvents() {
     if (state.view === 'settings') renderSettings();
   });
   gx.onToast(toast);
+  gx.onTwitchRaid(onTwitchRaid);
   gx.onFullscreen((on) => {
     state.fullscreen = on;
     renderFullscreenButton();
@@ -2100,6 +2101,7 @@ async function renderSettings() {
   f.append(toggleRow('Chat gleich zeigen', 'Den Stream-Chat sofort neben Live-Streams öffnen. Sonst startet er ausgeblendet – einblenden mit „c“, dem Chat-Knopf oder vom Handy', 'twitchChatOpen'));
   f.append(toggleRow('Melden, wenn Favoriten live gehen', 'Benachrichtigung, sobald ein Kanal mit Stern einen Stream startet – solange GX Tube läuft (auch im Infobereich). Ein Klick darauf spielt den Stream ab', 'twitchNotify'));
   f.append(toggleRow('Auch für alle gefolgten Kanäle melden', 'Wie twitch.tv: bei jedem Kanal, dem du folgst (höchstens 5 Meldungen auf einmal)', 'twitchNotifyFollowed'));
+  f.append(toggleRow('Bei Raids mitgehen', 'Wie twitch.tv: Startet der Streamer einen Raid, geht es automatisch beim anderen Kanal weiter', 'twitchFollowRaids'));
   f.append(toggleRow('Letzte Chat-Nachrichten laden', 'Beim Öffnen die Nachrichten der letzten Minuten zeigen (über recent-messages.robotty.de)', 'twitchChatHistory'));
   f.append(toggleRow('Uhrzeit im Chat', 'Vor jeder Chat-Nachricht die Uhrzeit zeigen (bei vergangenen Streams die Stelle im Video)', 'twitchChatTimestamps'));
   const adRow = el('div', 'set-row');
@@ -2689,6 +2691,13 @@ function tickChatCooldown() {
   $('chatSend').hidden = left > 0;
   $('chatCooldown').textContent = `${left} s`;
   if (left > 0) chatCooldownTimer = setTimeout(tickChatCooldown, 250);
+}
+
+/** Raid des laufenden Kanals im Chat ankündigen (der Hauptprozess wechselt beim Start selbst). */
+function onTwitchRaid({ kind, raid, follow }) {
+  if (!chat || !chatLogin) return;
+  if (kind === 'cancel') chatInfo('Der Raid wurde abgebrochen.');
+  else if (kind === 'update') chatInfo(`🚀 Raid zu ${raid.name}${raid.viewers ? ` mit ${count(raid.viewers)} Zuschauern` : ''}${follow ? ' – gleich geht es dorthin weiter' : ''}.`);
 }
 
 function chatInfo(text) {

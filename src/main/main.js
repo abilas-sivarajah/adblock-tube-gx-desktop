@@ -12,6 +12,7 @@ import * as Account from './account.js';
 import * as TW from './twitch.js';
 import * as TwitchAccount from './twitch-account.js';
 import * as TwChat from './twitch-extras.js';
+import { RaidWatcher } from './twitch-raid.js';
 import { CastServer } from './cast-server.js';
 import { powerAction } from './power.js';
 import { Session } from './session.js';
@@ -50,6 +51,9 @@ let powerPending = false;
 // Zuletzt vom Player gemeldeter Zustand
 let playback = idleState();
 let loadToken = 0;
+// Raids des gerade laufenden Twitch-Kanals (wie twitch.tv: beim Raid geht es zum anderen Kanal mit)
+const raids = new RaidWatcher({ onRaid: (m) => onTwitchRaid(m) });
+let pendingRaid = null;
 let current = null; // { token, video, stream?, segments, sponsor, error?, startMs }
 // Bricht die Stream-Suche des vorigen Videos ab, sobald ein anderes gewählt wird
 let streamAbort = null;
@@ -239,6 +243,41 @@ function toast(text) {
   send('toast', text);
 }
 
+/** Auf Raids des Kanals hören – nur bei Live-Streams. */
+function watchRaids(video, info) {
+  const live = /^twitch:/.test(video.id) && info?.isLive;
+  if (!live || pendingRaid?.from !== video.id) pendingRaid = null;
+  raids.watch(live ? info.channelUserId : null);
+}
+
+/**
+ * Raid des gerade laufenden Kanals: ankündigen (Toast und Chat) und beim Start zum Ziel mitgehen –
+ * wie twitch.tv. Abschaltbar unter Einstellungen → Twitch ("Bei Raids mitgehen").
+ */
+function onTwitchRaid({ kind, raid }) {
+  const c = current;
+  if (!c || !/^twitch:/.test(c.video.id) || c.error) return;
+  const follow = store.settings.twitchFollowRaids !== false;
+  if (kind === 'cancel') {
+    if (pendingRaid) toast('Raid abgebrochen');
+    pendingRaid = null;
+    send('twitch:raid', { kind, raid: null, follow });
+    return;
+  }
+  if (!raid.login || raid.login === TW.parseId(c.video.id)?.login) return;
+  if (kind === 'update') {
+    if (pendingRaid?.id !== raid.id) toast(follow ? `Raid zu ${raid.name} – gleich geht es dorthin weiter` : `${c.video.channelName || 'Der Kanal'} raidet ${raid.name}`);
+    pendingRaid = { ...raid, from: c.video.id };
+    send('twitch:raid', { kind, raid, follow });
+    return;
+  }
+  pendingRaid = null;
+  send('twitch:raid', { kind, raid, follow });
+  if (!follow) return;
+  toast(`Raid: weiter zu ${raid.name}`);
+  session.play(sanitizeVideo({ id: TW.liveId(raid.login), title: `${raid.name} (Raid)`, channelName: raid.name, channelLogin: raid.login, thumbnail: raid.avatar, durationSec: -1, isLive: true }), {});
+}
+
 // ------------------------------------------------------------------ Tray
 
 function createTray() {
@@ -349,6 +388,7 @@ async function loadVideo({ video, startMs, exclude = [], fallback = false, notes
     if (previous?.details) send('player:details', { token, details: previous.details });
     return loadTwitch(token, video, resume, Boolean(previous));
   }
+  raids.watch(null);
 
   if (previous) {
     // Gleiches Video mit anderem Client: Bekanntes gleich wieder anzeigen
@@ -425,6 +465,7 @@ async function loadTwitch(token, video, resume, again) {
     current.details = { twitch: i };
     send('player:details', { token, details: current.details });
   }
+  watchRaids(video, info.status === 'fulfilled' ? info.value : null);
   const p = play.value;
   // Clips sind eine MP4-Datei mit Bild und Ton (ohne Werbung) – die spielt der Player direkt
   current.stream = p.clip
@@ -778,6 +819,8 @@ function updateCurrentVideo(video) {
 }
 
 function stopPlayback() {
+  raids.watch(null);
+  pendingRaid = null;
   saveProgress();
   loadToken++;
   streamAbort?.abort();

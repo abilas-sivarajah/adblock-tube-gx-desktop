@@ -90,6 +90,8 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   zeigt, seit wann der Stream läuft, Kategorie, Tags und den Kanal mit Folgen und Stern.
 - **Benachrichtigung, wenn ein Favorit live geht** (Kanäle mit Stern, abschaltbar unter Einstellungen → Twitch) –
   ein Klick spielt den Stream ab. Auf Wunsch auch für alle gefolgten Kanäle.
+- **Raids:** Startet der Streamer einen Raid, steht das im Chat, und beim Start geht es automatisch beim
+  anderen Kanal weiter – wie auf twitch.tv (abschaltbar unter Einstellungen → Twitch).
 - **Ohne Werbung:** Der Werbeblocker aus Adblock GX überspringt Werbepausen: Der Stream läuft über eine
   zweite, werbefreie Twitch-Sitzung weiter (sofort in 360p – zwei getrennte Sitzungen als Android- und
   iOS-App –, dann wieder in voller Qualität). Nur wenn Twitch überall Werbung zeigt, kommt für die Dauer

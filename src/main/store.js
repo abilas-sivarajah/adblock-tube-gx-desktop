@@ -30,6 +30,7 @@ export const DEFAULT_SETTINGS = {
   twitchChatOpen: false, // Chat neben Twitch-Live-Streams gleich zeigen (sonst ausgeblendet)
   twitchNotify: true, // Benachrichtigung, wenn ein Twitch-Favorit (Stern) live geht
   twitchNotifyFollowed: false, // ... auch für alle gefolgten Kanäle
+  twitchFollowRaids: true, // bei einem Raid des laufenden Kanals zum Ziel mitgehen (wie twitch.tv)
   twitchChatHistory: true, // beim Betreten die letzten Chat-Nachrichten laden (recent-messages.robotty.de)
   twitchChatTimestamps: false, // Uhrzeit vor Chat-Nachrichten
   remotePower: true, // Handy darf den PC neu starten und herunterfahren

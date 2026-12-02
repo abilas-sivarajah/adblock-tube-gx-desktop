@@ -1391,7 +1391,13 @@ function vttStamp(ms) {
 /** YouTubes XML-Untertitel (Format 3 bzw. das alte Format 1) als WebVTT. */
 export function timedTextToVtt(xml) {
   const attr = (attrs, name) => attrs.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1];
-  const clean = (s) => xmlText(String(s).replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')).trim();
+  // Im WebVTT-Text beginnt "<" ein Format-Tag – "a < b" verschwände sonst mitsamt dem Rest der Zeile
+  const clean = (s) =>
+    xmlText(String(s).replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''))
+      .trim()
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/-->/g, '--&gt;');
   const cues = [];
   for (const m of String(xml).matchAll(/<p\b([^>]*)>([\s\S]*?)<\/p>/g)) {
     const t = Number(attr(m[1], 't'));
@@ -1618,6 +1624,9 @@ export async function accountSubscriptions() {
 const feedCache = new Map(); // Kanal → { at, videos }
 const FEED_TTL_MS = 15 * 60 * 1000;
 
+// Kaputte Zeichennummern (&#99999999;) bleiben stehen, statt alles mit einem RangeError abzubrechen
+const codePoint = (n, raw) => (Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : raw);
+
 const xmlText = (s) =>
   String(s ?? '')
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
@@ -1625,8 +1634,8 @@ const xmlText = (s) =>
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (m, n) => codePoint(Number(n), m))
+    .replace(/&#x([0-9a-f]+);/gi, (m, n) => codePoint(parseInt(n, 16), m))
     .replace(/&amp;/g, '&');
 
 /** Einträge eines Kanal-Feeds (YouTube-RSS). */

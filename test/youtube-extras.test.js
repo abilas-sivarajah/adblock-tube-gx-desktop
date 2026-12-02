@@ -110,8 +110,13 @@ test('Untertitel-Spuren: absolute Adressen, automatisch erzeugte erkannt', () =>
 
 test('YouTube-XML-Untertitel werden zu WebVTT', () => {
   const xml = '<timedtext format="3"><body><p t="1500" d="2000">Hallo &amp; <s>Welt</s></p><p d="10" t="4000"></p><p t="3723000" d="1000">Ende</p></body></timedtext>';
-  assert.equal(timedTextToVtt(xml), 'WEBVTT\n\n00:00:01.500 --> 00:00:03.500\nHallo & Welt\n\n01:02:03.000 --> 01:02:04.000\nEnde\n');
+  assert.equal(timedTextToVtt(xml), 'WEBVTT\n\n00:00:01.500 --> 00:00:03.500\nHallo &amp; Welt\n\n01:02:03.000 --> 01:02:04.000\nEnde\n');
   assert.equal(timedTextToVtt('<transcript><text start="1.25" dur="2">Alt&#39;es Format</text></transcript>'), "WEBVTT\n\n00:00:01.250 --> 00:00:03.250\nAlt'es Format\n");
+  // "<" und "-->" im Text dürfen die WebVTT-Datei nicht kaputt machen, kaputte Zeichennummern nichts abbrechen
+  assert.equal(
+    timedTextToVtt('<timedtext><body><p t="0" d="1000">a &lt; b --&gt; c &#99999999;</p></body></timedtext>'),
+    'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\na &lt; b --&gt; c &amp;#99999999;\n',
+  );
   assert.equal(timedTextToVtt('<html>Fehler</html>'), '');
 });
 
