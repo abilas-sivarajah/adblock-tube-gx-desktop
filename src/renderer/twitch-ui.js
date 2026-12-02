@@ -238,8 +238,17 @@ function cardMenu(button, v) {
     items.push({ icon: fav ? 'star' : 'starOutline', label: fav ? 'Aus Favoriten entfernen' : 'Zu Favoriten hinzufügen', run: () => toggleFavorite({ login: v.channelLogin, userId: v.channelUserId ?? null, name: v.channelName, avatar: v.avatar ?? null }) });
   }
   if (v.game?.name) items.push({ icon: 'search', label: `Mehr aus „${v.game.displayName}“`, run: () => openCategory(v.game.name) });
-  items.push({ icon: 'open', label: 'Auf twitch.tv öffnen', run: () => gx.openExternal(v.vod ? `https://www.twitch.tv/videos/${v.vod}` : `https://www.twitch.tv/${v.channelLogin}`) });
+  items.push({ icon: 'open', label: 'Auf twitch.tv öffnen', run: () => gx.openExternal(twitchUrl(v)) });
   ctx.openMenu(button, items);
+}
+
+/** Adresse auf twitch.tv: Clip, VOD oder Kanal. */
+function twitchUrl(v) {
+  const clip = v.clip ?? (v.id?.startsWith('twitch-clip:') ? v.id.slice(12) : null);
+  if (clip) return `https://clips.twitch.tv/${clip}`;
+  const vod = v.vod ?? (v.id?.startsWith('twitch-vod:') ? v.id.slice(11) : null);
+  if (vod) return `https://www.twitch.tv/videos/${vod}`;
+  return `https://www.twitch.tv/${v.channelLogin}`;
 }
 
 function liveThumbSrc(v) {
@@ -265,6 +274,7 @@ export function streamCard(v, { progress = null, showChannel = true } = {}) {
     if (v.durationSec > 0) thumb.append(el('span', 'tw-duration', duration(v.durationSec)));
     const meta = [v.views ? `${count(v.views)} Aufrufe` : null, v.publishedAt ? relativeTime(v.publishedAt) : null].filter(Boolean).join(' · ');
     if (meta) thumb.append(el('span', 'tw-viewers', meta));
+    if (v.kind === 'clip') thumb.append(el('span', 'tw-clip-badge', 'CLIP'));
   }
   // Stern auf dem Bild – nicht auf der Kanalseite, dort steht er oben beim Kanal
   if (v.channelLogin && showChannel) thumb.append(favoriteButton({ login: v.channelLogin, userId: v.channelUserId ?? null, name: v.channelName, avatar: v.avatar ?? null }, { small: true }));
@@ -310,6 +320,7 @@ export function streamCard(v, { progress = null, showChannel = true } = {}) {
     });
     text.append(g);
   }
+  if (v.curator) text.append(el('div', 'card-meta', `Geclippt von ${v.curator}`));
   if (v.tags?.length) {
     const tags = el('div', 'tw-tags');
     for (const t of v.tags.slice(0, 3)) tags.append(el('span', 'tw-tag', t));
@@ -1075,26 +1086,74 @@ function matchText(text, match) {
 
 let categorySeq = 0;
 
-export async function openCategory(name) {
+// Zeiträume für Clips wie auf twitch.tv
+const CLIP_PERIODS = [
+  ['day', '24 Std.'],
+  ['week', '7 Tage'],
+  ['month', '30 Tage'],
+  ['all', 'Alle'],
+];
+
+/** Auswahl wie die Sprach-Chips (eine aktiv). */
+function chips(options, active, onPick) {
+  const box = el('div', 'tw-chips');
+  for (const [value, label] of options) {
+    const b = el('button', 'tw-chip' + (value === active ? ' active' : ''), label);
+    b.addEventListener('click', () => value !== active && onPick(value));
+    box.append(b);
+  }
+  return box;
+}
+
+/** Kategorie wie auf twitch.tv: Reiter Live-Kanäle | Videos | Clips. */
+export async function openCategory(name, tab = 'live') {
   if (!name) return;
   ctx.closeMenu();
   if (ctx.state.watch === 'full') ctx.setWatch('mini');
   openView('twcategory');
-  const seq = ++categorySeq;
-  tw.category = { name, items: [], shown: 0, game: null };
+  tw.category = { name, items: [], shown: 0, game: null, tab, period: 'week' };
   renderCategoryHead();
-  pageTabs($('twCategoryTabs'), [['live', 'Live-Kanäle']], 'live', () => {});
+  $('view-twcategory').scrollTop = 0;
+  return loadCategoryTab();
+}
+
+async function loadCategoryTab() {
+  const c = tw.category;
+  const seq = ++categorySeq;
+  pageTabs($('twCategoryTabs'), [['live', 'Live-Kanäle'], ['videos', 'Videos'], ['clips', 'Clips']], c.tab, (t) => {
+    c.tab = t;
+    $('view-twcategory').scrollTop = 0;
+    loadCategoryTab();
+  });
+  $('twCategoryBar').replaceChildren(
+    ...(c.tab === 'clips'
+      ? [
+          chips(CLIP_PERIODS, c.period, (p) => {
+            c.period = p;
+            loadCategoryTab();
+          }),
+        ]
+      : []),
+  );
+  c.items = [];
+  c.shown = 0;
   $('twCategoryGrid').replaceChildren();
   $('twCategoryStatus').textContent = 'Lädt …';
-  $('view-twcategory').scrollTop = 0;
   try {
-    const res = await gx.twitchCategory(name, language(), null);
+    let items;
+    if (c.tab === 'videos') items = (await gx.twitchCategoryVideos(c.name, language())).items;
+    else if (c.tab === 'clips') items = (await gx.twitchCategoryClips(c.name, c.period, language())).items;
+    else {
+      const res = await gx.twitchCategory(c.name, language(), null);
+      if (seq === categorySeq) c.game = res.game;
+      items = res.items;
+    }
     if (seq !== categorySeq) return;
-    tw.category.game = res.game;
-    tw.category.items = res.items;
+    c.items = items;
     renderCategoryHead();
     moreCategory(36);
-    $('twCategoryStatus').textContent = res.items.length ? '' : language() ? 'Gerade keine Streams in dieser Sprache' : 'Gerade keine Streams';
+    const what = { live: 'Streams', videos: 'Videos', clips: 'Clips' }[c.tab];
+    $('twCategoryStatus').textContent = items.length ? '' : language() ? `Keine ${what} in dieser Sprache` : `Keine ${what}`;
   } catch (err) {
     if (seq === categorySeq) $('twCategoryStatus').textContent = 'Kategorie konnte nicht geladen werden: ' + ctx.cleanError(err);
   }
@@ -1126,7 +1185,7 @@ function renderCategoryHead() {
     m.append(icon('people'), el('span', null, `${count(c.game.viewers)} Zuschauer`));
     text.append(m);
   }
-  text.append(languageChips(() => openCategory(c.name)));
+  text.append(languageChips(() => loadCategoryTab()));
   head.replaceChildren(backBtn, art, text);
 }
 
@@ -1134,13 +1193,29 @@ function renderCategoryHead() {
 
 let channelSeq = 0;
 
-export async function openChannel(login, name = '') {
+// Videos eines Kanals filtern wie auf twitch.tv
+const VIDEO_TYPES = [
+  ['all', 'Alle'],
+  ['archive', 'Vergangene Übertragungen'],
+  ['highlight', 'Highlights'],
+  ['upload', 'Hochgeladen'],
+];
+
+/** Kanalseite. [tab]: home | videos | clips | about. */
+export async function openChannel(login, name = '', tab = 'home') {
   if (!login) return;
   ctx.closeMenu();
   if (ctx.state.watch === 'full') ctx.setWatch('mini');
   openView('twchannel');
   const seq = ++channelSeq;
-  tw.channel = { login, data: { login, name }, next: null, loading: true, tab: 'home' };
+  tw.channel = {
+    login,
+    data: { login, name },
+    loading: true,
+    tab,
+    videos: { type: 'all', items: [], next: null, loading: false },
+    clips: { period: 'week', items: null, loading: false },
+  };
   renderChannel();
   $('twChannelStatus').textContent = 'Lädt …';
   $('view-twchannel').scrollTop = 0;
@@ -1148,7 +1223,8 @@ export async function openChannel(login, name = '') {
     const data = await gx.twitchChannel(login);
     if (seq !== channelSeq) return;
     tw.channel.data = data;
-    tw.channel.next = data.next;
+    tw.channel.videos.items = data.items ?? [];
+    tw.channel.videos.next = data.next;
     // Erst als geladen markieren, dann zeichnen (sonst bleibt der Inhalt unter den Reitern leer)
     tw.channel.loading = false;
     $('twChannelStatus').textContent = '';
@@ -1160,74 +1236,197 @@ export async function openChannel(login, name = '') {
   }
 }
 
+/** Weitere Videos (beim Scrollen im Reiter Videos), in der gewählten Art. */
 async function loadMoreChannel() {
   const c = tw.channel;
-  if (!c || c.loading || !c.next || c.tab !== 'videos') return;
-  c.loading = true;
+  const v = c?.videos;
+  if (!c || c.loading || c.tab !== 'videos' || !v.next || v.loading) return;
+  v.loading = true;
   const seq = channelSeq;
   try {
-    const res = await gx.twitchChannelMore(c.login, c.next);
-    if (seq !== channelSeq) return;
-    c.data.items = [...(c.data.items ?? []), ...res.items];
-    $('twChannelGrid').append(...res.items.map((v) => streamCard(v, { showChannel: false })));
-    c.next = res.next;
+    const res = await gx.twitchChannelMore(c.login, v.next, v.type);
+    if (seq !== channelSeq || c.videos !== v) return;
+    v.items = [...v.items, ...res.items];
+    $('twChannelGrid').append(...res.items.map((x) => streamCard(x, { showChannel: false })));
+    v.next = res.next;
   } catch {
-    c.next = null;
+    v.next = null;
   } finally {
-    c.loading = false;
+    v.loading = false;
   }
 }
 
-/** Kanalseite wie auf twitch.tv: Banner, Kopf, Reiter Startseite | Videos | Info. */
+/** Andere Art von Videos zeigen (Alle, Vergangene Übertragungen, Highlights, Hochgeladen). */
+async function setVideoType(type) {
+  const c = tw.channel;
+  const seq = channelSeq;
+  const v = (c.videos = { type, items: [], next: null, loading: true });
+  renderChannel();
+  try {
+    const res = await gx.twitchChannelVideos(c.login, type);
+    if (seq !== channelSeq || c.videos !== v) return;
+    v.items = res.items;
+    v.next = res.next;
+  } catch (err) {
+    if (seq === channelSeq && c.videos === v) ctx.toast('Videos konnten nicht geladen werden: ' + ctx.cleanError(err));
+  } finally {
+    if (seq === channelSeq && c.videos === v) {
+      v.loading = false;
+      renderChannel();
+    }
+  }
+}
+
+/** Beliebteste Clips des Kanals im Zeitraum laden (für den Reiter Clips und die Startseite). */
+async function loadChannelClips(period, { render = true } = {}) {
+  const c = tw.channel;
+  const seq = channelSeq;
+  const k = (c.clips = { period, items: null, loading: true });
+  if (render && c.tab === 'clips') renderChannel();
+  try {
+    const res = await gx.twitchChannelClips(c.login, period);
+    if (seq !== channelSeq || c.clips !== k) return;
+    k.items = res.items;
+  } catch (err) {
+    if (seq === channelSeq && c.clips === k) {
+      k.items = [];
+      k.error = ctx.cleanError(err);
+    }
+  } finally {
+    if (seq === channelSeq && c.clips === k) {
+      k.loading = false;
+      if (c.tab === 'clips') renderChannel();
+      // Startseite nicht neu zeichnen (das große Vorschaubild würde flackern) – nur die Clips anhängen
+      const shelf = c.tab === 'home' && !c.loading ? homeClipsShelf(c) : null;
+      if (shelf) $('twChannelBody').append(shelf);
+    }
+  }
+}
+
+/** Startseite des Kanals: "Beliebte Clips" (7 Tage) – oder null, solange keine da sind. */
+function homeClipsShelf(c) {
+  const clips = c.clips.period === 'week' ? c.clips.items ?? [] : [];
+  if (!clips.length) return null;
+  const toClips = () => {
+    c.tab = 'clips';
+    renderChannel();
+  };
+  return channelShelf('Beliebte Clips (7 Tage)', clips.slice(0, 8), { more: clips.length > 8 ? { label: 'Alle Clips', run: toClips } : null });
+}
+
+/** Abschnitt mit Überschrift und eigenem Raster. */
+function channelShelf(title, items, { more = null } = {}) {
+  const s = el('div', 'shelf');
+  const head = el('div', 'shelf-head');
+  head.append(el('h2', null, title));
+  const grid = el('div', 'grid tw-grid');
+  grid.append(...items.map((v) => streamCard(v, { showChannel: false })));
+  s.append(head, grid);
+  if (more) {
+    const box = el('div', 'tw-more');
+    moreDivider(box, more.label, more.run);
+    s.append(box);
+  }
+  return s;
+}
+
+const dateTime = (ms) => new Date(ms).toLocaleString('de-DE', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+
+/** Offline: wann zuletzt live (Titel, Kategorie) und der nächste geplante Stream. */
+function offlineBox(d) {
+  const box = el('div', 'tw-offline-box');
+  box.append(el('div', null, `${d.name || d.login} ist gerade offline.`));
+  if (d.lastLive) {
+    const last = el('div', 'tw-last-live');
+    last.append(el('b', null, 'Letzter Stream: '), document.createTextNode(`${relativeTime(d.lastLive.startedAt)}${d.lastLive.title ? ` – ${d.lastLive.title}` : ''}`));
+    if (d.lastLive.game?.displayName) {
+      const g = el('span', 'tw-game', ` · ${d.lastLive.game.displayName}`);
+      g.addEventListener('click', () => openCategory(d.lastLive.game.name));
+      last.append(g);
+    }
+    box.append(last);
+  }
+  const next = d.schedule?.find((s) => !s.cancelled && s.start > Date.now());
+  if (next) {
+    const n = el('div', 'tw-last-live');
+    n.append(el('b', null, 'Nächster Stream: '), document.createTextNode(`${dateTime(next.start)}${next.title ? ` – ${next.title}` : ''}${next.category ? ` · ${next.category.displayName}` : ''}`));
+    box.append(n);
+  }
+  return box;
+}
+
+/** Zeitplan (Reiter Info). */
+function scheduleList(list) {
+  const ul = el('ul', 'tw-schedule');
+  for (const s of list) {
+    const li = el('li', s.cancelled ? 'cancelled' : null);
+    const end = s.end ? new Date(s.end).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) : null;
+    li.append(el('span', 'when', `${dateTime(s.start)}${end ? `–${end}` : ''}`), el('span', 'what', [s.title || 'Stream', s.category?.displayName, s.cancelled ? 'fällt aus' : null].filter(Boolean).join(' · ')));
+    ul.append(li);
+  }
+  return ul;
+}
+
+/** Kanalseite wie auf twitch.tv: Banner, Kopf, Reiter Startseite | Videos | Clips | Info. */
 function renderChannel() {
   const c = tw.channel;
   const d = c?.data;
   if (!d) return;
   renderChannelHead();
-  const tabs = [['home', 'Startseite'], ['videos', 'Videos'], ['about', 'Info']];
+  const tabs = [['home', 'Startseite'], ['videos', 'Videos'], ['clips', 'Clips'], ['about', 'Info']];
   pageTabs($('twChannelTabs'), tabs, c.tab, (t) => {
     c.tab = t;
+    $('twChannelStatus').textContent = '';
     renderChannel();
   });
   const body = $('twChannelBody');
   const grid = $('twChannelGrid');
-  const items = d.items ?? [];
   body.replaceChildren();
   grid.replaceChildren();
   $('twChannelMore').hidden = true;
+  const bar = [];
+  if (c.tab === 'videos') bar.push(chips(VIDEO_TYPES, c.videos.type, (t) => setVideoType(t)));
+  if (c.tab === 'clips') bar.push(chips(CLIP_PERIODS, c.clips.period, (p) => loadChannelClips(p)));
+  $('twChannelBar').replaceChildren(...bar);
   if (c.loading) return;
+  // Clips für Startseite und Reiter einmal laden (beliebt der letzten 7 Tage)
+  if ((c.tab === 'home' || c.tab === 'clips') && c.clips.items === null && !c.clips.loading) loadChannelClips(c.clips.period, { render: false });
 
   if (c.tab === 'home') {
-    if (d.live) body.append(liveHero(d.live));
-    else body.append(el('div', 'tw-offline-box', `${d.name || d.login} ist gerade offline.`));
-    if (items.length) {
-      const head = el('div', 'shelf-head');
-      head.append(el('h2', null, 'Neueste Videos'));
-      body.append(head);
-      grid.append(...items.slice(0, 8).map((v) => streamCard(v, { showChannel: false })));
-      if (items.length > 8) {
-        moreDivider($('twChannelMore'), 'Alle Videos', () => {
-          c.tab = 'videos';
-          renderChannel();
-        });
-      }
+    body.append(d.live ? liveHero(d.live) : offlineBox(d));
+    const videos = c.videos.type === 'all' ? c.videos.items : d.items ?? [];
+    if (videos.length) {
+      const toVideos = () => {
+        c.tab = 'videos';
+        renderChannel();
+      };
+      body.append(channelShelf('Neueste Videos', videos.slice(0, 8), { more: videos.length > 8 ? { label: 'Alle Videos', run: toVideos } : null }));
     }
+    const clips = homeClipsShelf(c);
+    if (clips) body.append(clips);
   }
   if (c.tab === 'videos') {
-    grid.append(...items.map((v) => streamCard(v, { showChannel: false })));
-    if (!items.length) $('twChannelStatus').textContent = 'Keine Videos (Twitch löscht vergangene Streams meist nach einigen Tagen)';
+    const v = c.videos;
+    grid.append(...v.items.map((x) => streamCard(x, { showChannel: false })));
+    $('twChannelStatus').textContent = v.loading && !v.items.length ? 'Lädt …' : v.items.length ? '' : 'Keine Videos (Twitch löscht vergangene Streams meist nach einigen Tagen)';
+  }
+  if (c.tab === 'clips') {
+    const k = c.clips;
+    grid.append(...(k.items ?? []).map((x) => streamCard(x, { showChannel: false })));
+    $('twChannelStatus').textContent = k.loading ? 'Lädt …' : k.error ? `Clips konnten nicht geladen werden: ${k.error}` : k.items?.length ? '' : 'Keine Clips in diesem Zeitraum';
   }
   if (c.tab === 'about') {
     const box = el('div', 'tw-about');
     box.append(el('h2', null, `Über ${d.name || d.login}`));
     if (d.followers != null) box.append(el('p', 'tw-about-followers', `${count(d.followers)} Follower`));
     box.append(el('p', 'tw-about-desc', d.description || 'Keine Beschreibung.'));
+    if (d.schedule?.length) box.append(el('h3', null, 'Zeitplan'), scheduleList(d.schedule));
+    if (d.lastLive) box.append(el('h3', null, 'Letzter Stream'), el('p', 'tw-about-followers', `${dateTime(d.lastLive.startedAt)}${d.lastLive.title ? ` – ${d.lastLive.title}` : ''}${d.lastLive.game ? ` · ${d.lastLive.game.displayName}` : ''}`));
     const link = el('button', 'pill small ghost', 'Auf twitch.tv öffnen');
     link.addEventListener('click', () => gx.openExternal(`https://www.twitch.tv/${d.login}`));
     box.append(link);
     body.append(box);
   }
-  if (c.tab !== 'videos' && $('twChannelStatus').textContent.startsWith('Keine Videos')) $('twChannelStatus').textContent = '';
 }
 
 /** Laufender Stream groß auf der Kanalseite. */

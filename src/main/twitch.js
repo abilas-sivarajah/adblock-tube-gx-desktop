@@ -13,8 +13,9 @@ export const SCOPES = 'chat:read chat:edit user:read:follows user:edit:follows';
 const GQL_URL = 'https://gql.twitch.tv/gql';
 const LOGIN = /^[a-z0-9_]{1,25}$/;
 const VOD = /^\d{1,15}$/;
-// Live: 'twitch:<login>', VOD: 'twitch-vod:<id>'
-export const TWITCH_ID = /^twitch:[a-z0-9_]{1,25}$|^twitch-vod:\d{1,15}$/;
+const CLIP = /^[A-Za-z0-9_-]{1,100}$/;
+// Live: 'twitch:<login>', VOD: 'twitch-vod:<id>', Clip: 'twitch-clip:<slug>'
+export const TWITCH_ID = /^twitch:[a-z0-9_]{1,25}$|^twitch-vod:\d{1,15}$|^twitch-clip:[A-Za-z0-9_-]{1,100}$/;
 
 let fetchImpl = (...args) => fetch(...args);
 let authImpl = () => null; // → { token, clientId } oder null
@@ -36,14 +37,16 @@ export class TwitchError extends Error {
 
 // ------------------------------------------------------------------ IDs
 
-/** 'twitch:<login>' (live) oder 'twitch-vod:<id>' → { login } bzw. { vod }. */
+/** 'twitch:<login>' (live), 'twitch-vod:<id>' oder 'twitch-clip:<slug>' → { login }, { vod } bzw. { clip }. */
 export function parseId(id) {
   if (typeof id !== 'string' || !TWITCH_ID.test(id)) return null;
+  if (id.startsWith('twitch-clip:')) return { vod: null, login: null, clip: id.slice(12) };
   return id.startsWith('twitch-vod:') ? { vod: id.slice(11), login: null } : { vod: null, login: id.slice(7) };
 }
 
 export const liveId = (login) => `twitch:${String(login).toLowerCase()}`;
 export const vodId = (id) => `twitch-vod:${id}`;
+export const clipId = (slug) => `twitch-clip:${slug}`;
 export const isTwitchId = (id) => typeof id === 'string' && TWITCH_ID.test(id);
 export const validLogin = (login) => typeof login === 'string' && LOGIN.test(login.toLowerCase());
 
@@ -58,6 +61,7 @@ const STREAM_FIELDS = 'id title viewersCount createdAt type previewImageURL(widt
 const USER_FIELDS = 'id login displayName profileImageURL(width: 70)';
 const VIDEO_FIELDS = 'id title lengthSeconds viewCount publishedAt broadcastType previewThumbnailURL(width: 320, height: 180) game { name displayName }';
 const GAME_FIELDS = 'id name displayName viewersCount boxArtURL(width: 188, height: 250)';
+const CLIP_FIELDS = `id slug title viewCount createdAt durationSeconds thumbnailURL(width: 480, height: 272) curator { login displayName } game { id name displayName } broadcaster { ${USER_FIELDS} }`;
 
 function randomHex(n) {
   let s = '';
@@ -166,6 +170,32 @@ export function toVod(node, owner = null) {
   };
 }
 
+/** Ein Clip (id 'twitch-clip:<slug>'). [owner]: Kanal, falls der Clip ihn nicht selbst mitbringt. */
+export function toClip(node, owner = null) {
+  const slug = node?.slug;
+  if (typeof slug !== 'string' || !CLIP.test(slug)) return null;
+  const b = node.broadcaster ?? owner;
+  const login = b?.login?.toLowerCase() ?? '';
+  return {
+    kind: 'clip',
+    platform: 'twitch',
+    id: clipId(slug),
+    clip: slug,
+    title: node.title ?? '',
+    channelName: b?.displayName || b?.login || '',
+    channelLogin: login || null,
+    channelUserId: b?.id ?? null,
+    avatar: b?.profileImageURL ?? null,
+    thumbnail: node.thumbnailURL ?? null,
+    durationSec: Math.max(1, Math.round(Number(node.durationSeconds) || 0)),
+    views: Number(node.viewCount) || 0,
+    publishedAt: ms(node.createdAt),
+    curator: node.curator?.displayName || node.curator?.login || null,
+    game: game(node.game),
+    isLive: false,
+  };
+}
+
 export function toGame(node) {
   if (!node?.name) return null;
   return { kind: 'game', id: node.id ?? null, name: node.name, displayName: node.displayName || node.name, boxArt: node.boxArtURL ?? null, viewers: Number(node.viewersCount) || 0 };
@@ -196,9 +226,11 @@ const nextCursor = (conn) => {
 // ------------------------------------------------------------------ Abfragen
 
 const LANG = { de: 'DE', en: 'EN' };
+// Werte aus Tabellen wie LANG nur über eigene Schlüssel – sonst käme z. B. "toString" als Funktion in die Abfrage
+const pick = (table, key) => (Object.hasOwn(table, key) ? table[key] : undefined);
 
 function streamOptions(language) {
-  const lang = LANG[language];
+  const lang = pick(LANG, language);
   return lang ? `{sort: VIEWER_COUNT, broadcasterLanguages: [${lang}]}` : '{sort: VIEWER_COUNT}';
 }
 
@@ -271,6 +303,32 @@ export async function category(name, { language = '', cursor = null } = {}) {
   // Kein Weiterblättern (siehe PAGE); [cursor] bleibt nur für ältere Aufrufer
   void cursor;
   return { game: toGame(data.game), items: edges(data.game.streams).map((e) => toStream(e.node)).filter(Boolean), next: null };
+}
+
+// Zeiträume für Clips wie auf twitch.tv: 24 Stunden, 7 Tage, 30 Tage, alle
+const CLIP_PERIODS = { day: 'LAST_DAY', week: 'LAST_WEEK', month: 'LAST_MONTH', all: 'ALL_TIME' };
+const clipPeriod = (p) => pick(CLIP_PERIODS, p) ?? 'LAST_WEEK';
+
+/** Beliebteste Clips einer Kategorie im Zeitraum (Sprache wie bei den Streams). */
+export async function categoryClips(name, { period = 'week', language = '' } = {}) {
+  const lang = pick(LANG, language);
+  const data = await gql(
+    `query($name: String!) { game(name: $name) { clips(first: 60, criteria: {period: ${clipPeriod(period)}, sort: VIEWS_DESC${lang ? `, languages: [${lang}]` : ''}}) { edges { node { ${CLIP_FIELDS} } } } } }`,
+    { name: String(name).slice(0, 200) },
+  );
+  if (!data.game) throw new TwitchError('Kategorie nicht gefunden');
+  return { items: edges(data.game.clips).map((e) => toClip(e.node)).filter(Boolean) };
+}
+
+/** Meistgesehene Videos (vergangene Streams, Highlights …) einer Kategorie. */
+export async function categoryVideos(name, { language = '' } = {}) {
+  const lang = pick(LANG, language) ? language : null;
+  const data = await gql(
+    `query($name: String!) { game(name: $name) { videos(first: 60, sort: VIEWS${lang ? `, languages: ["${lang}"]` : ''}) { edges { node { ${VIDEO_FIELDS} owner { ${USER_FIELDS} } } } } } }`,
+    { name: String(name).slice(0, 200) },
+  );
+  if (!data.game) throw new TwitchError('Kategorie nicht gefunden');
+  return { items: edges(data.game.videos).map((e) => toVod(e.node)).filter(Boolean) };
 }
 
 const SEARCH_CHANNELS = `channels { cursor items { ${USER_FIELDS} followers { totalCount } stream { ${STREAM_FIELDS} } } }`;
@@ -374,15 +432,41 @@ export function toSuggestions(conn) {
   return out;
 }
 
+// Videos eines Kanals wie auf twitch.tv filtern: alle, vergangene Übertragungen, Highlights, hochgeladen
+const VIDEO_TYPES = { all: null, archive: 'ARCHIVE', highlight: 'HIGHLIGHT', upload: 'UPLOAD' };
+
+const videosField = (type) =>
+  `videos(first: 30, after: $after, sort: TIME${pick(VIDEO_TYPES, type) ? `, type: ${pick(VIDEO_TYPES, type)}` : ''}) { edges { cursor node { ${VIDEO_FIELDS} } } pageInfo { hasNextPage } }`;
+
 const CHANNEL_QUERY = `query($login: String!, $after: Cursor) { user(login: $login) {
   ${USER_FIELDS} profileImageURL150: profileImageURL(width: 150) description bannerImageURL followers { totalCount }
   stream { ${STREAM_FIELDS} }
-  videos(first: 30, after: $after, sort: TIME) { edges { cursor node { ${VIDEO_FIELDS} } } pageInfo { hasNextPage } } } }`;
+  ${videosField('all')} } }`;
 
-/** Kanalseite: Kopf, laufender Stream und VODs. */
+// Zuletzt live und Zeitplan – eigene Abfrage, damit die Kanalseite auch ohne sie lädt
+const CHANNEL_EXTRAS = `query($login: String!) { user(login: $login) {
+  lastBroadcast { startedAt title game { id name displayName } }
+  channel { schedule { segments { id startAt endAt title isCancelled categories { id name displayName } } } } } }`;
+
+/** Letzte Übertragung: { startedAt, title, game } oder null. */
+export function toLastBroadcast(b) {
+  const startedAt = ms(b?.startedAt);
+  return startedAt ? { startedAt, title: b.title ?? '', game: game(b.game) } : null;
+}
+
+/** Zeitplan: die nächsten Termine (höchstens 7, ohne vergangene), { start, end, title, cancelled, category }. */
+export function toSchedule(segments, now = Date.now()) {
+  return (Array.isArray(segments) ? segments : [])
+    .map((s) => ({ id: String(s?.id ?? ''), start: ms(s?.startAt), end: ms(s?.endAt), title: String(s?.title ?? ''), cancelled: s?.isCancelled === true, category: game(s?.categories?.[0]) }))
+    .filter((s) => s.start && (s.end ?? s.start + 60 * 60 * 1000) > now)
+    .sort((a, b) => a.start - b.start)
+    .slice(0, 7);
+}
+
+/** Kanalseite: Kopf, laufender Stream, VODs, zuletzt live und Zeitplan. */
 export async function channel(login) {
   if (!validLogin(login)) throw new TwitchError('Ungültiger Kanal');
-  const data = await gql(CHANNEL_QUERY, { login: login.toLowerCase(), after: null });
+  const [data, extras] = await Promise.all([gql(CHANNEL_QUERY, { login: login.toLowerCase(), after: null }), gql(CHANNEL_EXTRAS, { login: login.toLowerCase() }).catch(() => null)]);
   const u = data.user;
   if (!u) throw new TwitchError('Kanal nicht gefunden');
   const owner = { login: u.login, displayName: u.displayName, profileImageURL: u.profileImageURL };
@@ -396,19 +480,40 @@ export async function channel(login) {
     description: u.description ?? '',
     followers: u.followers?.totalCount ?? null,
     live: u.stream ? toStream(u.stream, u) : null,
+    lastLive: toLastBroadcast(extras?.user?.lastBroadcast),
+    schedule: toSchedule(extras?.user?.channel?.schedule?.segments),
     items: edges(u.videos).map((e) => toVod(e.node, owner)).filter(Boolean),
     next: nextCursor(u.videos),
   };
 }
 
-/** Weitere VODs eines Kanals. */
-export async function channelMore(login, cursor) {
+/** VODs eines Kanals, nach Art gefiltert ([type]: all | archive | highlight | upload), mit Weiterblättern. */
+export async function channelVideos(login, { type = 'all', cursor = null } = {}) {
   if (!validLogin(login)) throw new TwitchError('Ungültiger Kanal');
-  const data = await gql(CHANNEL_QUERY, { login: login.toLowerCase(), after: cursor });
+  const data = await gql(`query($login: String!, $after: Cursor) { user(login: $login) { ${USER_FIELDS} ${videosField(type)} } }`, {
+    login: login.toLowerCase(),
+    after: cursor,
+  });
   const u = data.user;
   if (!u) return { items: [], next: null };
   const owner = { login: u.login, displayName: u.displayName, profileImageURL: u.profileImageURL };
   return { items: edges(u.videos).map((e) => toVod(e.node, owner)).filter(Boolean), next: nextCursor(u.videos) };
+}
+
+/** Weitere VODs eines Kanals (alle Arten). */
+export function channelMore(login, cursor, type = 'all') {
+  return channelVideos(login, { type, cursor });
+}
+
+/** Beliebteste Clips eines Kanals im Zeitraum ([period]: day | week | month | all). */
+export async function channelClips(login, { period = 'week' } = {}) {
+  if (!validLogin(login)) throw new TwitchError('Ungültiger Kanal');
+  const data = await gql(`query($login: String!) { user(login: $login) { ${USER_FIELDS} clips(first: 60, criteria: {period: ${clipPeriod(period)}, sort: VIEWS_DESC}) { edges { node { ${CLIP_FIELDS} } } } } }`, {
+    login: login.toLowerCase(),
+  });
+  const u = data.user;
+  if (!u) return { items: [] };
+  return { items: edges(u.clips).map((e) => toClip(e.node, u)).filter(Boolean) };
 }
 
 /** Kanäle (z. B. die, denen man auf diesem PC folgt) mit ihrem Live-Status. */
@@ -422,10 +527,33 @@ export async function users(logins) {
   return out;
 }
 
+/**
+ * Wer ist seit dem letzten Blick live gegangen? [seen]: Map Login → war live (letzter Blick), [channels]:
+ * wie users(). Kanäle, die zum ersten Mal beobachtet werden, zählen nicht (beim Start, nach dem Folgen
+ * oder Einschalten wären sonst alle Laufenden "neu"). → { seen: neue Map, fresh: Kanäle, die live gingen }.
+ */
+export function newlyLive(seen, channels) {
+  const next = new Map();
+  const fresh = [];
+  for (const c of channels ?? []) {
+    if (!c?.login) continue;
+    const live = Boolean(c.live);
+    if (live && seen?.has(c.login) && !seen.get(c.login)) fresh.push(c);
+    next.set(c.login, live);
+  }
+  return { seen: next, fresh };
+}
+
 /** Was gerade läuft (für den Player): Titel, Kategorie, Zuschauer, Kanal. */
 export async function watchInfo(id) {
   const t = parseId(id);
   if (!t) throw new TwitchError('Ungültiger Twitch-Stream');
+  if (t.clip) {
+    const data = await gql(`query($slug: ID!) { clip(slug: $slug) { ${CLIP_FIELDS} } }`, { slug: t.clip });
+    const c = toClip(data.clip);
+    if (!c) throw new TwitchError('Diesen Clip gibt es nicht mehr');
+    return c;
+  }
   if (t.vod) {
     const data = await gql(`query($id: ID!) { video(id: $id) { ${VIDEO_FIELDS} owner { ${USER_FIELDS} followers { totalCount } } } }`, { id: t.vod });
     if (!data.video) throw new TwitchError('Dieses Video gibt es nicht mehr');
@@ -437,6 +565,65 @@ export async function watchInfo(id) {
   if (!u) throw new TwitchError('Kanal nicht gefunden');
   if (!u.stream) throw new TwitchError(`${u.displayName || u.login} ist gerade nicht live`, { code: 'offline' });
   return { ...toStream(u.stream, u), followers: u.followers?.totalCount ?? null };
+}
+
+// ------------------------------------------------------------------ Spul-Vorschau, Chat-Abzeichen
+
+/**
+ * Vorschaubilder für die Zeitleiste eines VODs aus Twitchs info.json – im Format von YouTubes Storyboard
+ * ({ template mit $M für das Blatt, width, height, count, intervalMs, columns, rows }). Die Bilder liegen
+ * neben der info.json ("…-high-0.jpg", "…-high-1.jpg" …).
+ */
+export function toStoryboard(info, url) {
+  const list = Array.isArray(info) ? info : [];
+  const best = list.find((x) => x?.quality === 'high') ?? list[0];
+  if (!best || !Array.isArray(best.images) || !best.images.length || typeof url !== 'string') return null;
+  const m = /^([\w.-]*-)0(\.(?:jpg|jpeg|png|webp))$/.exec(String(best.images[0]));
+  const slash = url.lastIndexOf('/');
+  if (!m || slash < 8) return null;
+  const sb = { width: Number(best.width), height: Number(best.height), count: Number(best.count), columns: Number(best.cols), rows: Number(best.rows) };
+  if (!Object.values(sb).every((n) => Number.isInteger(n) && n > 0)) return null;
+  return { template: `${url.slice(0, slash + 1)}${m[1]}$M${m[2]}`, intervalMs: (Number(best.interval) || 0) * 1000, ...sb };
+}
+
+/** Spul-Vorschau eines VODs (null, wenn Twitch keine hat). */
+export async function vodStoryboard(vod) {
+  if (!VOD.test(String(vod))) return null;
+  const data = await gql('query($id: ID!) { video(id: $id) { seekPreviewsURL } }', { id: String(vod) });
+  const url = data.video?.seekPreviewsURL;
+  if (typeof url !== 'string' || !/^https:\/\//.test(url)) return null;
+  const res = await fetchImpl(url);
+  if (!res.ok) return null;
+  return toStoryboard(await res.json().catch(() => null), url);
+}
+
+/** Abzeichen → { 'setID/version': { url, title } } (nur https-Bilder). */
+export function toBadgeMap(list) {
+  const out = {};
+  for (const b of Array.isArray(list) ? list : []) {
+    if (!b?.setID || b.version == null || typeof b.imageURL !== 'string' || !/^https:\/\//.test(b.imageURL)) continue;
+    out[`${b.setID}/${b.version}`] = { url: b.imageURL, title: String(b.title || b.setID) };
+  }
+  return out;
+}
+
+let globalBadges = null; // Promise der globalen Abzeichen (einmal je Programmstart)
+
+/** Chat-Abzeichen als Bilder: die globalen (Moderator, VIP, Prime …), überschrieben von denen des Kanals (Abo, Bits). */
+export async function chatBadges(login) {
+  globalBadges ??= gql('query { badges { setID version title imageURL(size: DOUBLE) } }')
+    .then((d) => toBadgeMap(d.badges))
+    .catch((err) => {
+      globalBadges = null;
+      throw err;
+    });
+  const channel = validLogin(login)
+    ? gql('query($login: String!) { user(login: $login) { broadcastBadges { setID version title imageURL(size: DOUBLE) } } }', { login: login.toLowerCase() })
+        .then((d) => toBadgeMap(d.user?.broadcastBadges))
+        .catch(() => ({}))
+    : Promise.resolve({});
+  const [g, c] = await Promise.all([globalBadges.catch(() => ({})), channel]);
+  return { ...g, ...c };
 }
 
 // ------------------------------------------------------------------ Wiedergabe
@@ -472,12 +659,45 @@ export function usherUrl({ login = null, vod = null, token }) {
 }
 
 /**
- * Wiedergabe-Adresse für 'twitch:<login>' bzw. 'twitch-vod:<id>'. Angemeldet zuerst mit dem Konto
- * (Abo-Streams, Abonnenten ohne Werbung), sonst anonym.
+ * Die Datei eines Clips: beste Qualität bis [maxHeight] (sonst die kleinste), mit Zugangs-Token.
+ * [clip]: { playbackAccessToken: { signature, value }, videoQualities: [{ quality, frameRate, sourceURL }] }.
  */
-export async function playback(id) {
+export function clipSource(clip, maxHeight = 1080) {
+  const tok = clip?.playbackAccessToken;
+  if (!tok?.signature || !tok.value) return null;
+  const list = (Array.isArray(clip.videoQualities) ? clip.videoQualities : [])
+    .map((q) => ({ height: parseInt(q?.quality, 10) || 0, fps: Number(q?.frameRate) || 0, url: q?.sourceURL }))
+    .filter((q) => typeof q.url === 'string' && /^https:\/\//.test(q.url))
+    .sort((a, b) => b.height - a.height || b.fps - a.fps);
+  const pick = list.find((q) => q.height <= (maxHeight || 1080)) ?? list[list.length - 1];
+  if (!pick) return null;
+  const u = new URL(pick.url);
+  u.searchParams.set('sig', tok.signature);
+  u.searchParams.set('token', tok.value);
+  return { url: u.toString(), height: pick.height };
+}
+
+async function clipPlayback(slug, maxHeight) {
+  const data = await gql(
+    `query($slug: ID!) { clip(slug: $slug) { playbackAccessToken(params: {platform: "web", playerBackend: "mediaplayer", playerType: "site"}) { signature value } videoQualities { frameRate quality sourceURL } } }`,
+    { slug },
+    { clientId: WEB_CLIENT },
+  );
+  if (!data.clip) throw new TwitchError('Diesen Clip gibt es nicht mehr');
+  const src = clipSource(data.clip, maxHeight);
+  if (!src) throw new TwitchError('Twitch gibt diesen Clip gerade nicht heraus');
+  return { url: src.url, height: src.height, isLive: false, login: null, vod: null, clip: slug, account: false, viewer: null };
+}
+
+/**
+ * Wiedergabe-Adresse für 'twitch:<login>' bzw. 'twitch-vod:<id>'. Angemeldet zuerst mit dem Konto
+ * (Abo-Streams, Abonnenten ohne Werbung), sonst anonym. Clips ('twitch-clip:<slug>') sind eine
+ * MP4-Datei (bis [maxHeight]).
+ */
+export async function playback(id, { maxHeight = 1080 } = {}) {
   const t = parseId(id);
   if (!t) throw new TwitchError('Ungültiger Twitch-Stream');
+  if (t.clip) return clipPlayback(t.clip, maxHeight);
   const variables = { isLive: !t.vod, login: t.login ?? '', isVod: Boolean(t.vod), vodID: t.vod ?? '', playerType: 'site', platform: 'web' };
   let lastError = null;
   for (const auth of authImpl() ? [true, false] : [false]) {
@@ -541,11 +761,15 @@ export async function followedChannels(userId) {
   return list;
 }
 
-/** Gefolgte über Helix: GET /helix/channels/followed (Bilder und Live-Status kommen danach über users()). */
+/**
+ * Gefolgte über Helix: GET /helix/channels/followed (Bilder und Live-Status kommen danach über users()).
+ * Die Liste trägt `complete`: true, wenn sie alle Gefolgten enthält (nicht am [limit] abgeschnitten).
+ */
 export async function followedHelix(userId, limit = 2000) {
   const account = authImpl();
   if (!account) throw new TwitchError('Nicht bei Twitch angemeldet', { signIn: true });
   const out = [];
+  out.complete = false;
   let after = null;
   while (out.length < limit) {
     const url = `https://api.twitch.tv/helix/channels/followed?user_id=${encodeURIComponent(userId)}&first=100${after ? `&after=${encodeURIComponent(after)}` : ''}`;
@@ -563,13 +787,17 @@ export async function followedHelix(userId, limit = 2000) {
       if (LOGIN.test(login)) out.push({ kind: 'channel', platform: 'twitch', login, userId: f.broadcaster_id ?? null, name: f.broadcaster_name || login, avatar: null, followers: null, live: null, followedAt: ms(f.followed_at) });
     }
     after = j.pagination?.cursor ?? null;
-    if (!after) break;
+    if (!after) {
+      out.complete = true;
+      break;
+    }
   }
   return out;
 }
 
 async function followedGql(limit = 300) {
   const out = [];
+  out.complete = false;
   let after = null;
   while (out.length < limit) {
     const data = await gql(
@@ -583,7 +811,11 @@ async function followedGql(limit = 300) {
       if (c) out.push({ ...c, followedAt: ms(e.followedAt) });
     }
     after = nextCursor(conn);
-    if (!after) break;
+    if (!after) {
+      // Ohne Konto-Daten (currentUser leer) ist die Liste nicht verlässlich
+      out.complete = Boolean(data.currentUser);
+      break;
+    }
   }
   return out;
 }

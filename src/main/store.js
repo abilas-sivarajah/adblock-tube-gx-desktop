@@ -28,6 +28,8 @@ export const DEFAULT_SETTINGS = {
   twitchLanguage: 'de', // beliebte Twitch-Streams: 'de', 'en' oder '' (alle Sprachen)
   twitchAdSpoofing: true, // Twitch-Werbung zuerst als gesehen melden (Ad-Spoofing), sonst nur Ersatz-Sitzungen
   twitchChatOpen: false, // Chat neben Twitch-Live-Streams gleich zeigen (sonst ausgeblendet)
+  twitchNotify: true, // Benachrichtigung, wenn ein Twitch-Favorit (Stern) live geht
+  twitchNotifyFollowed: false, // ... auch für alle gefolgten Kanäle
   remotePower: true, // Handy darf den PC neu starten und herunterfahren
 };
 
@@ -255,18 +257,33 @@ export class Store {
     return changed;
   }
 
-  /** Gefolgte Kanäle aus dem Twitch-Konto dazunehmen (Namen/Bilder werden aufgefrischt). */
-  mergeFollows(list) {
+  /**
+   * Gefolgte Kanäle dazunehmen bzw. Namen/Bilder auffrischen. [fromAccount]: die Liste stammt aus dem
+   * Twitch-Konto – ihre Kanäle werden als "im Konto" markiert. [complete]: sie enthält alle Gefolgten des
+   * Kontos – dann fallen im Konto markierte Kanäle weg, die nicht mehr darin stehen (auf twitch.tv
+   * entfolgt). Nur auf diesem PC gefolgte Kanäle bleiben immer.
+   */
+  mergeFollows(list, { fromAccount = false, complete = false } = {}) {
     const known = new Map(this.twitchFollows.map((f) => [f.login, f]));
     let changed = false;
     for (const c of list ?? []) {
       const old = known.get(c.login);
       if (!old) {
-        known.set(c.login, { login: c.login, userId: c.userId ?? null, name: c.name || c.login, avatar: c.avatar ?? null, since: c.followedAt ?? Date.now() });
+        if (!fromAccount) continue;
+        known.set(c.login, { login: c.login, userId: c.userId ?? null, name: c.name || c.login, avatar: c.avatar ?? null, since: c.followedAt ?? Date.now(), account: true });
         changed = true;
-      } else if ((c.name && c.name !== old.name) || (c.avatar && c.avatar !== old.avatar) || (c.userId && c.userId !== old.userId)) {
-        known.set(c.login, { ...old, name: c.name || old.name, avatar: c.avatar || old.avatar, userId: c.userId || old.userId });
+      } else if ((c.name && c.name !== old.name) || (c.avatar && c.avatar !== old.avatar) || (c.userId && c.userId !== old.userId) || (fromAccount && !old.account)) {
+        known.set(c.login, { ...old, name: c.name || old.name, avatar: c.avatar || old.avatar, userId: c.userId || old.userId, ...(fromAccount ? { account: true } : {}) });
         changed = true;
+      }
+    }
+    if (fromAccount && complete) {
+      const inAccount = new Set((list ?? []).map((c) => c.login));
+      for (const [login, f] of known) {
+        if (f.account && !inAccount.has(login)) {
+          known.delete(login);
+          changed = true;
+        }
       }
     }
     if (changed) {

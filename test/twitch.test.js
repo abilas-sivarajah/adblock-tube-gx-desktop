@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as TW from '../src/main/twitch.js';
-import { fragments, parseEmoteTag, parseIrc } from '../src/renderer/twitch-chat.js';
+import { badgeKeys, fragments, parseEmoteTag, parseIrc } from '../src/renderer/twitch-chat.js';
 
 test('Twitch-IDs', () => {
   assert.deepEqual(TW.parseId('twitch:trymacs'), { vod: null, login: 'trymacs' });
@@ -197,6 +197,7 @@ test('Gefolgte über die offizielle Twitch-API (mit Weiterblättern)', async () 
   });
   const list = await TW.followedChannels('42');
   assert.deepEqual(list.map((c) => [c.login, c.userId, c.name]), [['trymacs', '1', 'Trymacs'], ['papaplatte', '2', 'Papaplatte']]);
+  assert.equal(list.complete, true, 'alle Seiten gelesen – Entfolgte dürfen wegfallen');
   assert.equal(seen.length, 2);
   assert.match(seen[0].url, /^https:\/\/api\.twitch\.tv\/helix\/channels\/followed\?user_id=42&first=100$/);
   assert.match(seen[1].url, /after=abc/);
@@ -215,4 +216,167 @@ test('Gefolgte über die offizielle Twitch-API (mit Weiterblättern)', async () 
   await assert.rejects(TW.followedChannels('42'), /Berechtigung|Lesen der gefolgten/);
   assert.equal(expired, 0);
   TW.configure({ fetch: (...a) => fetch(...a), auth: () => null, unauthorized: () => {} });
+});
+
+test('Clips: ID, aus GraphQL, Datei mit Zugangs-Token', () => {
+  assert.deepEqual(TW.parseId('twitch-clip:SleepyShakingKleeEagleEye-acAHcBoJm_B5sVBV'), { vod: null, login: null, clip: 'SleepyShakingKleeEagleEye-acAHcBoJm_B5sVBV' });
+  assert.equal(TW.isTwitchId('twitch-clip:a/b'), false);
+  assert.equal(TW.isTwitchId('twitch-clip:' + 'a'.repeat(101)), false);
+  const c = TW.toClip({
+    id: '2765134031',
+    slug: 'Sleepy-Klee_1',
+    title: 'Crash',
+    viewCount: 3570,
+    createdAt: '2026-11-27T21:09:30Z',
+    durationSeconds: 59.6,
+    thumbnailURL: 'https://static-cdn.jtvnw.net/t.jpg',
+    curator: { login: 'fan', displayName: 'Fan' },
+    game: { id: '1', name: 'Just Chatting', displayName: 'Just Chatting' },
+    broadcaster: { id: '552120296', login: 'Zackrawrr', displayName: 'zackrawrr', profileImageURL: 'https://x/a.png' },
+  });
+  assert.equal(c.id, 'twitch-clip:Sleepy-Klee_1');
+  assert.equal(c.kind, 'clip');
+  assert.equal(c.channelLogin, 'zackrawrr');
+  assert.equal(c.durationSec, 60);
+  assert.equal(c.views, 3570);
+  assert.equal(c.curator, 'Fan');
+  assert.equal(c.isLive, false);
+  assert.equal(TW.toClip({ slug: 'kaputt/../x' }), null);
+  // Kanal von außen (Kanalseite liefert ihn nur einmal)
+  assert.equal(TW.toClip({ slug: 'x' }, { login: 'Papaplatte', displayName: 'Papaplatte' }).channelLogin, 'papaplatte');
+
+  const clip = {
+    playbackAccessToken: { signature: 'sig1', value: '{"clip_slug":"x"}' },
+    videoQualities: [
+      { quality: '480', frameRate: 30, sourceURL: 'https://cdn.example/480/index.mp4' },
+      { quality: '1080', frameRate: 60, sourceURL: 'https://cdn.example/1080/index.mp4' },
+      { quality: '720', frameRate: 60, sourceURL: 'https://cdn.example/720/index.mp4' },
+      { quality: '360', frameRate: 30, sourceURL: 'http://unsicher.example/360.mp4' },
+    ],
+  };
+  const best = TW.clipSource(clip, 1080);
+  assert.equal(best.height, 1080);
+  const u = new URL(best.url);
+  assert.equal(u.searchParams.get('sig'), 'sig1');
+  assert.equal(u.searchParams.get('token'), '{"clip_slug":"x"}');
+  assert.equal(TW.clipSource(clip, 720).height, 720, 'höchstens die eingestellte Qualität');
+  assert.equal(TW.clipSource(clip, 240).height, 480, 'darunter: die kleinste (nur https)');
+  assert.equal(TW.clipSource({ videoQualities: clip.videoQualities }), null, 'ohne Token nichts');
+});
+
+test('Kanal: zuletzt live, Zeitplan, Videos nach Art, Clips im Zeitraum', async () => {
+  const now = Date.parse('2026-12-02T12:00:00Z');
+  assert.deepEqual(TW.toLastBroadcast({ startedAt: '2026-12-01T18:43:19Z', title: 'Werwölfe', game: { name: 'Just Chatting', displayName: 'Just Chatting' } }), {
+    startedAt: Date.parse('2026-12-01T18:43:19Z'),
+    title: 'Werwölfe',
+    game: { id: null, name: 'Just Chatting', displayName: 'Just Chatting', boxArt: null },
+  });
+  assert.equal(TW.toLastBroadcast({ startedAt: null }), null);
+  const sched = TW.toSchedule(
+    [
+      { id: 'b', startAt: '2026-12-04T18:00:00Z', endAt: '2026-12-04T22:00:00Z', title: 'Später', isCancelled: true, categories: [] },
+      { id: 'a', startAt: '2026-12-02T18:00:00Z', endAt: '2026-12-02T22:00:00Z', title: 'Heute', isCancelled: false, categories: [{ name: 'Minecraft', displayName: 'Minecraft' }] },
+      { id: 'alt', startAt: '2026-12-01T18:00:00Z', endAt: '2026-12-01T22:00:00Z', title: 'Gestern' },
+      { id: 'laeuft', startAt: '2026-12-02T11:00:00Z', endAt: '2026-12-02T13:00:00Z', title: 'Gerade' },
+      null,
+    ],
+    now,
+  );
+  assert.deepEqual(sched.map((s) => [s.id, s.cancelled]), [['laeuft', false], ['a', false], ['b', true]], 'vergangene fallen weg, nach Zeit sortiert');
+  assert.equal(sched[1].category.displayName, 'Minecraft');
+  assert.equal(TW.toSchedule(null).length, 0);
+
+  const queries = [];
+  TW.configure({
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body);
+      queries.push(body.query);
+      const user = { id: '1', login: 'papaplatte', displayName: 'Papaplatte', profileImageURL: null };
+      if (/clips\(/.test(body.query)) return new Response(JSON.stringify({ data: { user: { ...user, clips: { edges: [{ node: { slug: 'Clip-1', title: 'c', durationSeconds: 30 } }] } } } }));
+      return new Response(JSON.stringify({ data: { user: { ...user, videos: { edges: [{ cursor: 'c1', node: { id: '7', title: 'h' } }], pageInfo: { hasNextPage: true } } } } }));
+    },
+  });
+  const h = await TW.channelVideos('papaplatte', { type: 'highlight' });
+  assert.match(queries[0], /videos\(first: 30, after: \$after, sort: TIME, type: HIGHLIGHT\)/);
+  assert.deepEqual([h.items[0].id, h.items[0].channelLogin, h.next], ['twitch-vod:7', 'papaplatte', 'c1']);
+  await TW.channelVideos('papaplatte', { type: 'toString' });
+  assert.match(queries[1], /sort: TIME\)/, 'unbekannte Art: alle Videos');
+  const clips = await TW.channelClips('papaplatte', { period: 'month' });
+  assert.match(queries[2], /period: LAST_MONTH, sort: VIEWS_DESC/);
+  assert.deepEqual([clips.items[0].id, clips.items[0].channelLogin], ['twitch-clip:Clip-1', 'papaplatte']);
+  await assert.rejects(TW.channelClips('UNGÜLTIG!'), /Ungültiger Kanal/);
+  TW.configure({ fetch: (...a) => fetch(...a) });
+});
+
+test('Kategorie: Clips und Videos in der gewählten Sprache', async () => {
+  const queries = [];
+  TW.configure({
+    fetch: async (url, init) => {
+      queries.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ data: { game: { clips: { edges: [] }, videos: { edges: [{ node: { id: '5', title: 'v', owner: { login: 'Gronkh', displayName: 'GRONKH' } } }] } } } }));
+    },
+  });
+  await TW.categoryClips('Minecraft', { period: 'day', language: 'de' });
+  assert.match(queries[0].query, /period: LAST_DAY, sort: VIEWS_DESC, languages: \[DE\]/);
+  assert.equal(queries[0].variables.name, 'Minecraft');
+  await TW.categoryClips('Minecraft', { period: 'quatsch', language: '' });
+  assert.match(queries[1].query, /period: LAST_WEEK, sort: VIEWS_DESC\}/, 'ohne Sprache, Standard 7 Tage');
+  const v = await TW.categoryVideos('Minecraft', { language: 'en' });
+  assert.match(queries[2].query, /videos\(first: 60, sort: VIEWS, languages: \["en"\]\)/);
+  assert.deepEqual([v.items[0].id, v.items[0].channelLogin], ['twitch-vod:5', 'gronkh']);
+  await TW.categoryVideos('Minecraft', { language: '"]) { evil' });
+  assert.match(queries[3].query, /videos\(first: 60, sort: VIEWS\)/, 'nur bekannte Sprachen landen in der Abfrage');
+  // Namen aus dem Objekt-Prototyp sind keine Optionen
+  await TW.categoryClips('Minecraft', { period: 'toString', language: 'constructor' });
+  assert.match(queries[4].query, /period: LAST_WEEK, sort: VIEWS_DESC\}/);
+  assert.doesNotMatch(queries[4].query, /function|native code/);
+  TW.configure({ fetch: (...a) => fetch(...a) });
+});
+
+test('VOD-Spulvorschau aus Twitchs info.json (wie YouTubes Storyboard)', () => {
+  const url = 'https://d3stzm2eumvgb4.cloudfront.net/abc_papaplatte_1/storyboards/2946254203-info.json';
+  const info = [
+    { count: 200, width: 160, rows: 40, images: ['2946254203-low-0.jpg'], interval: 92, quality: 'low', cols: 5, height: 90 },
+    { count: 200, width: 220, rows: 10, images: ['2946254203-high-0.jpg', '2946254203-high-1.jpg'], interval: 92, quality: 'high', cols: 5, height: 124 },
+  ];
+  assert.deepEqual(TW.toStoryboard(info, url), {
+    template: 'https://d3stzm2eumvgb4.cloudfront.net/abc_papaplatte_1/storyboards/2946254203-high-$M.jpg',
+    intervalMs: 92000,
+    width: 220,
+    height: 124,
+    count: 200,
+    columns: 5,
+    rows: 10,
+  });
+  assert.equal(TW.toStoryboard([{ ...info[1], images: ['../böse.jpg'] }], url), null, 'nur bekannte Dateinamen');
+  assert.equal(TW.toStoryboard([{ ...info[1], cols: 0 }], url), null);
+  assert.equal(TW.toStoryboard(null, url), null);
+});
+
+test('Chat-Abzeichen als Bilder und Abzeichen-Schlüssel', () => {
+  const map = TW.toBadgeMap([
+    { setID: 'subscriber', version: '3096', title: '8-Year Subscriber', imageURL: 'https://static-cdn.jtvnw.net/badges/v1/a/2' },
+    { setID: 'moderator', version: '1', title: 'Moderator', imageURL: 'https://static-cdn.jtvnw.net/badges/v1/b/2' },
+    { setID: 'kaputt', version: '1', imageURL: 'javascript:alert(1)' },
+    null,
+  ]);
+  assert.deepEqual(Object.keys(map), ['subscriber/3096', 'moderator/1']);
+  assert.equal(map['subscriber/3096'].title, '8-Year Subscriber');
+  assert.deepEqual(badgeKeys('broadcaster/1,subscriber/3012,premium/1'), ['broadcaster/1', 'subscriber/3012', 'premium/1']);
+  assert.deepEqual(badgeKeys(''), []);
+  assert.deepEqual(badgeKeys('kaputt,a/b/c'), []);
+});
+
+test('Live-Benachrichtigung: nur wer seit dem letzten Blick live ging', () => {
+  const ch = (login, live) => ({ login, live: live ? { id: `twitch:${login}` } : null });
+  // Erster Blick: niemand ist "neu"
+  let r = TW.newlyLive(new Map(), [ch('a', true), ch('b', false)]);
+  assert.deepEqual(r.fresh, []);
+  // b geht live, a bleibt live, c kommt neu dazu (schon live) – nur b wird gemeldet
+  r = TW.newlyLive(r.seen, [ch('a', true), ch('b', true), ch('c', true)]);
+  assert.deepEqual(r.fresh.map((c) => c.login), ['b']);
+  // a geht offline und wieder live
+  r = TW.newlyLive(r.seen, [ch('a', false), ch('b', true), ch('c', true)]);
+  r = TW.newlyLive(r.seen, [ch('a', true), ch('b', true), ch('c', true)]);
+  assert.deepEqual(r.fresh.map((c) => c.login), ['a']);
 });

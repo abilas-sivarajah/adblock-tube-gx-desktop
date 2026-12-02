@@ -82,11 +82,19 @@ try {
   await win.click('#vChannel');
   await win.waitForSelector('#view-twchannel.active #twChannelHead h1', { timeout: 30_000 });
   await win.waitForSelector('#twChannelBody .tw-live-hero', { timeout: 30_000 });
-  console.log('[kanal]', await win.locator('#twChannelHead h1').textContent(), '|', await win.locator('#twChannelHead .channel-meta').textContent(), '|', await win.locator('#twChannelGrid .tw-card').count(), 'VODs');
+  console.log('[kanal]', await win.locator('#twChannelHead h1').textContent(), '|', await win.locator('#twChannelHead .channel-meta').textContent(), '|', await win.locator('#twChannelBody .tw-card[data-id^="twitch-vod:"]').count(), 'VODs');
   assert.equal(await win.evaluate(() => document.getElementById('watch').classList.contains('mini')), true, 'Stream läuft im Mini-Player weiter');
   await win.locator('#twChannelHead .tw-follow').click();
   await win.waitForFunction(() => document.querySelector('#twChannelHead .tw-follow')?.textContent === 'Folge ich');
   await shot(win, 'twitch-channel.png');
+  // Reiter Clips: beliebteste Clips, Zeitraum "Alle"
+  await win.click('#twChannelTabs button:has-text("Clips")');
+  await win.click('#twChannelBar .tw-chip:has-text("Alle")');
+  await win.waitForFunction(() => !/Lädt/.test(document.getElementById('twChannelStatus').textContent) && document.querySelector('#twChannelBar .tw-chip.active')?.textContent === 'Alle', null, { timeout: 30_000 });
+  const clipCount = await win.locator('#twChannelGrid .tw-card[data-id^="twitch-clip:"]').count();
+  console.log('[clips]', clipCount, 'Clips |', await win.locator('#twChannelStatus').textContent());
+  assert.ok(clipCount > 0 || /Keine Clips/.test(await win.locator('#twChannelStatus').textContent()), 'Reiter Clips zeigt nichts');
+  await win.click('#twChannelTabs button:has-text("Startseite")');
   await win.click('#btnHome');
   await win.waitForSelector('#twShelfFollowed:not([hidden]) #twFollowedGrid .tw-card', { timeout: 30_000 });
   console.log('[gefolgt]', await win.locator('#twFollowedHint').textContent());
@@ -143,8 +151,9 @@ try {
 
   // ---- VOD: Kanal mit Videos öffnen und eins abspielen
   await win.locator('#twSearchChannels .tw-channel-row', { hasText: 'MontanaBlack88' }).first().click();
-  await win.waitForSelector('#view-twchannel.active #twChannelGrid .tw-card', { timeout: 30_000 });
-  const vodCard = win.locator('#twChannelGrid .tw-card').first();
+  // Startseite des Kanals: "Neueste Videos" als eigener Abschnitt
+  await win.waitForSelector('#view-twchannel.active #twChannelBody .tw-card[data-id^="twitch-vod:"]', { timeout: 30_000 });
+  const vodCard = win.locator('#twChannelBody .tw-card[data-id^="twitch-vod:"]').first();
   const vodTitle = await vodCard.locator('.card-title').textContent();
   await vodCard.locator('.thumb').click();
   // Erst wenn das VOD wirklich läuft (vorher spielt noch der Live-Stream im Mini-Player)

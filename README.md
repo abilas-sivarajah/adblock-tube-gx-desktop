@@ -76,9 +76,19 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   Zuschauern, ein Klick startet den Stream), Kategorien und Suchbegriffe, dazu passende frühere Suchen; mit den
   Pfeiltasten wählen, Enter öffnet direkt. Die Ergebnisse zeigen Kategorien, Kanäle (mit „Mehr anzeigen“),
   **Live-Kanäle mit passendem Tag** (z. B. „deutsch“ oder „speedrun“) und **vergangene Videos**.
-- **Kanalseite:** Banner, Reiter **Startseite | Videos | Info** – läuft gerade ein Stream, steht er groß oben,
-  darunter die vergangenen Streams (VODs). **Folgen** speichert den Kanal auf dem PC – mit Twitch angemeldet
-  auch in deinem Twitch-Konto.
+- **Kanalseite:** Banner, Reiter **Startseite | Videos | Clips | Info** – läuft gerade ein Stream, steht er groß
+  oben, sonst wann er zuletzt live war und der nächste geplante Stream; darunter die neuesten Videos und die
+  beliebtesten Clips der Woche. **Videos** lassen sich filtern (vergangene Übertragungen, Highlights,
+  hochgeladen), **Clips** nach Zeitraum (24 Std., 7 Tage, 30 Tage, alle). **Info** zeigt auch den Zeitplan.
+  **Folgen** speichert den Kanal auf dem PC – mit Twitch angemeldet auch in deinem Twitch-Konto; wem du auf
+  twitch.tv nicht mehr folgst, der verschwindet beim nächsten Abgleich auch hier.
+- **Kategorien** mit den Reitern **Live-Kanäle | Videos | Clips** (in der gewählten Sprache).
+- **Clips abspielen:** direkt im Player als Datei, in der eingestellten höchsten Qualität.
+- **VODs:** Beim Fahren über die Zeitleiste zeigt ein Vorschaubild, was an der Stelle läuft (wie bei YouTube).
+- **Während des Streams:** Titel, Kategorie und Zuschauer frischen sich jede Minute auf; der Info-Bereich (**i**)
+  zeigt, seit wann der Stream läuft, Kategorie, Tags und den Kanal mit Folgen und Stern.
+- **Benachrichtigung, wenn ein Favorit live geht** (Kanäle mit Stern, abschaltbar unter Einstellungen → Twitch) –
+  ein Klick spielt den Stream ab. Auf Wunsch auch für alle gefolgten Kanäle.
 - **Ohne Werbung:** Der Werbeblocker aus Adblock GX überspringt Werbepausen: Der Stream läuft über eine
   zweite, werbefreie Twitch-Sitzung weiter (sofort in 360p – zwei getrennte Sitzungen als Android- und
   iOS-App –, dann wieder in voller Qualität). Nur wenn Twitch überall Werbung zeigt, kommt für die Dauer
@@ -86,16 +96,21 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   die Pause dann sofort ohne Wechsel. Abschaltbar unter Einstellungen → Twitch („Werbung als gesehen melden“).
   Ist die Werbung vorbei, geht es **sofort** auf die eigene Sitzung in voller Qualität zurück – auch wenn
   Twitch die Werbestücke noch minutenlang in der Playlist stehen lässt (nach Start-Werbung üblich).
+  Beim Wechsel zwischen den Sitzungen bleiben die Zeitstempel durchgehend, so springt der Player auch bei
+  einem Qualitätswechsel nicht zurück (früher wiederholten sich danach Stücke von ~2 s mehrmals hintereinander).
 - **Alle Kanäle spielen:** Etwa jeder dritte große Kanal kommt bei Twitch inzwischen als fMP4 (Bild und Ton
   in einer Datei) statt als MPEG-TS. GX Tube spielt beide Formate – auch durch die Werbepausen hindurch.
 - **Chat** rechts neben Live-Streams (mit 7TV-, BTTV- und FFZ-Emotes): startet ausgeblendet, mit **c**, dem
   Chat-Knopf oder vom Handy ein-/ausblenden.
-  Mitlesen geht ohne Konto, **schreiben** mit Twitch-Anmeldung.
+  Mitlesen geht ohne Konto, **schreiben** mit Twitch-Anmeldung; ein Klick auf einen Namen erwähnt ihn (@name).
+  Abzeichen (Moderator, VIP, Abo des Kanals …) erscheinen als Bilder wie auf twitch.tv, Links sind anklickbar
+  und öffnen im Browser.
+  Bricht die Verbindung still ab (z. B. nach dem Standby), verbindet sich der Chat selbst neu.
 - **Bei Twitch anmelden** (Einstellungen → Twitch): wie die Twitch-App auf dem Fernseher –
   der PC zeigt einen Code für **twitch.tv/activate** auf dem Handy, oder „Hier im Fenster“ öffnet die Seite
   mit schon eingetragenem Code. Das Passwort bekommt GX Tube nie; das Token bleibt verschlüsselt auf dem PC.
 - **Vom Handy streamen:** Die Android-App kann Twitch-Streams genauso an den PC schicken wie YouTube-Videos
-  (`twitch:<kanal>` / `twitch-vod:<id>`, siehe [PROTOCOL.md](PROTOCOL.md)).
+  (`twitch:<kanal>` / `twitch-vod:<id>` / `twitch-clip:<slug>`, siehe [PROTOCOL.md](PROTOCOL.md)).
 
 ## 🌟 Funktionen
 

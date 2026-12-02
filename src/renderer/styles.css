@@ -396,6 +396,10 @@ body.platform-twitch #searchInput:focus { border-color: var(--twitch); }
 .chat-line.mention { background: rgba(235,4,0,.18); }
 .chat-line.deleted .chat-text { color: #777; text-decoration: line-through; }
 .chat-name { font-weight: 700; }
+.chat-name[title] { cursor: pointer; }
+.chat-name[title]:hover { text-decoration: underline; }
+.chat-badge-img { display: inline-block; width: 18px; height: 18px; margin-right: 4px; vertical-align: -4px; }
+.chat-link { color: var(--twitch-2); text-decoration: underline; word-break: break-all; cursor: pointer; }
 .chat-badge { display: inline-block; margin-right: 4px; padding: 0 4px; border-radius: 3px; font-size: 10px; font-weight: 800; line-height: 16px; vertical-align: 1px; background: #444; }
 .chat-badge.broadcaster { background: #e91916; }
 .chat-badge.moderator { background: #00ad03; }
@@ -574,6 +578,16 @@ body.tw-side-collapsed .tw-side-row { justify-content: center; padding: 5px 0; }
 .tw-about h2 { margin: 0 0 6px; font-size: 18px; }
 .tw-about-followers { margin: 0 0 12px; color: var(--text-2); }
 .tw-about-desc { margin: 0 0 16px; white-space: pre-wrap; user-select: text; line-height: 1.5; }
+.tw-clip-badge { position: absolute; right: 8px; bottom: 8px; padding: 1px 6px; border-radius: 4px; background: var(--twitch); color: #fff; font-size: 11px; font-weight: 700; letter-spacing: .04em; }
+.tw-offline-box b { color: var(--text); }
+.tw-offline-box .tw-last-live { margin-top: 10px; font-size: 14px; }
+.tw-offline-box .tw-last-live .tw-game { color: var(--twitch-2); }
+.tw-schedule { list-style: none; margin: 0 0 16px; padding: 0; display: grid; gap: 8px; }
+.tw-schedule li { display: flex; gap: 14px; align-items: baseline; padding: 10px 12px; border-radius: 6px; background: #1f1f23; }
+.tw-schedule .when { flex: none; min-width: 170px; font-weight: 600; }
+.tw-schedule .what { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; }
+.tw-schedule li.cancelled { opacity: .55; text-decoration: line-through; }
+.tw-about h3 { margin: 18px 0 8px; font-size: 15px; }
 
 /* Favoriten (Stern) */
 :root { --fav: #f5c518; }

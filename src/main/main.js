@@ -1,7 +1,7 @@
 // GX Tube Desktop – Hauptprozess: Fenster, Tray, YouTube-Abfragen und der
 // Empfänger für die Android-App. Der Player selbst läuft im Fenster (renderer/).
 
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, net, powerSaveBlocker, screen, session as electronSession, shell } from 'electron';
+import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeImage, net, powerSaveBlocker, screen, session as electronSession, shell } from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as YT from './youtube.js';
@@ -146,6 +146,10 @@ async function start() {
   // Twitch-Anmeldung prüfen (verlangt Twitch stündlich) und Gefolgte übernehmen
   setTimeout(() => checkTwitchLogin().then(() => syncTwitchFollows()), 5000);
   setInterval(() => checkTwitchLogin(), 60 * 60 * 1000);
+  // Laufender Twitch-Stream: Titel, Kategorie, Zuschauer aktuell halten; Favoriten, die live gehen, melden
+  setInterval(() => refreshTwitchInfo(), 60 * 1000);
+  setTimeout(() => checkFavoritesLive(), 20 * 1000);
+  setInterval(() => checkFavoritesLive(), 2 * 60 * 1000);
 }
 
 app.on('before-quit', () => {
@@ -400,7 +404,10 @@ async function loadVideo({ video, startMs, exclude = [], fallback = false, notes
  */
 async function loadTwitch(token, video, resume, again) {
   await ensureTwitchToken();
-  const [info, play] = await Promise.allSettled([TW.watchInfo(video.id), TW.playback(video.id)]);
+  // VODs: Vorschaubilder für die Zeitleiste gleich mitholen (höchstens 2,5 s warten – sie sind nur Beiwerk)
+  const vod = TW.parseId(video.id)?.vod;
+  const storyboard = vod ? Promise.race([TW.vodStoryboard(vod).catch(() => null), new Promise((r) => setTimeout(() => r(null), 2500))]) : null;
+  const [info, play] = await Promise.allSettled([TW.watchInfo(video.id), TW.playback(video.id, { maxHeight: store.settings.maxQuality })]);
   if (token !== loadToken) return;
   const failed = info.status === 'rejected' && info.reason?.code === 'offline' ? info.reason : play.status === 'rejected' ? play.reason : null;
   if (failed) {
@@ -418,10 +425,70 @@ async function loadTwitch(token, video, resume, again) {
     send('player:details', { token, details: current.details });
   }
   const p = play.value;
-  current.stream = { kind: 'twitch', url: p.url, isLive: p.isLive, login: p.login, vod: p.vod, client: p.account ? 'Twitch (Konto)' : 'Twitch', account: p.account, viewer: p.viewer ?? null };
+  // Clips sind eine MP4-Datei mit Bild und Ton (ohne Werbung) – die spielt der Player direkt
+  current.stream = p.clip
+    ? { kind: 'progressive', url: p.url, isLive: false, clip: p.clip, maxHeight: p.height || null, client: 'Twitch-Clip' }
+    : { kind: 'twitch', url: p.url, isLive: p.isLive, login: p.login, vod: p.vod, client: p.account ? 'Twitch (Konto)' : 'Twitch', account: p.account, viewer: p.viewer ?? null, storyboard: storyboard ? await storyboard : null };
+  if (token !== loadToken) return;
   current.resolvedAt = Date.now();
   console.info(`[twitch] ${video.id}${p.account ? ' mit Konto' : ''}${again ? ' (neu geladen)' : ''}`);
   send('player:source', { token, video: current.video, stream: current.stream, startMs: p.isLive ? null : resume, maxQuality: store.settings.maxQuality });
+}
+
+/**
+ * Während ein Twitch-Live-Stream läuft: Titel, Kategorie und Zuschauer jede Minute auffrischen (wie
+ * twitch.tv). Ist der Stream inzwischen offline, bleibt alles stehen – das merkt der Player selbst.
+ */
+async function refreshTwitchInfo() {
+  const c = current;
+  if (!c || c.error || !c.video?.isLive || !/^twitch:/.test(c.video.id) || !c.stream) return;
+  if (playback.status !== 'playing' && playback.status !== 'buffering') return;
+  const info = await TW.watchInfo(c.video.id).catch(() => null);
+  if (!info || current !== c) return;
+  c.details = { twitch: info };
+  send('player:details', { token: c.token, details: c.details });
+  const v = c.video;
+  if (info.title !== v.title || info.channelName !== v.channelName) updateCurrentVideo({ ...v, title: info.title || v.title, channelName: info.channelName || v.channelName });
+}
+
+// Benachrichtigung, wenn ein Favorit (oder – eingeschaltet – ein gefolgter Kanal) live geht, wie twitch.tv.
+// Nur solange GX Tube läuft (auch im Infobereich).
+let liveSeen = new Map(); // Login → war beim letzten Blick live
+// Gezeigte Benachrichtigungen festhalten – sonst räumt der Garbage Collector sie weg und ein Klick bewirkt nichts
+const liveNotifications = new Set();
+
+async function checkFavoritesLive() {
+  const s = store.settings;
+  const watched = [...(s.twitchNotify ? store.twitchFavorites : []), ...(s.twitchNotifyFollowed ? store.twitchFollows : [])];
+  const logins = [...new Set(watched.map((f) => f.login))];
+  if (!logins.length || !Notification.isSupported()) {
+    liveSeen = new Map();
+    return;
+  }
+  const list = await TW.users(logins).catch(() => null);
+  if (!list) return;
+  // Wer zum ersten Mal beobachtet wird, zählt nicht – sonst käme beim Start eine Flut von Meldungen
+  const { seen, fresh } = TW.newlyLive(liveSeen, list);
+  liveSeen = seen;
+  const playing = current?.video?.id;
+  for (const c of fresh.slice(0, 5)) {
+    if (playing === c.live.id) continue;
+    const n = new Notification({
+      title: `${c.name} ist jetzt live`,
+      body: [c.live.game?.displayName, c.live.title].filter(Boolean).join(' – ').slice(0, 200),
+      icon: path.join(assets, 'icon.png'),
+      silent: false,
+    });
+    n.on('click', () => {
+      liveNotifications.delete(n);
+      showWindow();
+      session.play(sanitizeVideo({ ...c.live, channelLogin: c.login }), {});
+    });
+    n.on('close', () => liveNotifications.delete(n));
+    liveNotifications.add(n);
+    while (liveNotifications.size > 20) liveNotifications.delete(liveNotifications.values().next().value);
+    n.show();
+  }
 }
 
 let twitchRefreshing = null;
@@ -514,8 +581,9 @@ async function syncTwitchFollows({ report = false } = {}) {
       if (userId) TwitchAccount.setUser({ id: userId });
     }
     const list = await TW.followedChannels(userId);
-    console.info(`[twitch] ${list.length} gefolgte Kanäle aus dem Konto`);
-    if (store.mergeFollows(list)) send('twitch:follows', store.twitchFollows);
+    console.info(`[twitch] ${list.length} gefolgte Kanäle aus dem Konto${list.complete ? '' : ' (unvollständig)'}`);
+    // Ist die Liste vollständig, fallen auch Kanäle weg, denen das Konto inzwischen nicht mehr folgt
+    if (store.mergeFollows(list, { fromAccount: true, complete: list.complete === true })) send('twitch:follows', store.twitchFollows);
     if (report && list.length) toast(`${list.length} gefolgte Kanäle von Twitch übernommen`);
   } catch (err) {
     console.warn('[twitch] Gefolgte:', err?.message ?? err);
@@ -539,7 +607,8 @@ async function setTwitchFollow(channel, on) {
       console.warn('[twitch] Folgen:', error);
     }
   }
-  store.setFollowing(c, on);
+  // Im Konto gefolgt: verschwindet hier wieder, wenn das Konto später entfolgt (siehe syncTwitchFollows)
+  store.setFollowing({ ...c, account: synced }, on);
   send('twitch:follows', store.twitchFollows);
   return { following: on, synced, error };
 }
@@ -1099,8 +1168,13 @@ function setupIpc() {
   });
   ipcMain.handle('tw:searchChannels', (_e, q, cursor) => TW.searchChannels(String(q), String(cursor)));
   ipcMain.handle('tw:suggestions', (_e, q) => TW.suggestions(String(q).slice(0, 100)).catch(() => []));
+  ipcMain.handle('tw:categoryClips', (_e, name, period, language) => TW.categoryClips(String(name), { period: String(period ?? ''), language: String(language ?? '') }));
+  ipcMain.handle('tw:categoryVideos', (_e, name, language) => TW.categoryVideos(String(name), { language: String(language ?? '') }));
   ipcMain.handle('tw:channel', (_e, login) => TW.channel(String(login)));
-  ipcMain.handle('tw:channelMore', (_e, login, cursor) => TW.channelMore(String(login), String(cursor)));
+  ipcMain.handle('tw:channelMore', (_e, login, cursor, type) => TW.channelMore(String(login), String(cursor), String(type ?? 'all')));
+  ipcMain.handle('tw:channelVideos', (_e, login, type) => TW.channelVideos(String(login), { type: String(type ?? 'all') }));
+  ipcMain.handle('tw:channelClips', (_e, login, period) => TW.channelClips(String(login), { period: String(period ?? '') }));
+  ipcMain.handle('tw:badges', (_e, login) => TW.chatBadges(String(login)).catch(() => ({})));
   ipcMain.handle('tw:follows', () => store.twitchFollows);
   ipcMain.handle('tw:followed', () => twitchFollowed());
   ipcMain.handle('tw:favorites', () => store.twitchFavorites);

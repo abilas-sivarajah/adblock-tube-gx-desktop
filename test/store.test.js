@@ -83,6 +83,28 @@ test('Twitch-Favoriten: setzen, entfernen, auffrischen, gespeichert', () => {
   assert.equal(again.twitchFavorites[0].avatar, 'https://x/a.png');
 });
 
+test('Twitch-Gefolgte: aus dem Konto übernehmen, auf twitch.tv entfolgte fallen weg, eigene bleiben', () => {
+  const dir = tmp();
+  const s = new Store(dir);
+  // Nur auf diesem PC gefolgt (ohne Konto) und ein Eintrag von früher (ohne Herkunft)
+  s.setFollowing({ login: 'lokal', userId: null, name: 'Lokal', avatar: null, account: false }, true);
+  s.twitchFollows.push({ login: 'alt', userId: '9', name: 'Alt', avatar: null, since: 1 });
+  const fromAccount = (logins, complete) => Object.assign(logins.map((login) => ({ login, userId: login, name: login, avatar: null, followedAt: 5 })), { complete });
+  assert.equal(s.mergeFollows(fromAccount(['papaplatte', 'trymacs', 'alt'], true), { fromAccount: true, complete: true }), true);
+  assert.deepEqual(s.twitchFollows.map((f) => f.login).sort(), ['alt', 'lokal', 'papaplatte', 'trymacs']);
+  assert.equal(s.twitchFollows.find((f) => f.login === 'alt').account, true, 'jetzt als "im Konto" bekannt');
+  // Auf twitch.tv entfolgt: fällt weg – aber nur bei vollständiger Liste
+  assert.equal(s.mergeFollows(fromAccount(['papaplatte'], false), { fromAccount: true, complete: false }), false);
+  assert.equal(s.twitchFollows.length, 4, 'unvollständige Liste entfernt nichts');
+  assert.equal(s.mergeFollows(fromAccount(['papaplatte'], true), { fromAccount: true, complete: true }), true);
+  assert.deepEqual(s.twitchFollows.map((f) => f.login).sort(), ['lokal', 'papaplatte'], 'nur auf diesem PC gefolgte bleiben');
+  // Live-Abfrage frischt nur auf – fügt nichts hinzu und markiert nichts als "im Konto"
+  assert.equal(s.mergeFollows([{ login: 'fremd', name: 'Fremd' }, { login: 'lokal', name: 'Lokal Neu' }]), true);
+  assert.deepEqual(s.twitchFollows.map((f) => f.login).sort(), ['lokal', 'papaplatte']);
+  assert.equal(s.twitchFollows.find((f) => f.login === 'lokal').name, 'Lokal Neu');
+  assert.ok(!s.twitchFollows.find((f) => f.login === 'lokal').account);
+});
+
 test('Unlesbare Bibliothek wird gesichert statt überschrieben', () => {
   const dir = tmp();
   fs.writeFileSync(path.join(dir, 'library.json'), '{"subscriptions": [kaputt');

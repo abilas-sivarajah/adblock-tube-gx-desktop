@@ -1249,7 +1249,7 @@ function bindSeek() {
   });
 }
 
-/** Tooltip über der Zeitleiste: Vorschaubild (YouTube-Storyboard), Kapitel und Zeit. */
+/** Tooltip über der Zeitleiste: Vorschaubild (Storyboard von YouTube bzw. Twitch-VOD), Kapitel und Zeit. */
 function showSeekTip(f) {
   const tip = $('seekTooltip');
   const total = player.durationMs;
@@ -1261,7 +1261,7 @@ function showSeekTip(f) {
   const ci = chapterAt(chapters, ms);
   $('seekChapter').hidden = ci < 0;
   if (ci >= 0) $('seekChapter').textContent = chapters[ci].title;
-  const frame = isTwitch(state.video) ? null : storyboardFrame(state.stream?.storyboard, ms, total);
+  const frame = storyboardFrame(state.stream?.storyboard, ms, total);
   const preview = $('seekPreview');
   preview.hidden = !frame;
   if (frame) {
@@ -1636,8 +1636,7 @@ function renderInfo() {
     return;
   }
   if (isTwitch(v)) {
-    $('infoSub').textContent = 'Twitch';
-    main.append(el('p', 'info-note', 'Für Twitch gibt es hier keine Beschreibung – mehr steht auf der Kanalseite.'));
+    renderTwitchInfo(v, main);
     comments.replaceChildren();
     return;
   }
@@ -2095,6 +2094,8 @@ async function renderSettings() {
   f.append(el('h3', null, 'Twitch'));
   f.append(Twitch.accountRow());
   f.append(toggleRow('Chat gleich zeigen', 'Den Stream-Chat sofort neben Live-Streams öffnen. Sonst startet er ausgeblendet – einblenden mit „c“, dem Chat-Knopf oder vom Handy', 'twitchChatOpen'));
+  f.append(toggleRow('Melden, wenn Favoriten live gehen', 'Benachrichtigung, sobald ein Kanal mit Stern einen Stream startet – solange GX Tube läuft (auch im Infobereich). Ein Klick darauf spielt den Stream ab', 'twitchNotify'));
+  f.append(toggleRow('Auch für alle gefolgten Kanäle melden', 'Wie twitch.tv: bei jedem Kanal, dem du folgst (höchstens 5 Meldungen auf einmal)', 'twitchNotifyFollowed'));
   const adRow = el('div', 'set-row');
   const adLabel = el('div', 'label');
   adLabel.append(el('b', null, 'Twitch-Werbeblocker'), el('span', null, 'Aus Adblock GX: überspringt Werbepausen – der Stream läuft über eine werbefreie zweite Sitzung weiter. Nur wenn Twitch überall Werbung zeigt, kommt so lange ein schwarzes Bild. Immer an.'));
@@ -2387,7 +2388,59 @@ function renderTwitchControls() {
   $('btnSpeed').hidden = tw && v.isLive;
 }
 
+/** Info-Bereich bei Twitch: Titel, Kategorie, seit wann live bzw. Aufrufe, Kanal mit Folgen und Stern. */
+function renderTwitchInfo(v, main) {
+  const t = state.details?.twitch ?? null;
+  const clip = v.id.startsWith('twitch-clip:');
+  const kind = clip ? 'Clip' : v.isLive ? 'Live' : 'Video';
+  $('infoSub').textContent = ['Twitch', kind, t?.isLive && t.viewers ? `${count(t.viewers)} Zuschauer` : t?.views ? `${count(t.views)} Aufrufe` : null].filter(Boolean).join(' · ');
+  main.append(el('h3', 'info-title', t?.title || v.title || ''));
+  const chips = el('div', 'info-chips');
+  if (t?.isLive && t.startedAt) chips.append(el('span', 'chip', `Live seit ${new Date(t.startedAt).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })} Uhr`));
+  if (!t?.isLive && t?.publishedAt) chips.append(el('span', 'chip', relativeTime(t.publishedAt)));
+  if (t?.curator) chips.append(el('span', 'chip', `Geclippt von ${t.curator}`));
+  if (t?.game?.displayName) {
+    const b = el('button', 'chip action', t.game.displayName);
+    b.title = 'Kategorie öffnen';
+    b.addEventListener('click', () => {
+      if (state.fullscreen) gx.setFullscreen(false);
+      Twitch.openCategory(t.game.name);
+    });
+    chips.append(b);
+  }
+  for (const tag of t?.tags ?? []) chips.append(el('span', 'chip', tag));
+  if (chips.childElementCount) main.append(chips);
+  const login = currentChannelId();
+  const name = v.channelName || t?.channelName;
+  if (login && name) {
+    const row = el('div', 'info-channel');
+    const avatar = el('img', 'info-avatar');
+    if (t?.avatar) avatar.src = t.avatar;
+    avatar.alt = '';
+    const text = el('div', 'info-channel-text');
+    const b = el('b', 'card-channel', name);
+    b.title = 'Zum Kanal';
+    b.addEventListener('click', () => {
+      if (state.fullscreen) gx.setFullscreen(false);
+      Twitch.openChannel(login, name);
+    });
+    text.append(b);
+    if (t?.followers != null) text.append(el('span', null, `${count(t.followers)} Follower`));
+    const ch = { login, userId: t?.channelUserId ?? null, name, avatar: t?.avatar ?? null };
+    row.append(avatar, text, Twitch.favoriteButton(ch), Twitch.followButton(ch));
+    main.append(row);
+  }
+  if (!t) main.append(el('p', 'info-note', 'Lädt …'));
+}
+
 function openTwitchQualityMenu() {
+  const s0 = state.stream;
+  if (s0?.clip) {
+    // Clips sind eine einzelne Datei – die Qualität steht beim Laden fest (bis zur maximalen Qualität)
+    const note = `Twitch-Clip als ${qualityLabel(s0.maxHeight)}-Datei · höchstens ${qualityLabel(state.settings?.maxQuality)} (Einstellungen → Höchste Qualität)`;
+    openMenu($('btnQuality'), [{ note, small: true }], { title: 'Qualität', above: true });
+    return;
+  }
   const tracks = player.variants();
   const label = (t) => `${t.height}p${t.frameRate >= 50 ? Math.round(t.frameRate) : ''}`;
   const items = [{ label: 'Automatisch', checked: player.fixedHeight === 0, run: () => player.setQuality(0) }];
@@ -2405,7 +2458,12 @@ let chatStick = true;
 // Chat gewünscht? Beim Start ausgeblendet (außer in den Einstellungen anders gewählt), danach gilt die letzte Wahl
 let chatWanted = null;
 const CHAT_MAX = 250;
+// Ersatz, solange die Abzeichen-Bilder (global und vom Kanal) noch nicht da sind
 const BADGES = { broadcaster: ['▶', 'Streamer'], moderator: ['MOD', 'Moderator'], vip: ['VIP', 'VIP'], subscriber: ['★', 'Abonnent'] };
+let chatBadgeMap = {}; // 'setID/version' → { url, title }
+let chatBadgeFor = null;
+// Links im Chat (wie auf twitch.tv anklickbar – sie öffnen im Browser)
+const CHAT_LINK = /\b(?:https?:\/\/|www\.)[^\s<>"]+/gi;
 const NAME_COLORS = ['#ff7f50', '#1e90ff', '#9acd32', '#ff69b4', '#daa520', '#5f9ea0', '#00ff7f', '#b22222', '#d2691e', '#8a2be2', '#2e8b57', '#ff4500'];
 
 function bindChat() {
@@ -2456,6 +2514,7 @@ async function startChat(login) {
   chatLogin = login;
   $('chatSub').textContent = login;
   if (chat.channel !== login) $('chatList').replaceChildren(el('div', 'chat-line system', `Willkommen im Chat von ${login}!`));
+  loadChatBadges(login);
   const auth = await gx.twitchChatAuth().catch(() => null);
   if (chatLogin !== login) return;
   chat.join(login, auth);
@@ -2506,22 +2565,80 @@ function nameColor(color, login) {
   return `rgb(${mix(r)}, ${mix(g)}, ${mix(b)})`;
 }
 
+async function loadChatBadges(login) {
+  if (chatBadgeFor === login) return;
+  chatBadgeFor = login;
+  chatBadgeMap = {};
+  const map = await gx.twitchBadges(login).catch(() => null);
+  if (chatBadgeFor === login && map && typeof map === 'object') chatBadgeMap = map;
+}
+
+/** Text einer Chat-Nachricht mit anklickbaren Links. */
+function appendChatText(box, text) {
+  let at = 0;
+  for (const m of text.matchAll(CHAT_LINK)) {
+    // Satzzeichen am Ende gehören nicht zur Adresse
+    const url = m[0].replace(/[.,!?;:)\]}'"]+$/, '');
+    if (url.length < 5) continue;
+    box.append(document.createTextNode(text.slice(at, m.index)));
+    const a = el('a', 'chat-link', url);
+    const href = /^https?:/i.test(url) ? url : `https://${url}`;
+    a.href = href;
+    a.title = `${href} im Browser öffnen`;
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      gx.openExternal(href);
+    });
+    box.append(a);
+    at = m.index + url.length;
+  }
+  box.append(document.createTextNode(text.slice(at)));
+}
+
+function mentionInChat(login) {
+  if ($('chatForm').hidden) {
+    toast('Zum Schreiben im Chat bei Twitch anmelden (Einstellungen → Twitch)');
+    return;
+  }
+  const input = $('chatInput');
+  const tag = `@${login} `;
+  if (!input.value.includes(tag.trim())) input.value = (input.value.trim() ? input.value.trim() + ' ' : '') + tag;
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
 function addChatLine(m) {
   const list = $('chatList');
   const line = el('div', 'chat-line' + (m.system ? ' system' : '') + (m.highlight ? ' highlight' : '') + (m.mention ? ' mention' : '') + (m.self ? ' self' : ''));
   line.dataset.id = m.id;
   if (m.login) line.dataset.login = m.login;
   if (!m.system) {
-    for (const b of m.badges ?? []) {
-      const badge = BADGES[b];
+    const keys = m.badgeKeys?.length ? m.badgeKeys : (m.badges ?? []).map((b) => `${b}/1`);
+    for (const key of keys) {
+      const pic = chatBadgeMap[key];
+      if (pic) {
+        const img = el('img', 'chat-badge-img');
+        img.src = pic.url;
+        img.alt = '';
+        img.title = pic.title;
+        line.append(img);
+        continue;
+      }
+      const set = key.split('/')[0];
+      const badge = BADGES[set];
       if (badge) {
-        const span = el('span', `chat-badge ${b}`, badge[0]);
+        const span = el('span', `chat-badge ${set}`, badge[0]);
         span.title = badge[1];
         line.append(span);
       }
     }
     const name = el('span', 'chat-name', m.name);
     name.style.color = nameColor(m.color, m.login);
+    // Wie auf twitch.tv: Klick auf den Namen erwähnt ihn im Eingabefeld
+    if (m.login && !m.self) {
+      name.title = `@${m.login} erwähnen`;
+      name.addEventListener('click', () => mentionInChat(m.login));
+    }
     line.append(name, document.createTextNode(m.action ? ' ' : ': '));
   }
   const body = el('span', m.action ? 'chat-text action' : 'chat-text');
@@ -2532,7 +2649,7 @@ function addChatLine(m) {
       img.alt = f.name;
       img.title = f.name;
       body.append(img);
-    } else body.append(document.createTextNode(f.text));
+    } else appendChatText(body, f.text);
   }
   if (m.action && !m.system) body.style.color = nameColor(m.color, m.login);
   line.append(body);

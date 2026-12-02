@@ -28,4 +28,15 @@ zurückliegt, sofort nehmen statt bis zu 6 s schwarzes Bild. Getestet in `test/t
 - **Ad-Spoofing nur für laufende Werbung**: Alte Werbestücke weiter oben im Fenster werden nicht (noch
   einmal) als gesehen gemeldet.
 
+**Eigene Änderung (2026-12-02)**, ebenfalls beim Aktualisieren übernehmen: **Zeitstempel ohne Sprung**
+(`opdt`, `tl.pdtShift`, `tl.outEnd`, `tagsOf`). Shaka legt die Stücke nach `EXT-X-PROGRAM-DATE-TIME` auf
+seine Zeitachse und rechnet einen Sprung an einem Bruch für jede Qualitätsstufe getrennt heraus. Beim
+Wechsel auf eine Quelle, die ein paar Sekunden zurückliegt (Sekunden kommen doppelt), und nach dem
+schwarzen Ersatzbild (Werbezeit übersprungen, Ersatz-Stücke ohne Zeitstempel) sprang der Zeitstempel.
+Wechselte Shaka danach die Qualität, passte die Zeitachse der neuen Stufe nicht mehr zur alten: Stücke
+kamen immer wieder doppelt (je ~2 s, oft 7–9 Mal hintereinander) oder wurden übersprungen, bis der
+Sprung aus dem Fenster gerutscht war. Jetzt läuft der Zeitstempel in allen weitergegebenen Playlisten
+ohne Sprung weiter (auch über die Ersatz-Stücke), ein Stück behält seinen Zeitstempel. Getestet in
+`test/twitch-adblock.test.js` (Zeitstempel-Fälle).
+
 `test-e2e/twitch-ad-test.mjs` spielt Werbepausen im echten Programm durch (MPEG-TS- und fMP4-Kanäle).

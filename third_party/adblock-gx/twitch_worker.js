@@ -19,6 +19,9 @@
 //   a change of source is a discontinuity, aligned by EXT-X-PROGRAM-DATE-TIME so nothing repeats
 //   or jumps. (Sessions number their segments differently; lower numbers make the player wait
 //   forever - that is why the previous version stayed on the backup until the next reload.)
+//   The EXT-X-PROGRAM-DATE-TIME handed on runs on without a jump across a change of source, too:
+//   Shaka places segments by it and corrects a jump separately for each quality - after a quality
+//   change seconds came twice, again and again, as long as the jump stood in the playlist.
 // - If no source is ad-free (a streamer's ad break reaches every player type), the ad segments
 //   are cut out and replaced by black, silent 1.024 s segments ("hold"), and the page shows its
 //   hint over the player. The playlist never runs empty: an empty playlist makes the player
@@ -546,17 +549,31 @@
                 if (k || key) out.push(k || '#EXT-X-KEY:METHOD=NONE');
                 key = k;
             }
-            out.push.apply(out, e.tags);
+            out.push.apply(out, tagsOf(e));
             out.push(e.uri);
         });
         out.push.apply(out, tail);
         return out.join('\n') + '\n';
     }
 
+    // The segment's tags with its time on the player's timeline (`opdt`) as EXT-X-PROGRAM-DATE-TIME.
+    // Without `opdt` (VODs) the tags stay as they are.
+    function tagsOf(e) {
+        if (e.opdt === undefined) return e.tags;
+        const tags = e.tags.filter(function (l) { return !l.startsWith('#EXT-X-PROGRAM-DATE-TIME:'); });
+        if (e.opdt === null) return tags;
+        const at = tags.findIndex(function (l) { return l.startsWith('#EXTINF:'); });
+        tags.splice(at < 0 ? tags.length : at, 0, '#EXT-X-PROGRAM-DATE-TIME:' + new Date(Math.round(e.opdt)).toISOString());
+        return tags;
+    }
+
     // ---- one timeline for everything the player gets ----
+    // lastEnd: end of the newest segment handed on, by the source's own time (aligns the next source).
+    // outEnd: the same on the player's timeline; pdtShift: player's time minus the current source's.
     function newTimeline(source) {
         return {source: source, switched: false, epoch: 0, offset: 0, dsShift: 0, boundary: -Infinity,
-                lastOut: -1, lastDs: 0, lastEnd: 0, lastHoldAt: 0, holdSeq: 0, hist: new Map()};
+                lastOut: -1, lastDs: 0, lastEnd: 0, lastHoldAt: 0, holdSeq: 0, hist: new Map(),
+                pdtShift: 0, outEnd: 0};
     }
 
     // The first segment of `segs` the player does not have yet (by time), or null if there is none.
@@ -588,6 +605,9 @@
             tl.offset = tl.boundary - cand.seq;
             tl.dsShift = tl.lastDs + 1 - cand.ds;
             tl.switched = true;
+            // the player's time runs on where it stopped - also when the new source is a few seconds
+            // behind (they come twice) or the ad's time is skipped
+            if (cand.pdt !== null && tl.outEnd) tl.pdtShift = tl.outEnd - cand.pdt;
         }
         return true;
     }
@@ -637,7 +657,8 @@
             if (out < tl.boundary) return;
             cur.push({out: out, ds: s.ds + tl.dsShift, disc: s.disc || out === tl.boundary, map: s.map, key: s.key,
                       seq: s.seq, tags: strip ? s.tags.filter(function (l) { return !isAdLine(l); }) : s.tags,
-                      uri: s.uri, dur: s.dur, pdt: s.pdt, ad: s.ad, epoch: tl.epoch});
+                      uri: s.uri, dur: s.dur, pdt: s.pdt, ad: s.ad, epoch: tl.epoch,
+                      opdt: s.pdt !== null ? s.pdt + tl.pdtShift : null});
         });
         const hist = tl.hist.get(url) || [];
         let entries = hist;
@@ -659,6 +680,7 @@
         if (last.out > tl.lastOut) {
             tl.lastOut = last.out;
             tl.lastDs = last.ds;
+            if (last.opdt !== null) tl.outEnd = last.opdt + last.dur * 1000;
         }
         if (last.pdt !== null) tl.lastEnd = Math.max(tl.lastEnd, last.pdt + last.dur * 1000);
         if (verbatim) return verbatim;
@@ -671,9 +693,11 @@
     function hold(ctx, url, src) {
         const tl = ctx.tl;
         const now = Date.now();
+        const last = src.segs[src.segs.length - 1];
         if (tl.lastOut < 0) {
             tl.lastOut = src.segs[0].seq - 1;
             tl.lastDs = src.segs[0].ds;
+            if (last.pdt !== null) tl.outEnd = last.pdt + last.dur * 1000;
         }
         const count = tl.lastHoldAt ? Math.min(3, Math.max(1, Math.round((now - tl.lastHoldAt) / 1024))) : 2;
         tl.lastHoldAt = now;
@@ -683,13 +707,14 @@
             tl.holdSeq++;
             tl.lastOut++;
             tl.lastDs++;
+            // on the player's timeline right behind what it has, like every other segment
             entries.push({out: tl.lastOut, ds: tl.lastDs, disc: true, map: null, key: null, seq: tl.lastOut,
                           tags: ['#EXTINF:1.024,live'], uri: HOLD_URL + '?n=' + tl.holdSeq, dur: 1.024, pdt: null,
-                          ad: true, epoch: tl.epoch});
+                          ad: true, epoch: tl.epoch, opdt: tl.outEnd || null});
+            if (tl.outEnd) tl.outEnd += 1024;
         }
         tl.source = 'hold';
         tl.switched = true;
-        const last = src.segs[src.segs.length - 1];
         if (last.pdt !== null) tl.lastEnd = Math.max(tl.lastEnd, last.pdt + last.dur * 1000);
         tl.hist.set(url, entries);
         const td = Math.max(2, Math.ceil(parseFloat((src.header.find(function (l) {

@@ -77,7 +77,13 @@ test('Twitch-Streams und -VODs vom Handy', () => {
   assert.equal(vod.durationSec, 15270);
   assert.equal(vod.channelLogin, null, 'nur kleingeschriebene Logins');
   assert.equal(sanitizeVideo({ id: 'twitch-vod:1', channelLogin: 'montanablack88' }).channelLogin, 'montanablack88');
-  for (const id of ['twitch:', 'twitch:Trymacs', 'twitch:../x', 'twitch-vod:abc', 'twitch:' + 'a'.repeat(26)]) assert.throws(() => sanitizeVideo({ id }), ProtocolError, id);
+  // Clips: Slug mit Groß-/Kleinbuchstaben, Ziffern, - und _
+  const clip = sanitizeVideo({ id: 'twitch-clip:SleepyShakingKleeEagleEye-acAHcBoJm_B5sVBV', channelLogin: 'zackrawrr', durationSec: 30 });
+  assert.equal(clip.platform, 'twitch');
+  assert.equal(clip.isLive, false);
+  assert.equal(clip.durationSec, 30);
+  assert.equal(clip.channelLogin, 'zackrawrr');
+  for (const id of ['twitch:', 'twitch:Trymacs', 'twitch:../x', 'twitch-vod:abc', 'twitch:' + 'a'.repeat(26), 'twitch-clip:', 'twitch-clip:a/b', 'twitch-clip:' + 'a'.repeat(101)]) assert.throws(() => sanitizeVideo({ id }), ProtocolError, id);
   // In der Warteschlange gemischt mit YouTube
   const play = parseCommand({ type: 'play', video: { id: 'twitch:papaplatte' }, queue: [{ id: 'dQw4w9WgXcQ' }, { id: 'twitch:papaplatte' }] });
   assert.deepEqual(play.queue.map((v) => v.id), ['dQw4w9WgXcQ', 'twitch:papaplatte']);

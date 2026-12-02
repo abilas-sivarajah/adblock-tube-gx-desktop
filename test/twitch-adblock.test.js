@@ -320,3 +320,69 @@ test('Hängt das Melden der Werbung, wartet der Player nicht darauf', async () =
   assert.ok(!p.segs.some((s) => s.ad), 'Werbung weg (Brücke)');
   assert.equal(holds(p), 0);
 });
+
+// ---- Zeitstempel: Shaka legt die Stücke nach EXT-X-PROGRAM-DATE-TIME auf seine Zeitachse und rechnet
+// einen Sprung für jede Qualitätsstufe getrennt heraus. Sprang der Zeitstempel beim Wechsel der Quelle,
+// passte nach einem Qualitätswechsel die Zeitachse nicht mehr: Shaka spielte Sekunden immer wieder doppelt.
+
+/**
+ * Jedes Stück hat einen Zeitstempel, der genau ans vorige Stück anschließt (auch über Playlisten hinweg),
+ * und ein Stück behält seinen Zeitstempel. [seen]: Nummer → { pdt, dur } aus früheren Playlisten.
+ */
+function assertSmoothTime(p, seen, what) {
+  for (const s of p.segs) {
+    assert.ok(s.tags.some((l) => l.startsWith('#EXT-X-PROGRAM-DATE-TIME:')), `${what}: Stück ${s.seq} ohne Zeitstempel`);
+    const before = seen.get(s.seq - 1);
+    if (before) {
+      const jump = s.pdt - (before.pdt + before.dur * 1000);
+      assert.ok(Math.abs(jump) <= 2, `${what}: Zeitsprung von ${jump} ms vor Stück ${s.seq}`);
+    }
+    const known = seen.get(s.seq);
+    if (known) assert.equal(s.pdt, known.pdt, `${what}: Stück ${s.seq} hat jetzt einen anderen Zeitstempel`);
+    seen.set(s.seq, { pdt: s.pdt, dur: s.dur });
+  }
+}
+
+test('Brücke liegt ein paar Sekunden zurück: die Zeitstempel laufen trotzdem ohne Sprung weiter', async () => {
+  const tw = fakeTwitch();
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of ['native', ...ALL_HQ, 'picture-by-picture']) tw.ads.add(s);
+  tw.lag.autoplay = 3; // 6 s hinter dem, was der Player schon hat: diese Sekunden kommen doppelt
+  tw.head++;
+  const p = await tw.refresh();
+  assert.match(last(p).uri, /\/autoplay\//);
+  assertSmoothTime(p, seen, 'Wechsel auf die Brücke');
+  for (let i = 0; i < 3; i++) {
+    tw.head++;
+    assertSmoothTime(await tw.refresh(), seen, 'auf der Brücke');
+  }
+  tw.ads.clear();
+  for (let i = 0; i < 5; i++) {
+    tw.head++;
+    assertSmoothTime(await tw.refresh(), seen, 'zurück zur eigenen Sitzung');
+  }
+  assert.match(last(await tw.refresh()).uri, /\/native\//, 'wieder auf der eigenen Sitzung');
+});
+
+test('Schwarzes Ersatzbild: die Zeitstempel laufen durch, danach geht es live ohne Sprung weiter', async () => {
+  const tw = fakeTwitch();
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of ['native', ...ALL_HQ, 'autoplay', 'picture-by-picture']) tw.ads.add(s);
+  for (let i = 0; i < 4; i++) {
+    tw.head++;
+    const p = await tw.refresh();
+    assert.ok(holds(p) > 0, 'schwarzes Ersatzbild');
+    assertSmoothTime(p, seen, 'Ersatzbild');
+  }
+  tw.ads.clear();
+  for (let i = 0; i < 4; i++) {
+    tw.head++;
+    const p = await tw.refresh();
+    assertSmoothTime(p, seen, 'nach der Werbung');
+  }
+  assert.match(last(await tw.refresh()).uri, /\/native\//, 'live auf der eigenen Sitzung');
+});

@@ -3,6 +3,10 @@
 
 const IRC_URL = 'wss://irc-ws.chat.twitch.tv:443';
 const MAX_BACKOFF = 30_000;
+// Twitch schickt etwa alle 5 Minuten ein PING. Ist so lange gar nichts gekommen (z. B. nach dem Standby),
+// fragen wir selbst nach – bleibt auch das ohne Antwort, ist die Verbindung tot: neu verbinden.
+const QUIET_PING_MS = 4 * 60_000;
+const QUIET_DEAD_MS = 5 * 60_000;
 
 // ------------------------------------------------------------------ IRC lesen
 
@@ -94,6 +98,11 @@ function badgeNames(tag) {
     .split(',')
     .map((b) => b.split('/')[0])
     .filter(Boolean);
+}
+
+/** Badges als Schlüssel für die Bilder ("subscriber/12") – in der Reihenfolge von Twitch. */
+export function badgeKeys(tag) {
+  return (tag || '').split(',').filter((b) => /^[\w-]+\/[\w-]+$/.test(b));
 }
 
 // ------------------------------------------------------------------ Fremd-Emotes
@@ -212,10 +221,18 @@ export class TwitchChat {
 
   #connect() {
     clearTimeout(this.timer);
+    clearInterval(this.watchdog);
     if (!this.channel) return;
     this.h.onState?.('connecting');
     const ws = new WebSocket(IRC_URL);
     this.ws = ws;
+    this.lastSeen = Date.now();
+    this.watchdog = setInterval(() => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      const quiet = Date.now() - this.lastSeen;
+      if (quiet > QUIET_DEAD_MS) ws.close();
+      else if (quiet > QUIET_PING_MS) ws.send('PING :tmi.twitch.tv');
+    }, 60_000);
     ws.onopen = () => {
       ws.send('CAP REQ :twitch.tv/tags twitch.tv/commands');
       if (this.auth) {
@@ -227,10 +244,12 @@ export class TwitchChat {
       ws.send(`JOIN #${this.channel}`);
     };
     ws.onmessage = (e) => {
+      this.lastSeen = Date.now();
       for (const line of String(e.data).split('\r\n')) if (line) this.#line(line);
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      clearInterval(this.watchdog);
       this.ws = null;
       this.h.onState?.('closed');
       // Neu verbinden, mit wachsender Pause
@@ -266,7 +285,7 @@ export class TwitchChat {
         break;
       case 'USERSTATE':
       case 'GLOBALUSERSTATE':
-        this.me = { name: m.tags['display-name'] || this.auth?.login, color: m.tags.color || null, badges: badgeNames(m.tags.badges) };
+        this.me = { name: m.tags['display-name'] || this.auth?.login, color: m.tags.color || null, badges: badgeNames(m.tags.badges), badgeKeys: badgeKeys(m.tags.badges) };
         break;
       case 'PRIVMSG':
         this.h.onMessage?.(this.#message(m));
@@ -309,6 +328,7 @@ export class TwitchChat {
       name: m.tags['display-name'] || login,
       color: m.tags.color || null,
       badges: badgeNames(m.tags.badges),
+      badgeKeys: badgeKeys(m.tags.badges),
       frags: fragments(text, m.tags.emotes, this.emotes),
       action: Boolean(action),
       self: false,
@@ -328,6 +348,7 @@ export class TwitchChat {
       name: this.me?.name || this.auth.login,
       color: this.me?.color ?? null,
       badges: this.me?.badges ?? [],
+      badgeKeys: this.me?.badgeKeys ?? [],
       frags: fragments(action ? action[1] : msg, '', this.emotes),
       action: Boolean(action),
       self: true,
@@ -337,6 +358,7 @@ export class TwitchChat {
 
   close() {
     clearTimeout(this.timer);
+    clearInterval(this.watchdog);
     const ws = this.ws;
     this.ws = null;
     this.channel = null;
