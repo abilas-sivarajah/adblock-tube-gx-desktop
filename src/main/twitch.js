@@ -8,14 +8,23 @@
 
 export const WEB_CLIENT = 'kimne78kx3ncx6brgo4mv6wki5h1ko'; // twitch.tv
 export const TV_CLIENT = 'ue6666qo983tsx6so1t0vnawi233wa'; // Twitch auf dem Fernseher (Anmeldung per Code)
-export const SCOPES = 'chat:read chat:edit user:read:follows user:edit:follows';
+/** Grundrechte: Chat lesen/schreiben, Folgen. */
+export const BASE_SCOPES = 'chat:read chat:edit user:read:follows user:edit:follows';
+/** Dazu alles für die /-Befehle im Chat (Moderation, Namensfarbe, Flüstern, Emotes …) – wie in der Android-App. */
+export const SCOPES =
+  BASE_SCOPES +
+  ' user:read:emotes user:manage:chat_color user:manage:whispers user:manage:blocked_users' +
+  ' moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:chat_settings' +
+  ' moderator:manage:announcements moderator:manage:shoutouts moderator:manage:warnings moderator:read:chatters' +
+  ' moderation:read channel:manage:moderators channel:manage:vips channel:read:vips channel:manage:raids' +
+  ' channel:edit:commercial channel:manage:broadcast';
 
 const GQL_URL = 'https://gql.twitch.tv/gql';
 const LOGIN = /^[a-z0-9_]{1,25}$/;
 const VOD = /^\d{1,15}$/;
-const CLIP = /^[A-Za-z0-9_-]{1,100}$/;
+const CLIP_SLUG = /^[A-Za-z0-9_-]{1,120}$/;
 // Live: 'twitch:<login>', VOD: 'twitch-vod:<id>', Clip: 'twitch-clip:<slug>'
-export const TWITCH_ID = /^twitch:[a-z0-9_]{1,25}$|^twitch-vod:\d{1,15}$|^twitch-clip:[A-Za-z0-9_-]{1,100}$/;
+export const TWITCH_ID = /^twitch:[a-z0-9_]{1,25}$|^twitch-vod:\d{1,15}$|^twitch-clip:[A-Za-z0-9_-]{1,120}$/;
 
 let fetchImpl = (...args) => fetch(...args);
 let authImpl = () => null; // → { token, clientId } oder null
@@ -27,6 +36,11 @@ export function configure({ fetch: f, auth, unauthorized } = {}) {
   if (unauthorized) onUnauthorized = unauthorized;
 }
 
+/** Für andere Module (Chat-Befehle): Anfrage mit dem eingestellten fetch und das Konto. */
+export const request = (...args) => fetchImpl(...args);
+export const account = () => authImpl();
+export const markUnauthorized = () => onUnauthorized();
+
 export class TwitchError extends Error {
   constructor(message, { code = null, signIn = false } = {}) {
     super(message);
@@ -37,16 +51,17 @@ export class TwitchError extends Error {
 
 // ------------------------------------------------------------------ IDs
 
-/** 'twitch:<login>' (live), 'twitch-vod:<id>' oder 'twitch-clip:<slug>' → { login }, { vod } bzw. { clip }. */
+/** 'twitch:<login>' (live), 'twitch-vod:<id>' oder 'twitch-clip:<slug>' → { login } bzw. { vod } bzw. { clip }. */
 export function parseId(id) {
   if (typeof id !== 'string' || !TWITCH_ID.test(id)) return null;
   if (id.startsWith('twitch-clip:')) return { vod: null, login: null, clip: id.slice(12) };
   return id.startsWith('twitch-vod:') ? { vod: id.slice(11), login: null } : { vod: null, login: id.slice(7) };
 }
 
+export const clipId = (slug) => `twitch-clip:${slug}`;
+
 export const liveId = (login) => `twitch:${String(login).toLowerCase()}`;
 export const vodId = (id) => `twitch-vod:${id}`;
-export const clipId = (slug) => `twitch-clip:${slug}`;
 export const isTwitchId = (id) => typeof id === 'string' && TWITCH_ID.test(id);
 export const validLogin = (login) => typeof login === 'string' && LOGIN.test(login.toLowerCase());
 
@@ -173,7 +188,7 @@ export function toVod(node, owner = null) {
 /** Ein Clip (id 'twitch-clip:<slug>'). [owner]: Kanal, falls der Clip ihn nicht selbst mitbringt. */
 export function toClip(node, owner = null) {
   const slug = node?.slug;
-  if (typeof slug !== 'string' || !CLIP.test(slug)) return null;
+  if (typeof slug !== 'string' || !CLIP_SLUG.test(slug)) return null;
   const b = node.broadcaster ?? owner;
   const login = b?.login?.toLowerCase() ?? '';
   return {
@@ -194,6 +209,14 @@ export function toClip(node, owner = null) {
     game: game(node.game),
     isLive: false,
   };
+}
+
+/** Zeiträume für Clips (wie auf twitch.tv). */
+export const CLIP_PERIODS = { day: 'LAST_DAY', week: 'LAST_WEEK', month: 'LAST_MONTH', all: 'ALL_TIME' };
+
+/** Beliebteste Clips eines Kanals im Zeitraum (Twitch blättert hier nicht weiter). */
+export async function clips(login, period = 'week') {
+  return (await channelClips(login, { period })).items;
 }
 
 export function toGame(node) {
@@ -306,7 +329,6 @@ export async function category(name, { language = '', cursor = null } = {}) {
 }
 
 // Zeiträume für Clips wie auf twitch.tv: 24 Stunden, 7 Tage, 30 Tage, alle
-const CLIP_PERIODS = { day: 'LAST_DAY', week: 'LAST_WEEK', month: 'LAST_MONTH', all: 'ALL_TIME' };
 const clipPeriod = (p) => pick(CLIP_PERIODS, p) ?? 'LAST_WEEK';
 
 /** Beliebteste Clips einer Kategorie im Zeitraum (Sprache wie bei den Streams). */
@@ -549,10 +571,10 @@ export async function watchInfo(id) {
   const t = parseId(id);
   if (!t) throw new TwitchError('Ungültiger Twitch-Stream');
   if (t.clip) {
-    const data = await gql(`query($slug: ID!) { clip(slug: $slug) { ${CLIP_FIELDS} } }`, { slug: t.clip });
+    const data = await gql(`query($slug: ID!) { clip(slug: $slug) { ${CLIP_FIELDS} videoOffsetSeconds video { id } broadcaster { followers { totalCount } } } }`, { slug: t.clip });
     const c = toClip(data.clip);
     if (!c) throw new TwitchError('Diesen Clip gibt es nicht mehr');
-    return c;
+    return { ...c, followers: data.clip.broadcaster?.followers?.totalCount ?? null, clipVod: data.clip.video?.id ?? null, clipOffset: Number(data.clip.videoOffsetSeconds) || 0 };
   }
   if (t.vod) {
     const data = await gql(`query($id: ID!) { video(id: $id) { ${VIDEO_FIELDS} owner { ${USER_FIELDS} followers { totalCount } } } }`, { id: t.vod });
@@ -567,7 +589,7 @@ export async function watchInfo(id) {
   return { ...toStream(u.stream, u), followers: u.followers?.totalCount ?? null };
 }
 
-// ------------------------------------------------------------------ Spul-Vorschau, Chat-Abzeichen
+// ------------------------------------------------------------------ Spul-Vorschau
 
 /**
  * Vorschaubilder für die Zeitleiste eines VODs aus Twitchs info.json – im Format von YouTubes Storyboard
@@ -595,35 +617,6 @@ export async function vodStoryboard(vod) {
   const res = await fetchImpl(url);
   if (!res.ok) return null;
   return toStoryboard(await res.json().catch(() => null), url);
-}
-
-/** Abzeichen → { 'setID/version': { url, title } } (nur https-Bilder). */
-export function toBadgeMap(list) {
-  const out = {};
-  for (const b of Array.isArray(list) ? list : []) {
-    if (!b?.setID || b.version == null || typeof b.imageURL !== 'string' || !/^https:\/\//.test(b.imageURL)) continue;
-    out[`${b.setID}/${b.version}`] = { url: b.imageURL, title: String(b.title || b.setID) };
-  }
-  return out;
-}
-
-let globalBadges = null; // Promise der globalen Abzeichen (einmal je Programmstart)
-
-/** Chat-Abzeichen als Bilder: die globalen (Moderator, VIP, Prime …), überschrieben von denen des Kanals (Abo, Bits). */
-export async function chatBadges(login) {
-  globalBadges ??= gql('query { badges { setID version title imageURL(size: DOUBLE) } }')
-    .then((d) => toBadgeMap(d.badges))
-    .catch((err) => {
-      globalBadges = null;
-      throw err;
-    });
-  const channel = validLogin(login)
-    ? gql('query($login: String!) { user(login: $login) { broadcastBadges { setID version title imageURL(size: DOUBLE) } } }', { login: login.toLowerCase() })
-        .then((d) => toBadgeMap(d.user?.broadcastBadges))
-        .catch(() => ({}))
-    : Promise.resolve({});
-  const [g, c] = await Promise.all([globalBadges.catch(() => ({})), channel]);
-  return { ...g, ...c };
 }
 
 // ------------------------------------------------------------------ Wiedergabe
@@ -677,18 +670,6 @@ export function clipSource(clip, maxHeight = 1080) {
   return { url: u.toString(), height: pick.height };
 }
 
-async function clipPlayback(slug, maxHeight) {
-  const data = await gql(
-    `query($slug: ID!) { clip(slug: $slug) { playbackAccessToken(params: {platform: "web", playerBackend: "mediaplayer", playerType: "site"}) { signature value } videoQualities { frameRate quality sourceURL } } }`,
-    { slug },
-    { clientId: WEB_CLIENT },
-  );
-  if (!data.clip) throw new TwitchError('Diesen Clip gibt es nicht mehr');
-  const src = clipSource(data.clip, maxHeight);
-  if (!src) throw new TwitchError('Twitch gibt diesen Clip gerade nicht heraus');
-  return { url: src.url, height: src.height, isLive: false, login: null, vod: null, clip: slug, account: false, viewer: null };
-}
-
 /**
  * Wiedergabe-Adresse für 'twitch:<login>' bzw. 'twitch-vod:<id>'. Angemeldet zuerst mit dem Konto
  * (Abo-Streams, Abonnenten ohne Werbung), sonst anonym. Clips ('twitch-clip:<slug>') sind eine
@@ -724,6 +705,21 @@ export async function playback(id, { maxHeight = 1080 } = {}) {
     }
   }
   throw lastError;
+}
+
+/** Clip: MP4-Datei in der besten Qualität bis [maxHeight], mit Twitchs Zugangs-Token. */
+export async function clipPlayback(slug, maxHeight = 1080) {
+  if (!CLIP_SLUG.test(slug ?? '')) throw new TwitchError('Ungültiger Clip');
+  const data = await gql(
+    'query($slug: ID!) { clip(slug: $slug) { broadcaster { login } playbackAccessToken(params: {platform: "web", playerBackend: "mediaplayer", playerType: "site"}) { signature value } videoQualities { frameRate quality sourceURL } } }',
+    { slug },
+    { clientId: WEB_CLIENT },
+  );
+  const c = data.clip;
+  if (!c) throw new TwitchError('Diesen Clip gibt es nicht mehr');
+  const src = clipSource(c, maxHeight);
+  if (!src) throw new TwitchError('Twitch gibt den Clip gerade nicht heraus');
+  return { url: src.url, isLive: false, login: c.broadcaster?.login?.toLowerCase() ?? null, vod: null, clip: slug, account: false, viewer: null, height: src.height };
 }
 
 // ------------------------------------------------------------------ Mit Konto
@@ -853,7 +849,13 @@ async function postForm(url, params) {
  * done liefert die Tokens { access_token, refresh_token, expires_at, scopes, client_id }.
  */
 export async function startDeviceLogin({ wait = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
-  const start = await postForm('https://id.twitch.tv/oauth2/device', { client_id: TV_CLIENT, scopes: SCOPES });
+  let scopes = SCOPES;
+  let start = await postForm('https://id.twitch.tv/oauth2/device', { client_id: TV_CLIENT, scopes });
+  // Nimmt Twitch die Rechte für die Chat-Befehle nicht an: mit den Grundrechten anmelden
+  if (!start.json.device_code && start.status >= 400 && start.status < 500) {
+    scopes = BASE_SCOPES;
+    start = await postForm('https://id.twitch.tv/oauth2/device', { client_id: TV_CLIENT, scopes });
+  }
   if (!start.ok || !start.json.device_code) throw new Error(`Twitch gibt gerade keinen Code heraus (${start.json.message ?? start.status})`);
   const { device_code: deviceCode, user_code: userCode, verification_uri: verificationUrl, expires_in: expiresIn = 1800, interval = 5 } = start.json;
   const expiresAt = Date.now() + expiresIn * 1000;
@@ -869,7 +871,7 @@ export async function startDeviceLogin({ wait = (ms) => new Promise((r) => setTi
         client_id: TV_CLIENT,
         device_code: deviceCode,
         grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-        scopes: SCOPES,
+        scopes,
       }).catch(() => null);
       if (!r) continue;
       if (r.ok && r.json.access_token) return tokensFrom(r.json, TV_CLIENT);

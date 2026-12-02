@@ -83,7 +83,8 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   **Folgen** speichert den Kanal auf dem PC – mit Twitch angemeldet auch in deinem Twitch-Konto; wem du auf
   twitch.tv nicht mehr folgst, der verschwindet beim nächsten Abgleich auch hier.
 - **Kategorien** mit den Reitern **Live-Kanäle | Videos | Clips** (in der gewählten Sprache).
-- **Clips abspielen:** direkt im Player als Datei, in der eingestellten höchsten Qualität.
+- **Clips abspielen:** direkt im Player als Datei, in der eingestellten höchsten Qualität (bis 1080p);
+  „Ganzen Stream ansehen“ in den Infos (`I`) springt an die Stelle im VOD.
 - **VODs:** Beim Fahren über die Zeitleiste zeigt ein Vorschaubild, was an der Stelle läuft (wie bei YouTube).
 - **Während des Streams:** Titel, Kategorie und Zuschauer frischen sich jede Minute auf; der Info-Bereich (**i**)
   zeigt, seit wann der Stream läuft, Kategorie, Tags und den Kanal mit Folgen und Stern.
@@ -100,12 +101,23 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   einem Qualitätswechsel nicht zurück (früher wiederholten sich danach Stücke von ~2 s mehrmals hintereinander).
 - **Alle Kanäle spielen:** Etwa jeder dritte große Kanal kommt bei Twitch inzwischen als fMP4 (Bild und Ton
   in einer Datei) statt als MPEG-TS. GX Tube spielt beide Formate – auch durch die Werbepausen hindurch.
-- **Chat** rechts neben Live-Streams (mit 7TV-, BTTV- und FFZ-Emotes): startet ausgeblendet, mit **c**, dem
-  Chat-Knopf oder vom Handy ein-/ausblenden.
-  Mitlesen geht ohne Konto, **schreiben** mit Twitch-Anmeldung; ein Klick auf einen Namen erwähnt ihn (@name).
-  Abzeichen (Moderator, VIP, Abo des Kanals …) erscheinen als Bilder wie auf twitch.tv, Links sind anklickbar
-  und öffnen im Browser.
-  Bricht die Verbindung still ab (z. B. nach dem Standby), verbindet sich der Chat selbst neu.
+- **Chat** rechts neben Live-Streams, wie in der Twitch-App: startet ausgeblendet, mit **c**, dem
+  Chat-Knopf oder vom Handy ein-/ausblenden. Mitlesen geht ohne Konto, **schreiben** mit Twitch-Anmeldung.
+  Abzeichen als Bilder, Emotes von Twitch, 7TV, BTTV und FFZ mit **Emote-Auswahl** (Smiley-Knopf, mit Suche),
+  **Antworten** auf Nachrichten, **@-Erwähnungen** mit Namensvorschlägen, `:kek` schlägt Emotes vor, **Tab**
+  vervollständigt. **`/`-Befehle** mit Vorschlägen und Erklärung (`/me`, `/color`, `/w`, `/block` …, für
+  Moderatoren `/ban`, `/timeout`, `/slow`, `/announce`, `/shoutout` …, für Streamer `/raid`, `/mod`, `/vip`,
+  `/marker` …). Nachricht anklicken → **Profilkarte** (Konto-Alter, folgt seit, Erwähnen, Flüstern, Kopieren,
+  Nachrichten des Nutzers, als Mod löschen/Timeout/Bann). Links sind anklickbar; Ankündigungen, Abos, Raids und
+  erste Nachrichten sind hervorgehoben; Chat-Modi (langsam, nur Follower/Abos/Emotes) stehen oben, im langsamen
+  Modus läuft ein Countdown. Beim Öffnen kommen die letzten Nachrichten (über recent-messages.robotty.de,
+  abschaltbar), optional mit Uhrzeit. Bricht die Verbindung still ab (z. B. nach dem Standby), verbindet sich
+  der Chat selbst neu.
+  Für die Mod- und Streamer-Befehle braucht GX Tube mehr Rechte als früher: wer vorher angemeldet war, meldet
+  sich dafür einmal ab und neu an.
+- **Chat-Wiedergabe bei VODs:** Bei vergangenen Streams läuft der Chat passend zur Stelle im Video mit (auch
+  nach dem Springen).
+- **Eigener Suchverlauf** für Twitch (getrennt von YouTube).
 - **Bei Twitch anmelden** (Einstellungen → Twitch): wie die Twitch-App auf dem Fernseher –
   der PC zeigt einen Code für **twitch.tv/activate** auf dem Handy, oder „Hier im Fenster“ öffnet die Seite
   mit schon eingetragenem Code. Das Passwort bekommt GX Tube nie; das Token bleibt verschlüsselt auf dem PC.
@@ -128,7 +140,7 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
 | **Updates** | Installierte Windows- und AppImage-Versionen aktualisieren sich selbst |
 | **Google-Konto** | Optional, falls YouTube ohne Anmeldung sperrt (siehe oben) |
 | **Kanäle & Abos** | Kanalname anklicken (an jedem Video und im Player) öffnet die Kanalseite. **Abonnieren** speichert den Kanal auf dem PC – mit Google angemeldet auch bei YouTube; auf der Startseite stehen dann die neuesten Videos deiner Abos |
-| **Twitch** | Live-Streams, VODs, Kategorien, Chat, Folgen, Anmeldung per Code – werbefrei (siehe oben) |
+| **Twitch** | Live-Streams, VODs mit Chat-Wiedergabe, Clips, Kategorien, Chat mit Befehlen und Emote-Auswahl, Folgen, Anmeldung per Code – werbefrei (siehe oben) |
 
 ### ⌨️ Tastatur (im Player)
 
@@ -140,7 +152,7 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
 | `↑` `↓` | Lautstärke |
 | `M` | Stumm |
 | `F` / Doppelklick | Vollbild |
-| `C` | Twitch-Chat ein/aus (bei YouTube: Untertitel) |
+| `C` | Twitch-Chat bzw. Chat-Wiedergabe ein/aus (bei YouTube: Untertitel) |
 | `U` | Untertitel ein/aus |
 | `I` | Infos, Kapitel und Kommentare |
 | `Q` | Warteschlange |

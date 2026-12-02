@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as TW from '../src/main/twitch.js';
-import { badgeKeys, fragments, parseEmoteTag, parseIrc } from '../src/renderer/twitch-chat.js';
+import { fragments, parseEmoteTag, parseIrc } from '../src/renderer/twitch-chat.js';
 
 test('Twitch-IDs', () => {
   assert.deepEqual(TW.parseId('twitch:trymacs'), { vod: null, login: 'trymacs' });
@@ -221,7 +221,7 @@ test('Gefolgte über die offizielle Twitch-API (mit Weiterblättern)', async () 
 test('Clips: ID, aus GraphQL, Datei mit Zugangs-Token', () => {
   assert.deepEqual(TW.parseId('twitch-clip:SleepyShakingKleeEagleEye-acAHcBoJm_B5sVBV'), { vod: null, login: null, clip: 'SleepyShakingKleeEagleEye-acAHcBoJm_B5sVBV' });
   assert.equal(TW.isTwitchId('twitch-clip:a/b'), false);
-  assert.equal(TW.isTwitchId('twitch-clip:' + 'a'.repeat(101)), false);
+  assert.equal(TW.isTwitchId('twitch-clip:' + 'a'.repeat(121)), false);
   const c = TW.toClip({
     id: '2765134031',
     slug: 'Sleepy-Klee_1',
@@ -351,20 +351,6 @@ test('VOD-Spulvorschau aus Twitchs info.json (wie YouTubes Storyboard)', () => {
   assert.equal(TW.toStoryboard([{ ...info[1], images: ['../böse.jpg'] }], url), null, 'nur bekannte Dateinamen');
   assert.equal(TW.toStoryboard([{ ...info[1], cols: 0 }], url), null);
   assert.equal(TW.toStoryboard(null, url), null);
-});
-
-test('Chat-Abzeichen als Bilder und Abzeichen-Schlüssel', () => {
-  const map = TW.toBadgeMap([
-    { setID: 'subscriber', version: '3096', title: '8-Year Subscriber', imageURL: 'https://static-cdn.jtvnw.net/badges/v1/a/2' },
-    { setID: 'moderator', version: '1', title: 'Moderator', imageURL: 'https://static-cdn.jtvnw.net/badges/v1/b/2' },
-    { setID: 'kaputt', version: '1', imageURL: 'javascript:alert(1)' },
-    null,
-  ]);
-  assert.deepEqual(Object.keys(map), ['subscriber/3096', 'moderator/1']);
-  assert.equal(map['subscriber/3096'].title, '8-Year Subscriber');
-  assert.deepEqual(badgeKeys('broadcaster/1,subscriber/3012,premium/1'), ['broadcaster/1', 'subscriber/3012', 'premium/1']);
-  assert.deepEqual(badgeKeys(''), []);
-  assert.deepEqual(badgeKeys('kaputt,a/b/c'), []);
 });
 
 test('Live-Benachrichtigung: nur wer seit dem letzten Blick live ging', () => {

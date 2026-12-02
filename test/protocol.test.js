@@ -83,7 +83,7 @@ test('Twitch-Streams und -VODs vom Handy', () => {
   assert.equal(clip.isLive, false);
   assert.equal(clip.durationSec, 30);
   assert.equal(clip.channelLogin, 'zackrawrr');
-  for (const id of ['twitch:', 'twitch:Trymacs', 'twitch:../x', 'twitch-vod:abc', 'twitch:' + 'a'.repeat(26), 'twitch-clip:', 'twitch-clip:a/b', 'twitch-clip:' + 'a'.repeat(101)]) assert.throws(() => sanitizeVideo({ id }), ProtocolError, id);
+  for (const id of ['twitch:', 'twitch:Trymacs', 'twitch:../x', 'twitch-vod:abc', 'twitch:' + 'a'.repeat(26), 'twitch-clip:', 'twitch-clip:a/b', 'twitch-clip:' + 'a'.repeat(121)]) assert.throws(() => sanitizeVideo({ id }), ProtocolError, id);
   // In der Warteschlange gemischt mit YouTube
   const play = parseCommand({ type: 'play', video: { id: 'twitch:papaplatte' }, queue: [{ id: 'dQw4w9WgXcQ' }, { id: 'twitch:papaplatte' }] });
   assert.deepEqual(play.queue.map((v) => v.id), ['dQw4w9WgXcQ', 'twitch:papaplatte']);
@@ -102,4 +102,15 @@ test('Twitch-Chat und PC ausschalten vom Handy', () => {
   assert.deepEqual(parseCommand({ type: 'power', action: 'shutdown', force: false }), { type: 'power', action: 'shutdown' });
   assert.throws(() => parseCommand({ type: 'power' }), ProtocolError);
   assert.throws(() => parseCommand({ type: 'power', action: 'rm -rf /' }), ProtocolError);
+});
+
+test('Twitch-Clips werden vom Handy angenommen', async () => {
+  const { sanitizeVideo, isTwitchVideo } = await import('../src/main/protocol.js');
+  assert.equal(isTwitchVideo('twitch-clip:UgliestCrepuscularDiscMcaT-Yj5cqJ_xhiFNc9yE'), true);
+  assert.equal(isTwitchVideo('twitch-clip:../böse'), false);
+  const v = sanitizeVideo({ id: 'twitch-clip:Abc-1', title: 'wow', channelName: 'Papaplatte', channelLogin: 'papaplatte', durationSec: 43 });
+  assert.equal(v.platform, 'twitch');
+  assert.equal(v.channelLogin, 'papaplatte');
+  assert.equal(v.isLive, false);
+  assert.equal(v.durationSec, 43);
 });
