@@ -30,7 +30,7 @@ export const EMPTY = Object.freeze({ segments: [], highlight: null, full: null, 
 
 /** Antwort der API in das aufbereiten, was der Player braucht. [categories]: was übersprungen werden soll. */
 export function parseSegments(list, videoId, categories) {
-  const wanted = new Set((categories ?? []).filter((c) => c in CATEGORIES));
+  const wanted = new Set((categories ?? []).filter((c) => Object.hasOwn(CATEGORIES, c)));
   const entry = Array.isArray(list) ? list.find((e) => e?.videoID === videoId) : null;
   const all = (entry?.segments ?? []).filter((s) => Array.isArray(s?.segment) && s.segment.length >= 2);
   const ms = (v) => Math.max(0, Math.round(Number(v) * 1000) || 0);
@@ -62,7 +62,7 @@ export function parseSegments(list, videoId, categories) {
 }
 
 export async function segments(videoId, categories, fetchImpl = globalThis.fetch) {
-  const cats = (categories ?? []).filter((c) => c in CATEGORIES);
+  const cats = (categories ?? []).filter((c) => Object.hasOwn(CATEGORIES, c));
   // Highlight, Kapitel und "ganzes Video" kommen immer mit – übersprungen wird nur, was eingestellt ist
   const query = [...new Set([...cats, 'poi_highlight', 'chapter', 'sponsor', 'selfpromo', 'exclusive_access'])];
   const prefix = createHash('sha256').update(videoId).digest('hex').slice(0, 4);
