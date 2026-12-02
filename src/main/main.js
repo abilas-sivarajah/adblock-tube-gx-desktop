@@ -54,6 +54,7 @@ let loadToken = 0;
 // Raids des gerade laufenden Twitch-Kanals (wie twitch.tv: beim Raid geht es zum anderen Kanal mit)
 const raids = new RaidWatcher({ onRaid: (m) => onTwitchRaid(m) });
 let pendingRaid = null;
+let raidStarted = null; // ID des Raids, der schon losging (Twitch schickt die Meldungen mehrfach)
 let current = null; // { token, video, stream?, segments, sponsor, error?, startMs }
 // Bricht die Stream-Suche des vorigen Videos ab, sobald ein anderes gewählt wird
 let streamAbort = null;
@@ -259,18 +260,23 @@ function onTwitchRaid({ kind, raid }) {
   if (!c || !/^twitch:/.test(c.video.id) || c.error) return;
   const follow = store.settings.twitchFollowRaids !== false;
   if (kind === 'cancel') {
-    if (pendingRaid) toast('Raid abgebrochen');
+    if (!pendingRaid) return;
+    toast('Raid abgebrochen');
     pendingRaid = null;
     send('twitch:raid', { kind, raid: null, follow });
     return;
   }
-  if (!raid.login || raid.login === TW.parseId(c.video.id)?.login) return;
+  if (!raid.login || raid.login === TW.parseId(c.video.id)?.login || raid.id === raidStarted) return;
   if (kind === 'update') {
-    if (pendingRaid?.id !== raid.id) toast(follow ? `Raid zu ${raid.name} – gleich geht es dorthin weiter` : `${c.video.channelName || 'Der Kanal'} raidet ${raid.name}`);
+    // Twitch schickt die Ankündigung jede Sekunde neu (mit der wachsenden Zuschauerzahl) – einmal reicht
+    const fresh = pendingRaid?.id !== raid.id;
     pendingRaid = { ...raid, from: c.video.id };
+    if (!fresh) return;
+    toast(follow ? `Raid zu ${raid.name} – gleich geht es dorthin weiter` : `${c.video.channelName || 'Der Kanal'} raidet ${raid.name}`);
     send('twitch:raid', { kind, raid, follow });
     return;
   }
+  raidStarted = raid.id;
   pendingRaid = null;
   send('twitch:raid', { kind, raid, follow });
   if (!follow) return;
