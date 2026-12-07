@@ -31,7 +31,7 @@ const state = {
   channel: null, // offene Kanalseite { id, data, next, loading }
   prevView: 'home',
   search: { query: '', next: null, loading: false },
-  searchFilters: { type: 'all', upload_date: 'all', duration: 'all', prioritize: 'relevance' },
+  searchFilters: { type: 'all', upload_date: 'all', duration: 'all', prioritize: 'relevance', features: [] },
   playlist: null, // offene Playlist { id, data, items, next, loading }
   sponsor: null, // SponsorBlock-Extras des Videos { highlight, full, chapters }
   comments: null, // { videoId, sort, items, next, count, loading, error }
@@ -425,6 +425,8 @@ const SEARCH_FILTER_OPTIONS = {
   duration: [['all', 'Jede Länge'], ['under_three_mins', 'Unter 3 Minuten'], ['three_to_twenty_mins', '3–20 Minuten'], ['over_twenty_mins', 'Über 20 Minuten']],
   prioritize: [['relevance', 'Nach Relevanz'], ['popularity', 'Nach Beliebtheit']],
 };
+// Merkmale: mehrere gleichzeitig, nur für Videos (wie auf youtube.com)
+const SEARCH_FEATURES = [['live', 'Live'], ['4k', '4K'], ['hd', 'HD'], ['hdr', 'HDR'], ['subtitles', 'Untertitel'], ['creative_commons', 'Creative Commons']];
 
 function renderSearchFilters() {
   const box = $('searchFilters');
@@ -447,7 +449,21 @@ function renderSearchFilters() {
     sel.addEventListener('change', () => setSearchFilter(key, sel.value));
     return sel;
   });
-  box.replaceChildren(chips, ...selects);
+  const parts = [chips, ...selects];
+  if (f.type === 'all' || f.type === 'video') {
+    const features = el('div', 'tw-chips search-features');
+    features.setAttribute('role', 'group');
+    features.setAttribute('aria-label', 'Merkmale');
+    for (const [value, label] of SEARCH_FEATURES) {
+      const on = f.features.includes(value);
+      const b = el('button', 'tw-chip feature' + (on ? ' active' : ''), label);
+      b.setAttribute('aria-pressed', String(on));
+      b.addEventListener('click', () => setSearchFilter('features', on ? f.features.filter((x) => x !== value) : [...f.features, value]));
+      features.append(b);
+    }
+    parts.push(features);
+  }
+  box.replaceChildren(...parts);
 }
 
 function setSearchFilter(key, value) {

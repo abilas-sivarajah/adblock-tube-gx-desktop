@@ -613,6 +613,11 @@ body.tw-side-collapsed .tw-side-head.fav { justify-content: center; }
 .search-filters .search-type { margin: 0 8px 0 0; }
 .search-select { padding: 6px 10px; border-radius: 8px; background: var(--chip); border: 1px solid transparent; font-size: 13px; color: var(--text); cursor: pointer; }
 .search-select.active { border-color: var(--text-2); }
+.search-filters .search-features { margin: 0; flex-basis: 100%; }
+.search-filters .tw-chip.feature { background: transparent; border: 1px solid var(--chip); padding: 4px 11px; }
+.search-filters .tw-chip.feature:hover { background: var(--chip); }
+.search-filters .tw-chip.feature.active { background: var(--chip); border-color: var(--text-2); color: var(--text); }
+.search-filters .tw-chip.feature.active::before { content: '✓ '; }
 
 .card.playlist .thumb::after { content: ''; position: absolute; left: 6%; right: 6%; top: -6px; height: 6px; border-radius: 6px 6px 0 0; background: #444; }
 .card.playlist .thumb { overflow: visible; margin-top: 6px; }

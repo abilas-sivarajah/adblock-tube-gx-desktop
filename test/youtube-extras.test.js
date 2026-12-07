@@ -9,6 +9,7 @@ import {
   detailsFrom,
   evalPlayerScript,
   searchFilters,
+  searchOptions,
   storyboardOf,
   StreamAborted,
   isMix,
@@ -110,8 +111,18 @@ test('Mix (RD…): Videos aus der „Als Nächstes“-Antwort', () => {
 });
 
 test('Suchfilter: Unbekanntes wird zu "egal"', () => {
-  assert.deepEqual(searchFilters({ type: 'playlist', upload_date: 'week', duration: 'bogus', prioritize: 'popularity' }), { type: 'playlist', upload_date: 'week', duration: 'all', prioritize: 'popularity' });
-  assert.deepEqual(searchFilters(null), { type: 'all', upload_date: 'all', duration: 'all', prioritize: 'relevance' });
+  assert.deepEqual(searchFilters({ type: 'playlist', upload_date: 'week', duration: 'bogus', prioritize: 'popularity' }), { type: 'playlist', upload_date: 'week', duration: 'all', prioritize: 'popularity', features: [] });
+  assert.deepEqual(searchFilters(null), { type: 'all', upload_date: 'all', duration: 'all', prioritize: 'relevance', features: [] });
+  // Merkmale: Unbekanntes und Doppeltes fällt weg, feste Reihenfolge
+  assert.deepEqual(searchFilters({ features: ['subtitles', 'live', 'bogus', 'live', '4k'] }).features, ['live', '4k', 'subtitles']);
+  assert.deepEqual(searchFilters({ features: 'live' }).features, []);
+});
+
+test('searchOptions: nur gesetzte Filter, Merkmale nur für Videos', () => {
+  assert.deepEqual(searchOptions({}), { type: 'all' });
+  assert.deepEqual(searchOptions({ type: 'video', upload_date: 'today', features: ['hd', 'live'] }), { type: 'video', upload_date: 'today', features: ['live', 'hd'] });
+  assert.deepEqual(searchOptions({ type: 'channel', features: ['live'] }), { type: 'channel' });
+  assert.deepEqual(searchOptions({ type: 'playlist', prioritize: 'popularity', features: ['4k'] }), { type: 'playlist', prioritize: 'popularity' });
 });
 
 // ------------------------------------------------------------------ Untertitel, Vorschaubilder

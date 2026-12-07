@@ -469,21 +469,31 @@ const SEARCH_FILTERS = {
   duration: ['all', 'under_three_mins', 'three_to_twenty_mins', 'over_twenty_mins'],
   prioritize: ['relevance', 'popularity'],
 };
+// Merkmale (mehrere gleichzeitig): Live, 4K, HD, HDR, Untertitel, Creative Commons, 360°
+const SEARCH_FEATURES = ['live', '4k', 'hd', 'hdr', 'subtitles', 'creative_commons', '360'];
 
-/** Suchfilter prüfen: Unbekanntes wird zu "egal". */
+/** Suchfilter prüfen: Unbekanntes wird zu "egal", Merkmale ohne Doppelte in fester Reihenfolge. */
 export function searchFilters(raw = {}) {
   const out = {};
   for (const [key, allowed] of Object.entries(SEARCH_FILTERS)) out[key] = allowed.includes(raw?.[key]) ? raw[key] : allowed[0];
+  const wanted = Array.isArray(raw?.features) ? raw.features : [];
+  out.features = SEARCH_FEATURES.filter((f) => wanted.includes(f));
   return out;
+}
+
+/** Optionen für youtubei.js: nur gesetzte Filter; Merkmale gelten (wie auf youtube.com) nicht für Kanäle und Playlists. */
+export function searchOptions(filters) {
+  const f = searchFilters(filters);
+  const opts = { type: f.type };
+  for (const key of ['upload_date', 'duration', 'prioritize']) if (f[key] !== SEARCH_FILTERS[key][0]) opts[key] = f[key];
+  if (f.features.length && (f.type === 'all' || f.type === 'video')) opts.features = f.features;
+  return opts;
 }
 
 export async function search(query, filters = {}) {
   return guarded(async () => {
     const yt = await client();
-    const f = searchFilters(filters);
-    const opts = { type: f.type };
-    for (const key of ['upload_date', 'duration', 'prioritize']) if (f[key] !== SEARCH_FILTERS[key][0]) opts[key] = f[key];
-    const res = await yt.search(query, opts);
+    const res = await yt.search(query, searchOptions(filters));
     return storeSearch(res);
   });
 }
