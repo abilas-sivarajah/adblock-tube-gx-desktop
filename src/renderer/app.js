@@ -99,7 +99,7 @@ async function boot() {
   bindEvents();
   bindChat();
   bindAdBlock();
-  notifyAdBlock({ event: 'spoofing', enabled: settings.twitchAdSpoofing !== false });
+  syncAdBlock(settings);
 
   renderCastButton();
   renderPlatform();
@@ -184,7 +184,7 @@ function bindEvents() {
   });
   gx.onSettings((s) => {
     state.settings = s;
-    notifyAdBlock({ event: 'spoofing', enabled: s.twitchAdSpoofing !== false });
+    syncAdBlock(s);
     if (state.view === 'settings') renderSettings();
   });
   gx.onToast(toast);
@@ -252,7 +252,7 @@ function onSource({ token, stream, startMs, maxQuality }) {
   state.stream = stream;
   if (stream?.kind === 'twitch') {
     notifyAdBlock({ event: 'viewer', headers: stream.viewer ?? {}, vod: !stream.isLive });
-    notifyAdBlock({ event: 'spoofing', enabled: state.settings?.twitchAdSpoofing !== false });
+    syncAdBlock(state.settings);
   }
   state.captionTracks = stream?.kind === 'twitch' || stream?.isLive ? [] : (stream?.captions ?? []).map((t, i) => ({ ...t, key: `${t.lang}:${t.auto ? 'auto' : 'manuell'}:${i}` }));
   player.load({ token, stream, startMs, maxQuality }).then(() => autoCaptions(token));
@@ -1993,11 +1993,56 @@ function toggleRow(label, hint, key) {
       renderTitle();
     }
     if (key === 'returnDislike') loadVotes();
-    if (key === 'twitchAdSpoofing') notifyAdBlock({ event: 'spoofing', enabled: state.settings.twitchAdSpoofing !== false });
+    if (key === 'twitchAdSpoofing') syncAdBlock(state.settings);
   });
   t.append(input, el('span', 'track'));
   row.append(l, t);
   return row;
+}
+
+/** Playlist-Proxy des Werbeblockers: Modus und eigene Adressen. */
+function proxyRows(s) {
+  const frag = document.createDocumentFragment();
+  const row = el('div', 'set-row');
+  const label = el('div', 'label');
+  label.append(
+    el('b', null, 'Werbefreier Proxy'),
+    el('span', null, 'Holt die Stream-Playlist über einen Server in einem Land ohne Twitch-Werbung. Über den Proxy laufen nur die Playlists – das Video, dein Konto und deine Geräte-ID nie. Der Proxy sieht aber, welchen Kanal du schaust. „Als Notlösung“ fragt ihn nur, wenn keine eigene Sitzung werbefrei ist'),
+  );
+  const sel = el('select');
+  for (const [value, text] of [['fallback', 'Als Notlösung'], ['always', 'Immer'], ['off', 'Aus']]) {
+    const o = el('option', null, text);
+    o.value = value;
+    o.selected = (s.twitchProxyMode ?? 'fallback') === value;
+    sel.append(o);
+  }
+  sel.addEventListener('change', async () => {
+    state.settings = await gx.setSettings({ twitchProxyMode: sel.value });
+    syncAdBlock(state.settings);
+    renderSettings();
+  });
+  row.append(label, sel);
+  frag.append(row);
+  if ((s.twitchProxyMode ?? 'fallback') === 'off') return frag;
+  const urlRow = el('div', 'set-row');
+  const urlLabel = el('div', 'label');
+  urlLabel.append(el('b', null, 'Proxy-Adressen'), el('span', null, 'Leer: luminous.dev (eu, eu2, eu3, as). Eigene mit Leerzeichen trennen; „{channel}“ steht für den Kanal, sonst …/live/<kanal>'));
+  const input = el('input');
+  input.type = 'text';
+  input.maxLength = 500;
+  input.placeholder = 'https://eu.luminous.dev';
+  input.spellcheck = false;
+  input.value = s.twitchProxyUrl ?? '';
+  input.addEventListener('change', async () => {
+    const bad = input.value.split(/[\s,;]+/).filter((x) => x && !/^https:\/\/[^/\s]+/i.test(x));
+    if (bad.length) toast(`Keine https-Adresse: ${bad[0]} – wird ignoriert`);
+    state.settings = await gx.setSettings({ twitchProxyUrl: input.value });
+    input.value = state.settings.twitchProxyUrl;
+    syncAdBlock(state.settings);
+  });
+  urlRow.append(urlLabel, input);
+  frag.append(urlRow);
+  return frag;
 }
 
 async function renderSettings() {
@@ -2110,6 +2155,8 @@ async function renderSettings() {
   adRow.append(adLabel, el('span', 'chip', 'Aktiv'));
   f.append(adRow);
   f.append(toggleRow('Werbung als gesehen melden', 'Ad-Spoofing: meldet Twitch-Werbung sofort als angesehen, damit der Stream ohne Wechsel weiterläuft. Nutzt dein Konto, wenn du angemeldet bist – aus, wenn du das nicht willst; dann übernehmen allein die Ersatz-Sitzungen', 'twitchAdSpoofing'));
+  f.append(proxyRows(s));
+  f.append(toggleRow('Höhere Qualität (bis 1440p, HEVC/AV1)', 'Enhanced Broadcasting: Streams, die es anbieten, in besserer Qualität – braucht einen PC, der HEVC oder AV1 abspielen kann (sonst bleibt es bei H.264). Werbung wird dann verdeckt statt durch ein schwarzes Bild ersetzt. Gilt ab dem nächsten Stream', 'twitchEnhanced'));
 
   f.append(el('h3', null, 'Programm'));
   f.append(toggleRow('Im Hintergrund weiterlaufen', 'Schließen legt GX Tube in den Infobereich – das Handy findet den PC dann weiterhin', 'closeToTray'));
@@ -3282,6 +3329,12 @@ function onTwitchAccount() {
 // Werbeblocker: meldet Werbepausen über einen BroadcastChannel
 let adChannel = null;
 
+/** Einstellungen des Werbeblockers: Ad-Spoofing und Playlist-Proxy. */
+function syncAdBlock(s) {
+  notifyAdBlock({ event: 'spoofing', enabled: s?.twitchAdSpoofing !== false });
+  notifyAdBlock({ event: 'proxy', mode: s?.twitchProxyMode ?? 'fallback', url: s?.twitchProxyUrl ?? '' });
+}
+
 function notifyAdBlock(msg) {
   try {
     adChannel ??= new BroadcastChannel('gx-twitch-adblock');
@@ -3301,6 +3354,7 @@ function bindAdBlock() {
     if (!isTwitch(state.video)) return;
     const d = e.data ?? {};
     if (d.event === 'ad-start') state.ads = (state.ads ?? 0) + 1;
+    else if (d.event === 'ad-summary') console.info('[twitch-werbung]', JSON.stringify(d));
     else if (d.event === 'masked') showAdOverlay(d.hold ? 'Twitch zeigt gerade überall Werbung – gleich geht\'s live weiter.' : 'Werbung läuft im Hintergrund stumm – gleich geht\'s weiter.', !d.hold);
     else if (d.event === 'unmasked' || d.event === 'ad-end') hideAdOverlay();
     else if (d.event === 'bridge') {

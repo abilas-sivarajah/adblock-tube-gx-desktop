@@ -86,7 +86,7 @@
     let proxyUrls = parseProxyUrls(INIT.proxyUrl);
     function parseProxyUrls(text) {
         const list = String(text || '').split(/[\s,;]+/).map(function (s) { return s.trim(); })
-            .filter(function (s) { return /^https?:\/\/[^/\s]+/i.test(s); });
+            .filter(function (s) { return /^https:\/\/[^/\s]+/i.test(s); });  // https only: else the channel goes over the net in clear
         return list.length ? list : DEFAULT_PROXIES.slice();
     }
     function setProxy(mode, url) {

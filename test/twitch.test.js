@@ -118,10 +118,21 @@ test('Wiedergabe-Adresse (usher)', () => {
   assert.equal(live.origin + live.pathname, 'https://usher.ttvnw.net/api/channel/hls/trymacs.m3u8');
   assert.equal(live.searchParams.get('sig'), 'abc');
   assert.equal(live.searchParams.get('token'), '{"a":1}');
-  assert.equal(live.searchParams.get('supported_codecs'), 'avc1');
+  assert.equal(live.searchParams.get('supported_codecs'), 'h264', 'Standard: nur H.264');
+  const enhanced = new URL(TW.usherUrl({ login: 'trymacs', token: { value: 'v', signature: 's' }, enhanced: true }));
+  assert.equal(enhanced.searchParams.get('supported_codecs'), 'av1,h265,h264');
   assert.equal(live.searchParams.get('allow_source'), 'true');
   const vod = new URL(TW.usherUrl({ vod: '42', token: { value: 'v', signature: 's' } }));
   assert.equal(vod.pathname, '/vod/42.m3u8');
+});
+
+test('Playlist-Proxys: CORS-Freigabe nur für ihre Adressen', () => {
+  assert.deepEqual(TW.proxyPatterns(''), ['https://*.luminous.dev/*'], 'leer = luminous.dev');
+  assert.deepEqual(TW.proxyPatterns('https://a.example:8443/live, https://b.example/hls/{channel}.m3u8 quatsch https://a.example/x'), [
+    'https://a.example/*',
+    'https://b.example/*',
+  ]);
+  assert.deepEqual(TW.proxyPatterns('kein proxy http://offen.example'), ['https://*.luminous.dev/*'], 'nur https');
 });
 
 test('GraphQL: Fehler und Konto', async () => {

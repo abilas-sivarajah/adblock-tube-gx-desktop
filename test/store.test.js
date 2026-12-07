@@ -23,6 +23,21 @@ test('Einstellungen: Standardwerte, Gerätekennung, nur bekannte Felder', () => 
   assert.equal(again.settings.deviceName, 'Wohnzimmer');
 });
 
+test('Twitch: Proxy-Modus nur bekannte Werte, Proxy-Adressen dürfen lang sein, 1440p aus', () => {
+  const s = new Store(tmp());
+  assert.equal(s.settings.twitchProxyMode, 'fallback', 'Standard: nur als Notlösung');
+  assert.equal(s.settings.twitchEnhanced, false);
+  s.updateSettings({ twitchProxyMode: 'irgendwas' });
+  assert.equal(s.settings.twitchProxyMode, 'fallback');
+  s.updateSettings({ twitchProxyMode: 'off' });
+  assert.equal(s.settings.twitchProxyMode, 'off');
+  const urls = Array.from({ length: 5 }, (_, i) => `https://proxy-${i}.example.org/live/{channel}`).join(' ');
+  s.updateSettings({ twitchProxyUrl: urls });
+  assert.equal(s.settings.twitchProxyUrl, urls, 'länger als 60 Zeichen');
+  s.updateSettings({ twitchProxyUrl: 'x'.repeat(900) });
+  assert.equal(s.settings.twitchProxyUrl.length, 500);
+});
+
 test('Verlauf und Weiterschauen', () => {
   const dir = tmp();
   const s = new Store(dir);

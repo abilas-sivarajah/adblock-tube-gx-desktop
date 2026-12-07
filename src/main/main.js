@@ -331,12 +331,20 @@ function applyLoginItem() {
 
 /**
  * YouTube liefert die Video-Daten von googlevideo.com ohne CORS-Freigabe, Twitch die VODs
- * (cloudfront.net) ebenso. Für den eingebauten Player geben wir sie hier frei (nur für diese Adressen).
- * Pro Sitzung gibt es nur einen Empfänger je Ereignis – deshalb alles in einem Filter.
+ * (cloudfront.net) ebenso. Für den eingebauten Player geben wir sie hier frei (nur für diese Adressen),
+ * ebenso die Playlist-Proxys – ohne Origin und Referer, die erfahren nichts über die App.
+ * Pro Sitzung gibt es nur einen Empfänger je Ereignis – deshalb alles in einem Filter; ein neuer Aufruf
+ * (andere Proxy-Adresse) ersetzt ihn.
  */
 function setupMediaHeaders() {
   const filter = {
-    urls: ['https://*.googlevideo.com/*', 'https://*.youtube.com/api/manifest/*', 'https://*.ttvnw.net/*', 'https://*.cloudfront.net/*'],
+    urls: [
+      'https://*.googlevideo.com/*',
+      'https://*.youtube.com/api/manifest/*',
+      'https://*.ttvnw.net/*',
+      'https://*.cloudfront.net/*',
+      ...(store.settings.twitchProxyMode === 'off' ? [] : TW.proxyPatterns(store.settings.twitchProxyUrl)),
+    ],
   };
   const ses = electronSession.defaultSession;
   ses.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
@@ -454,7 +462,7 @@ async function loadTwitch(token, video, resume, again) {
   // VODs: Vorschaubilder für die Zeitleiste gleich mitholen (höchstens 2,5 s warten – sie sind nur Beiwerk)
   const vod = TW.parseId(video.id)?.vod;
   const storyboard = vod ? Promise.race([TW.vodStoryboard(vod).catch(() => null), new Promise((r) => setTimeout(() => r(null), 2500))]) : null;
-  const [info, play] = await Promise.allSettled([TW.watchInfo(video.id), TW.playback(video.id, { maxHeight: store.settings.maxQuality })]);
+  const [info, play] = await Promise.allSettled([TW.watchInfo(video.id), TW.playback(video.id, { maxHeight: store.settings.maxQuality, enhanced: store.settings.twitchEnhanced })]);
   if (token !== loadToken) return;
   const failed = info.status === 'rejected' && info.reason?.code === 'offline' ? info.reason : play.status === 'rejected' ? play.reason : null;
   if (failed) {
@@ -1088,6 +1096,7 @@ function setupIpc() {
     }
     if (s.autoplay !== session.autoplay) session.setAutoplay(s.autoplay);
     if (s.openAtLogin !== before.openAtLogin) applyLoginItem();
+    if (s.twitchProxyUrl !== before.twitchProxyUrl || s.twitchProxyMode !== before.twitchProxyMode) setupMediaHeaders();
     send('app:info', appInfo());
     broadcastState();
     return s;

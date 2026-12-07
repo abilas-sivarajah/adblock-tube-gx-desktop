@@ -28,6 +28,10 @@ export const DEFAULT_SETTINGS = {
   twitchLanguage: 'de', // beliebte Twitch-Streams: 'de', 'en' oder '' (alle Sprachen)
   twitchAdSpoofing: true, // Twitch-Werbung zuerst als gesehen melden (Ad-Spoofing), sonst nur Ersatz-Sitzungen
   twitchChatOpen: false, // Chat neben Twitch-Live-Streams gleich zeigen (sonst ausgeblendet)
+  // Playlist-Proxy gegen Werbung: 'off', 'fallback' (nur wenn keine eigene Sitzung werbefrei ist) oder 'always'
+  twitchProxyMode: 'fallback',
+  twitchProxyUrl: '', // eigene Proxy-Adressen (mehrere mit Leerzeichen/Komma); leer = luminous.dev
+  twitchEnhanced: false, // Twitch in 1440p / HEVC / AV1 anfragen (Enhanced Broadcasting), sonst nur H.264
   twitchNotify: true, // Benachrichtigung, wenn ein Twitch-Favorit (Stern) live geht
   twitchNotifyFollowed: false, // ... auch für alle gefolgten Kanäle
   twitchFollowRaids: true, // bei einem Raid des laufenden Kanals zum Ziel mitgehen (wie twitch.tv)
@@ -35,6 +39,10 @@ export const DEFAULT_SETTINGS = {
   twitchChatTimestamps: false, // Uhrzeit vor Chat-Nachrichten
   remotePower: true, // Handy darf den PC neu starten und herunterfahren
 };
+
+// Einstellungen mit festen Werten und längere Texte (sonst höchstens 60 Zeichen)
+const CHOICES = { twitchProxyMode: ['off', 'fallback', 'always'] };
+const MAX_TEXT = { twitchProxyUrl: 500 };
 
 const MAX_HISTORY = 500;
 const MAX_RECOMMENDATIONS = 200;
@@ -118,7 +126,10 @@ export class Store {
       const def = DEFAULT_SETTINGS[key];
       if (typeof def === 'boolean' && typeof value === 'boolean') next[key] = value;
       else if (typeof def === 'number' && Number.isFinite(value)) next[key] = value;
-      else if (typeof def === 'string' && typeof value === 'string') next[key] = value.trim().slice(0, 60);
+      else if (typeof def === 'string' && typeof value === 'string') {
+        if (CHOICES[key] && !CHOICES[key].includes(value)) continue;
+        next[key] = value.trim().slice(0, MAX_TEXT[key] ?? 60);
+      }
       else if (Array.isArray(def) && Array.isArray(value)) next[key] = value.filter((v) => typeof v === 'string').slice(0, 20);
     }
     if (!next.deviceName) next.deviceName = defaultDeviceName();
