@@ -963,6 +963,7 @@
                 const text = await fetchText(v.uri);
                 const parsed = parseMedia(text, v.uri);
                 if (!parsed.segs.length || parsed.ended) throw new Error('leere Playlist');
+                learnFormat(ctx, parsed.segs, false);
                 const ads = hasAds(text);
                 s.lastLook = Date.now();
                 s.errors = 0;
@@ -1080,8 +1081,29 @@
         report('bridge', {on: on});
     }
 
+    // The black hold segment is MPEG-TS: in an fMP4 stream it breaks the decoder. While the format is
+    // unknown (a pre-roll: no live segment seen yet) the ad's own segments decide - is the ad fMP4, the
+    // stream may well be, too; is it MPEG-TS, the player gets MPEG-TS anyway.
     function canHold(ctx, want) {
-        return INIT.hold !== false && !ctx.vod && want.family !== 'hevc' && want.family !== 'av1' && ctx.fmp4 !== true;
+        if (INIT.hold === false || ctx.vod || want.family === 'hevc' || want.family === 'av1') return false;
+        return ctx.fmp4 === undefined ? !ctx.adFmp4 : ctx.fmp4 === false;
+    }
+
+    function isFmp4Seg(s) { return !!s.map || /\.(mp4|m4s|m4v|cmfv)(\?|$)/i.test(s.uri); }
+
+    // fMP4 or MPEG-TS? The live segments tell (an ad may come as fMP4 inside an MPEG-TS stream) - also
+    // while an ad that is over still stands in the window, else the format stayed unknown for minutes.
+    // undefined: no live segment in `segs`.
+    function formatOf(segs) {
+        const live = segs.filter(function (s) { return !s.ad; });
+        return live.length ? live.some(isFmp4Seg) : undefined;
+    }
+
+    function learnFormat(ctx, segs, own) {
+        const f = formatOf(segs);
+        // a backup is the same stream: it tells the format when the player's own session has only ads
+        if (f !== undefined && (own || ctx.fmp4 === undefined)) ctx.fmp4 = f;
+        if (own && f === undefined) ctx.adFmp4 = segs.some(isFmp4Seg);
     }
 
     function trackNative(ctx, nat, ads) {
@@ -1091,10 +1113,7 @@
         } else if (ctx.natLastSeq === null || lastSeq > ctx.natLastSeq) {
             ctx.cleanStreak++;  // only new playlists count
         }
-        // fMP4 or MPEG-TS? The live segments tell (an ad may come as fMP4 inside an MPEG-TS stream) - also
-        // while an ad that is over still stands in the window, else the format stayed unknown for minutes
-        const live = nat.segs.filter(function (s) { return !s.ad; });
-        if (live.length) ctx.fmp4 = live.some(function (s) { return !!s.map; });
+        learnFormat(ctx, nat.segs, true);
         ctx.natLastSeq = lastSeq;
     }
 

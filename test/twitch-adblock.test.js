@@ -11,24 +11,32 @@ const T0 = 1_792_872_000_000;
 const ALL_HQ = ['popout', 'frontpage', 'mobile_web', 'site'];
 
 /** Nachgebautes Twitch: jede Sitzung (playerType) hat ihre eigene Playlist, mit oder ohne Werbung. */
-function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof = false, slowSpoofMs = 0, timing = undefined } = {}) {
+function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof = false, slowSpoofMs = 0, timing = undefined, fmp4 = false, adFmp4 = false } = {}) {
   // slow: Sitzungen (playerType), deren Token-Anfrage hängt · tagsOnly: nur noch die Werbe-Markierung im Fenster
-  const tw = { head: 50, ads: new Set(), tailLive: new Set(), tagsOnly: new Set(), slow: new Map(), adDuration: 30, lag: {}, tokens: [], spoofCalls: [], events: [] };
+  // fmp4: Kanal in fMP4 (alle Stücke) · adFmp4: nur die Werbestücke in fMP4 (wie bei Twitch in MPEG-TS-Kanälen)
+  const tw = { head: 50, ads: new Set(), tailLive: new Set(), tagsOnly: new Set(), slow: new Map(), adDuration: 30, lag: {}, adFromOf: {}, tokens: [], spoofCalls: [], events: [] };
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const offsetOf = (s) => [...s].reduce((a, c) => a + c.charCodeAt(0), 0) * 10; // jede Sitzung nummeriert anders
   tw.playlist = (session) => {
     const end = tw.head - (tw.lag[session] ?? 0);
     const ad = tw.ads.has(session);
     // [adFrom]: Werbung erst ab diesem Stück (davor stehen noch Live-Stücke im Fenster, wie bei Twitch)
-    const adFrom = tw.adFrom ?? -Infinity;
+    const adFrom = tw.adFromOf[session] ?? tw.adFrom ?? -Infinity;
     const tailLive = tw.tailLive.has(session);
-    let b = `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${end - 5 + offsetOf(session)}\n`;
+    let b = `#EXTM3U\n#EXT-X-VERSION:${fmp4 ? 6 : 3}\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${end - 5 + offsetOf(session)}\n`;
     if (ad || tailLive || tw.tagsOnly.has(session)) {
       b += `#EXT-X-DATERANGE:ID="stitched-ad-${tw.head}",CLASS="twitch-stitched-ad",START-DATE="${new Date(T0).toISOString()}",DURATION=${tw.adDuration.toFixed(1)},X-TV-TWITCH-AD-RADS-TOKEN="rads-tok-${tw.head}",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL",X-TV-TWITCH-AD-POD-POSITION="0",X-TV-TWITCH-AD-POD-LENGTH="1"\n`;
     }
+    if (fmp4) b += `#EXT-X-MAP:URI="https://video-edge.example/${session}/init.mp4"\n`;
+    let prevAd = null;
     for (let n = end - 5; n < end; n++) {
       const segAd = (ad && n >= adFrom) || (tailLive && n < end - 2);
-      b += `#EXT-X-PROGRAM-DATE-TIME:${new Date(T0 + n * 2000).toISOString()}\n${segAd ? '#EXTINF:2.000,Amazon|1' : '#EXTINF:2.000,live'}\nhttps://video-edge.example/${session}/${n}.ts\n`;
+      const adMp4 = adFmp4 && segAd;
+      if (!fmp4 && adFmp4 && prevAd !== null && prevAd !== segAd) b += '#EXT-X-DISCONTINUITY\n';
+      if (adMp4 && prevAd !== true) b += `#EXT-X-MAP:URI="https://video-edge.example/ad/init.mp4"\n`;
+      prevAd = segAd;
+      const ext = fmp4 || adMp4 ? 'mp4' : 'ts';
+      b += `#EXT-X-PROGRAM-DATE-TIME:${new Date(T0 + n * 2000).toISOString()}\n${segAd ? '#EXTINF:2.000,Amazon|1' : '#EXTINF:2.000,live'}\nhttps://video-edge.example/${session}/${n}.${ext}\n`;
     }
     return b;
   };
@@ -460,4 +468,52 @@ test('Qualitätswechsel, während die Brücke ein Stück zurückliegt: auch die 
   const content = Array.from(p.segs, (s) => Number(/\/(\d+)\.ts$/.exec(s.uri)[1]));
   assert.equal(new Set(content).size, content.length, 'kein Stück doppelt');
   assertSmoothTime(p, seen, '480p auf der Brücke');
+});
+
+// ---- Start-Werbung: noch kein Live-Stück gesehen, das Format (MPEG-TS oder fMP4) ist unbekannt. Das schwarze
+// Ersatzbild ist MPEG-TS – in einem fMP4-Stream bricht es den Decoder (Absturz).
+
+const EVERYONE = ['native', ...ALL_HQ, 'autoplay', 'picture-by-picture'];
+
+test('Start-Werbung auf einem fMP4-Kanal: kein MPEG-TS-Ersatzbild, die Werbung wird verdeckt', async () => {
+  const tw = fakeTwitch({ fmp4: true });
+  for (const s of EVERYONE) tw.ads.add(s);
+  await tw.start();
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0, 'kein MPEG-TS-Stück im fMP4-Stream');
+  assert.ok(tw.events.some((e) => e.event === 'masked' && !e.hold), 'Werbung verdeckt und stumm');
+  tw.head++;
+  assert.equal(holds(await tw.refresh()), 0, 'auch bei der nächsten Abfrage nicht');
+});
+
+test('Start-Werbung auf einem MPEG-TS-Kanal: schwarzes Ersatzbild wie bisher', async () => {
+  const tw = fakeTwitch();
+  for (const s of EVERYONE) tw.ads.add(s);
+  await tw.start();
+  const p = await tw.refresh();
+  assert.ok(holds(p) > 0);
+  assert.ok(p.segs.every((s) => !s.ad || s.uri.startsWith('https://www.twitch.tv/__adblock_gx_hold.ts')));
+});
+
+test('Start-Werbung in fMP4 auf einem MPEG-TS-Kanal: eine Ersatz-Sitzung verrät das Format', async () => {
+  const tw = fakeTwitch({ adFmp4: true });
+  for (const s of EVERYONE) tw.ads.add(s);
+  // die Ersatz-Sitzungen haben vor ihrer Werbung noch Live-Stücke im Fenster (MPEG-TS)
+  for (const s of EVERYONE.slice(1)) tw.adFromOf[s] = tw.head - 2;
+  await tw.start();
+  const p = await tw.refresh();
+  assert.equal(tw.testApi.contexts.get('live:streamer').fmp4, false, 'MPEG-TS erkannt');
+  assert.ok(holds(p) > 0, 'schwarzes Ersatzbild statt verdeckter Werbung');
+});
+
+test('fMP4-Kanal mitten im Stream: Werbung überall, trotzdem nie ein MPEG-TS-Stück', async () => {
+  const tw = fakeTwitch({ fmp4: true });
+  await tw.start();
+  await tw.refresh();
+  assert.equal(tw.testApi.contexts.get('live:streamer').fmp4, true);
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++;
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0);
+  assert.ok(tw.events.some((e) => e.event === 'masked'));
 });

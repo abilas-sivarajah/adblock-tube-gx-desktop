@@ -50,3 +50,9 @@ Dazu (ebenfalls 2026-12-02):
   begann sie erst am Wechsel, und der Player übersprang die Lücke bis dorthin (~2 s).
 
 `test-e2e/twitch-ad-test.mjs` spielt Werbepausen im echten Programm durch (MPEG-TS- und fMP4-Kanäle).
+
+**Eigene Änderung (2026-12-07)**, ebenfalls beim Aktualisieren übernehmen: **Format bei Start-Werbung**
+(`canHold`, `learnFormat`, `ctx.adFmp4`). Bestand die erste Playlist nur aus Werbung, blieb das Format
+unbekannt und das MPEG-TS-Ersatzbild landete in fMP4-Streams (Decoder-Fehler). Jetzt verrät eine
+Ersatz-Sitzung mit Live-Stücken das Format, sonst entscheiden die Werbestücke selbst (fMP4-Werbung →
+verdecken statt schwarzes Bild). Getestet in `test/twitch-adblock.test.js` (Start-Werbung).
