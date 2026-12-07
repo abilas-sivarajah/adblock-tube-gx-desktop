@@ -771,12 +771,23 @@ class StreamError extends Error {
   }
 }
 
-/** Prüft ein kleines Stück der Datei ab [offset] – YouTube sperrt manchmal erst weiter hinten oder höhere Qualitäten. */
-async function urlWorks(url, fetchImpl, offset = 0) {
+// Eine Prüfanfrage (1 KB der Datei) darf nicht ewig hängen: Ohne Antwort in dieser Zeit gilt die Adresse als gesperrt
+const PROBE_TIMEOUT_MS = 4000;
+
+/**
+ * Prüft ein kleines Stück der Datei ab [offset] – YouTube sperrt manchmal erst weiter hinten oder höhere Qualitäten.
+ * [signal]: bricht ab (Videowechsel).
+ */
+async function urlWorks(url, fetchImpl, offset = 0, signal = null) {
   try {
     const start = Math.max(0, Math.floor(offset));
     const ua = streamUserAgent(url);
-    const r = await fetchImpl(url + (url.includes('?') ? '&' : '?') + `range=${start}-${start + 1023}`, { method: 'GET', ...(ua ? { headers: { 'User-Agent': ua } } : {}) });
+    const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+    const r = await fetchImpl(url + (url.includes('?') ? '&' : '?') + `range=${start}-${start + 1023}`, {
+      method: 'GET',
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      ...(ua ? { headers: { 'User-Agent': ua } } : {}),
+    });
     await r.arrayBuffer().catch(() => {});
     return r.ok;
   } catch {
@@ -879,11 +890,47 @@ function checkAborted(ctx) {
 // Das PO-Token für die Video-Server hängt am gemeinsamen Player-Objekt von YouTube.js (player.po_token).
 // Zwei Suchen gleichzeitig (schnell weitergeklickt) würden es sich gegenseitig überschreiben – dann hätten
 // Adressen das Token des falschen Videos oder gar keins (später HTTP 403). Deshalb nacheinander.
+// Hing früher eine Anfrage unter der Sperre (Server antwortet nicht), warteten alle weiteren Videos ewig.
+// Jetzt: Wer wartet, hört beim Videowechsel auf ([ctx.signal]), und wer die Sperre hat, gibt sie spätestens
+// nach LOCK_MAX_MS frei – sein Versuch wird dann abgebrochen (eigenes signal in seinem ctx).
+const LOCK_MAX_MS = 30_000;
 let playerLock = Promise.resolve();
-function withPlayerLock(fn) {
-  const run = playerLock.then(fn, fn);
-  playerLock = run.catch(() => {});
-  return run;
+
+/** [promise], aber abgebrochen, sobald [signal] abbricht: StreamAborted beim Videowechsel, sonst Zeitlimit. */
+function untilAborted(promise, signal, ctx) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(ctx?.signal?.aborted ? new StreamAborted() : new Error('keine Antwort (Zeitlimit)'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(ctx?.signal?.aborted ? new StreamAborted() : new Error('keine Antwort (Zeitlimit)'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => (signal.removeEventListener('abort', onAbort), resolve(v)),
+      (e) => (signal.removeEventListener('abort', onAbort), reject(e)),
+    );
+  });
+}
+
+/**
+ * [fn] unter der Sperre, nacheinander. [fn] bekommt ein ctx, dessen signal auch beim Zeitlimit abbricht
+ * (alles andere liest es aus [ctx]). [maxMs]: nur für Tests.
+ */
+export function withPlayerLock(fn, ctx = null, maxMs = LOCK_MAX_MS) {
+  const prev = playerLock;
+  let release;
+  const mine = new Promise((r) => (release = r));
+  // der Nächste wartet auf den Vorgänger und auf diesen hier – auch wenn dieser aufhört zu warten
+  playerLock = prev.then(() => mine);
+  return (async () => {
+    try {
+      await untilAborted(prev, ctx?.signal, ctx);
+      const timeout = AbortSignal.timeout(maxMs);
+      const signal = ctx?.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+      const inner = ctx ? Object.create(ctx, { signal: { value: signal } }) : { signal };
+      return await untilAborted(Promise.resolve().then(() => fn(inner)), signal, ctx);
+    } finally {
+      release();
+    }
+  })();
 }
 
 /** Untertitel eines Videos: Sprache, Name, automatisch erzeugt?, Adresse (immer absolut). */
@@ -955,7 +1002,7 @@ async function tryClients(id, group, ctx) {
     const label = group.prefix + clientName;
     let outcome;
     try {
-      outcome = await withPlayerLock(() => attemptClient(id, group, ctx, clientName, label));
+      outcome = await withPlayerLock((inner) => attemptClient(id, group, inner, clientName, label), ctx);
     } catch (e) {
       if (e instanceof StreamAborted) throw e;
       // Token in Google widerrufen: nicht weiter mit Konto probieren, Anmeldung als abgelaufen zeigen
@@ -988,10 +1035,13 @@ async function tryClients(id, group, ctx) {
 async function attemptClient(id, group, ctx, clientName, label) {
   const { yt } = group;
   checkAborted(ctx);
+  let mine;
   try {
     const po = await poTokensFor(yt, clientName, id, group.binding);
+    checkAborted(ctx);
     // Token für die Video-Server: hängt der Player an jede Stream-Adresse an (&pot=)
-    yt.session.player.po_token = po?.session;
+    mine = po?.session;
+    yt.session.player.po_token = mine;
     const info = await yt.getBasicInfo(id, { client: clientName, po_token: po?.content });
     checkAborted(ctx);
     const status = info.playability_status;
@@ -1029,7 +1079,7 @@ async function attemptClient(id, group, ctx, clientName, label) {
     // Video mit Ton in einer Datei (meist 360p) – liefert YouTube fast immer
     const muxed = (sd?.formats ?? []).filter((f) => f.has_video && f.has_audio).sort((a, c) => (c.height || 0) - (a.height || 0))[0];
     const middle = (f) => (Number(f.content_length) || 0) * 0.5;
-    const works = async (f) => !ctx.check || urlWorks(await f.decipher(yt.session.player), ctx.fetchImpl, middle(f));
+    const works = async (f) => !ctx.check || urlWorks(await f.decipher(yt.session.player), ctx.fetchImpl, middle(f), ctx.signal);
     const bestAt = (h) => videos.filter((f) => f.height === h).sort((a, c) => (c.bitrate || 0) - (a.bitrate || 0))[0];
 
     // Beste Auflösung bis maxHeight, die YouTube wirklich ausliefert – manche Clients sperren
@@ -1083,7 +1133,8 @@ async function attemptClient(id, group, ctx, clientName, label) {
     failed(ctx, `${label}: Stream gesperrt (${what}${muxed ? ', auch die 360p-Datei' : ''})`);
     return {};
   } finally {
-    yt.session.player.po_token = undefined;
+    // Nach einem Zeitlimit hat schon der Nächste die Sperre: dessen Token nicht wegnehmen
+    if (yt.session.player.po_token === mine) yt.session.player.po_token = undefined;
   }
 }
 
@@ -1145,7 +1196,7 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
     try {
       const po = await poTokensFor(yt, clientName, id, group.binding);
       // Unter der Sperre: Entschlüsseln darf kein fremdes PO-Token vom gemeinsamen Player erwischen
-      const { info, sd, ustreamerConfig, url } = await withPlayerLock(() => sabrData(yt, id, clientName, po));
+      const { info, sd, ustreamerConfig, url } = await withPlayerLock(() => sabrData(yt, id, clientName, po), ctx);
       checkAborted(ctx);
       const status = info.playability_status;
       if (status?.status !== 'OK') {
@@ -1170,7 +1221,7 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
       }
       const maxHeight = Math.max(0, ...heights.filter((h) => h <= ctx.maxHeight)) || Math.min(...heights);
       const dubbed = notOriginalAudio(sd.adaptive_formats);
-      const manifest = await withPlayerLock(() => info.toDash({ manifest_options: { is_sabr: true }, format_filter: (f) => !mp4(f) || dubbed(f) }));
+      const manifest = await withPlayerLock(() => info.toDash({ manifest_options: { is_sabr: true }, format_filter: (f) => !mp4(f) || dubbed(f) }), ctx);
       ctx.trail.push(`${label}: bis ${maxHeight}p${po ? ' (mit PO-Token)' : ''}`);
       return {
         id,
