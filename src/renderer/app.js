@@ -904,7 +904,7 @@ function playlistCard(p) {
     }
     meta.append(ch, document.createTextNode(' • '));
   }
-  meta.append(document.createTextNode('Playlist'));
+  meta.append(document.createTextNode(p.mix ? 'Mix' : 'Playlist'));
   text.append(meta);
   const more = el('button', 'icon-btn card-menu');
   more.title = 'Mehr';
@@ -913,7 +913,8 @@ function playlistCard(p) {
     e.stopPropagation();
     openMenu(more, [
       { icon: 'playlistPlay', label: 'Playlist öffnen', run: () => openPlaylist(p.id, p.title) },
-      { icon: 'open', label: 'Auf youtube.com öffnen', run: () => gx.openExternal(`https://www.youtube.com/playlist?list=${p.id}`) },
+      // Ein Mix hat keine Playlist-Seite: mit seinem Start-Video öffnen (RD + Video-ID)
+      { icon: 'open', label: 'Auf youtube.com öffnen', run: () => gx.openExternal(p.mix ? `https://www.youtube.com/watch?${/^RD[\w-]{11}$/.test(p.id) ? `v=${p.id.slice(2)}&` : ''}list=${p.id}` : `https://www.youtube.com/playlist?list=${p.id}`) },
     ]);
   });
   body.append(text, more);

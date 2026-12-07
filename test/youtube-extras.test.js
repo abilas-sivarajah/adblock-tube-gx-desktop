@@ -11,6 +11,9 @@ import {
   searchFilters,
   storyboardOf,
   StreamAborted,
+  isMix,
+  mixFromNext,
+  PLAYLIST_ID,
   timedTextToVtt,
   toPlaylist,
 } from '../src/main/youtube.js';
@@ -76,7 +79,7 @@ test('Kapitel aus der Zeitleiste der /next-Antwort, Details zusammengestellt', (
 
 // ------------------------------------------------------------------ Playlists, Suchfilter
 
-test('Playlist aus einem Suchergebnis (LockupView) – Mixe nicht', () => {
+test('Playlist aus einem Suchergebnis (LockupView) – auch Mixe', () => {
   const node = {
     type: 'LockupView',
     content_type: 'PLAYLIST',
@@ -85,8 +88,25 @@ test('Playlist aus einem Suchergebnis (LockupView) – Mixe nicht', () => {
     content_image: { primary_thumbnail: { image: [{ url: 'https://i.ytimg.com/p.jpg', width: 480 }], overlays: [{ badges: [{ text: '75 Videos' }] }] } },
   };
   assert.deepEqual(toPlaylist(node), { kind: 'playlist', id: node.content_id, title: 'Lofi', channelName: 'the bootleg boy', channelId: null, thumbnail: 'https://i.ytimg.com/p.jpg', countText: '75 Videos' });
-  assert.equal(toPlaylist({ ...node, content_id: 'RDdQw4w9WgXcQ' }), null);
+  const mix = toPlaylist({ ...node, content_id: 'RDdQw4w9WgXcQ', content_image: { primary_thumbnail: { image: [] } } });
+  assert.equal(mix.mix, true);
+  assert.equal(mix.countText, 'Mix');
   assert.equal(toPlaylist({ ...node, content_type: 'VIDEO' }), null);
+});
+
+test('Mix (RD…): Videos aus der „Als Nächstes“-Antwort', () => {
+  assert.ok(PLAYLIST_ID.test('RDdQw4w9WgXcQ') && isMix('RDdQw4w9WgXcQ') && !isMix('PLabcdefghijkl'));
+  const video = (id) => ({ type: 'PlaylistPanelVideo', video_id: id, title: { text: 'Lied ' + id }, author: { name: 'Band' }, duration: { seconds: 200 }, thumbnail: [{ url: 'https://i.ytimg.com/' + id + '.jpg', width: 320 }] });
+  const memo = new Map([
+    ['PlaylistPanel', [{ title: { text: 'Mix – Rick Astley' }, owner_name: { text: 'YouTube' } }]],
+    ['PlaylistPanelVideo', [video('dQw4w9WgXcQ'), video('yPYZpwSpKmA'), video('dQw4w9WgXcQ')]],
+  ]);
+  const m = mixFromNext('RDdQw4w9WgXcQ', { contents_memo: memo });
+  assert.equal(m.title, 'Mix – Rick Astley');
+  assert.equal(m.mix, true);
+  assert.deepEqual(m.items.map((v) => v.id), ['dQw4w9WgXcQ', 'yPYZpwSpKmA'], 'ohne doppelte');
+  assert.equal(m.countText, '2 Videos');
+  assert.equal(mixFromNext('RDx', { contents_memo: new Map() }).items.length, 0);
 });
 
 test('Suchfilter: Unbekanntes wird zu "egal"', () => {

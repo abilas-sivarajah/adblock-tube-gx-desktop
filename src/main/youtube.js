@@ -124,8 +124,9 @@ export function tvFetch(base) {
 
 export const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 export const CHANNEL_ID = /^UC[A-Za-z0-9_-]{22}$/;
-// Playlists (PL…, OLAK…, UU… usw.) – Mixe (RD…) sind keine echten Playlists und lassen sich nicht abrufen
-export const PLAYLIST_ID = /^(?!RD)[A-Za-z0-9_-]{12,64}$/;
+// Playlists (PL…, OLAK…, UU… usw.) und Mixe (RD…: über „Als Nächstes“ statt als Playlist abgerufen)
+export const PLAYLIST_ID = /^[A-Za-z0-9_-]{12,64}$/;
+export const isMix = (id) => /^RD/.test(id ?? '');
 const channelIdOf = (value) => (CHANNEL_ID.test(value ?? '') ? value : null);
 // Zeilen wie "109.546 Aufrufe" oder "vor 3 Monaten" sind kein Kanalname
 const VIEWS_TEXT = /aufrufe|views|zuschauer|watching/i;
@@ -361,7 +362,7 @@ export function toVideo(node) {
   };
 }
 
-/** Eine Playlist aus Suchergebnissen (LockupView mit PLAYLIST oder die ältere Playlist-Kachel). Mixe nicht. */
+/** Eine Playlist aus Suchergebnissen (LockupView mit PLAYLIST oder die ältere Playlist-Kachel), auch Mixe. */
 export function toPlaylist(node) {
   if (!node) return null;
   if (node.type === 'LockupView') {
@@ -377,7 +378,8 @@ export function toPlaylist(node) {
       channelName: firstRow.find((p) => !/^(playlist|mix|podcast)$/i.test(p)) || '',
       channelId: channelIdOf(node.metadata?.image?.renderer_context?.command_context?.on_tap?.payload?.browseId),
       thumbnail: bestThumb(image?.image),
-      countText: badges.find((b) => /\d/.test(b)) || '',
+      countText: badges.find((b) => /\d/.test(b)) || (isMix(node.content_id) ? 'Mix' : ''),
+      ...(isMix(node.content_id) ? { mix: true } : {}),
     };
   }
   if (node.type === 'Playlist' || node.type === 'GridPlaylist') {
@@ -706,9 +708,45 @@ function storePlaylistVideos(pl, info) {
   return { items, next };
 }
 
-/** Kopf und Videos einer Playlist. */
+/**
+ * Ein Mix (RD…) ist keine gespeicherte Playlist: YouTube stellt ihn beim Abspielen zusammen. Seine Videos stehen in der
+ * „Als Nächstes“-Antwort (mit dem Start-Video, wenn die ID eins enthält: RD + Video-ID).
+ */
+export function mixFromNext(id, res) {
+  const memo = res?.contents_memo;
+  const panel = memo?.get('PlaylistPanel')?.[0];
+  const items = unique((memo?.get('PlaylistPanelVideo') ?? []).map(toVideo)).map((v) => ({ ...v, kind: 'video' }));
+  return {
+    id,
+    mix: true,
+    title: text(panel?.title) || 'Mix',
+    channelName: text(panel?.owner_name) || 'YouTube',
+    channelId: null,
+    countText: items.length ? `${items.length} Videos` : 'Mix',
+    viewsText: '',
+    updatedText: '',
+    description: 'Mix – von YouTube passend zusammengestellt, wird beim Abspielen fortgesetzt.',
+    thumbnail: items[0]?.thumbnail ?? null,
+    items,
+    next: null,
+  };
+}
+
+async function mix(id) {
+  const seed = /^RD([A-Za-z0-9_-]{11})$/.exec(id)?.[1];
+  return guarded(async () => {
+    const yt = await client();
+    const res = await yt.actions.execute('/next', { playlistId: id, ...(seed ? { videoId: seed } : {}), parse: true });
+    const out = mixFromNext(id, res);
+    if (!out.items.length) throw new Error('Mix nicht gefunden');
+    return out;
+  });
+}
+
+/** Kopf und Videos einer Playlist (Mixe siehe [mix]). */
 export async function playlist(id) {
   if (!PLAYLIST_ID.test(id)) throw new Error('Ungültige Playlist');
+  if (isMix(id)) return mix(id);
   return guarded(async () => {
     const yt = await client();
     const pl = await yt.getPlaylist(id);
