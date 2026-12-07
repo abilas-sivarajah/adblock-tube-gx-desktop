@@ -1,9 +1,10 @@
 name: Desktop-App bauen
 
+# Bauen und Release nur für main (oder von Hand). Branches testet tests.yml – so zählt run_number
+# (= Versionsnummer) nur Releases hoch und springt nicht mehr.
 on:
   push:
-    branches: ['**']
-  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
