@@ -43,6 +43,12 @@
     const HQ_TYPES = TYPES.filter(function (t) { return LQ_ALL.indexOf(t) === -1; });
     function isLq(type) { return LQ_ALL.indexOf(type) !== -1; }
     function platformOf(type) { return type === 'autoplay' ? 'android' : type === 'picture-by-picture' ? 'ios' : 'web'; }
+    // 'tv' is no player type of Twitch's: the "site" session as the TV app asks for it (own Client-ID,
+    // which needs no integrity token) - Twitch decides ads per client, too
+    const TV_CLIENT = 'ue6666qo983tsx6so1t0vnawi233wa';
+    function gqlPlayerType(type) { return type === 'tv' ? 'site' : type; }
+    function clientFor(type) { return type === 'tv' ? TV_CLIENT : INIT.clientId; }
+    const PAT_HASH = 'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9';
     const GQL_URL = 'https://gql.twitch.tv/gql';
     const GQL_QUERY = 'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!, $platform: String!) {  streamPlaybackAccessToken(channelName: $login, params: {platform: $platform, playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {    value    signature   authorization { isForbidden forbiddenReasonCode }   __typename  }  videoPlaybackAccessToken(id: $vodID, params: {platform: $platform, playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) {    value    signature   __typename  }}';
     const HOLD_URL = 'https://www.twitch.tv/__adblock_gx_hold.ts';
@@ -60,8 +66,27 @@
         nativeTail: 2,        // ... or this many live segments behind the ad, while the ad is still in the window
         bridgeWait: 2500,     // longest a player request waits for the 360p bridges (the first ad-free one wins)
         lagWait: 1500,        // an ad-free source a few seconds behind: wait this long for it to catch up
-        spoofWait: 1500       // longest a player request waits for the ad-spoofing report
+        spoofWait: 1500,      // longest a player request waits for the ad-spoofing report
+        spoofSettle: 0,       // reported, but the ad is still at the live edge: look once more after this
+        prewarmDelay: 1500,   // after a new stream: open the first backups this much later (INIT.prewarm)
+        proxyCooldown: 20000  // a playlist proxy that failed or showed ads is asked again after this
     }, INIT.timing || {});
+    // Playlist proxies (e.g. luminous.dev, as in streamlink-ttvlol / Xtra): they fetch the stream from
+    // a country Twitch shows no ads in. Only the playlists go through them, never the video.
+    // 'off' | 'fallback' (when no session of our own is ad-free) | 'always' (master playlist from there)
+    const DEFAULT_PROXIES = ['https://eu.luminous.dev', 'https://eu2.luminous.dev', 'https://eu3.luminous.dev', 'https://as.luminous.dev'];
+    let proxyMode = INIT.proxyMode || 'off';
+    let proxyUrls = parseProxyUrls(INIT.proxyUrl);
+    function parseProxyUrls(text) {
+        const list = String(text || '').split(/[\s,;]+/).map(function (s) { return s.trim(); })
+            .filter(function (s) { return /^https?:\/\/[^/\s]+/i.test(s); });
+        return list.length ? list : DEFAULT_PROXIES.slice();
+    }
+    function setProxy(mode, url) {
+        proxyMode = mode === 'always' || mode === 'fallback' ? mode : 'off';
+        proxyUrls = parseProxyUrls(url);
+        contexts.forEach(function (ctx) { ctx.sessions.delete('proxy'); });
+    }
     const AD_TEXT = /stitched-ad|X-TV-TWITCH-AD|\/adsquared\/|SCTE35-OUT|EXT-X-CUE-OUT|CLASS="twitch-(?:stitched-)?ad(?:-|")|"MIDROLL"/i;
     let adSpoofing = INIT.adSpoofing !== false;  // primär aktiv (Ad-Spoofing zuerst, Ersatz-Sitzung als Fallback)
     const GQL_EVENT_HASH = '7e6c69e6eb59f8ccb97ab73686f3d8b7d85a72a0298745ccd8bfc68e4054ca5b';
@@ -107,6 +132,7 @@
             }
             else if (d.event === 'page') pageIsVod = !!d.vod;
             else if (d.event === 'spoofing') adSpoofing = d.enabled !== false;
+            else if (d.event === 'proxy') setProxy(d.mode, d.url);
             else if (d.event === 'fetch-response' && relayed.has(d.id)) relayed.get(d.id)(d);
             else if (d.event === 'stalled') onStalled();
         });
@@ -220,6 +246,7 @@
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i].trim();
             if ((line.startsWith('#EXTINF:') && isAdTitle(line)) || isAdMarker(line)) return true;
+            if (line.startsWith('#EXT-X-TWITCH-PREFETCH:') && isAdUri(line.slice(23))) return true;
             if (line && line.charAt(0) !== '#' && isAdUri(line)) return true;
         }
         return false;
@@ -251,6 +278,16 @@
         if (live < segs.length) return true;
         const end = adEndsAt(text);
         return !!end && segs[0].pdt !== null && segs[0].pdt >= end - 1000;
+    }
+
+    // Only the ad's tags in the window, no ad segment yet, and by its tags the ad is still to come or
+    // running at the live edge: Twitch announces a break. Reporting it now often keeps it away.
+    function adAnnounced(p, text) {
+        if (!p.segs.length || p.segs.some(function (s) { return s.ad; })) return false;
+        if (text.indexOf('X-TV-TWITCH-AD-RADS-TOKEN') === -1) return false;
+        const end = adEndsAt(text);
+        const lastSeg = p.segs[p.segs.length - 1];
+        return !!end && lastSeg.pdt !== null && lastSeg.pdt + lastSeg.dur * 1000 < end;
     }
 
     // ---- ad spoofing (TTV-AB technique): report ad impressions & quartiles to Twitch GQL ----
@@ -355,7 +392,10 @@
             }
 
             let ok = false;
-            const tries = viewer.Authorization ? [true, false] : [false];
+            // RecordAdEvent is a mutation of the web player: with the TV app's login (GX Tube signs in as the
+            // TV app) Twitch often refuses it - then the anonymous web report goes first
+            const webViewer = !viewer['Client-ID'] || viewer['Client-ID'] === INIT.clientId;
+            const tries = !viewer.Authorization ? [false] : webViewer ? [true, false] : [false, true];
             for (let t = 0; t < tries.length; t++) {
                 try {
                     const res = await gql(batch, tries[t]);
