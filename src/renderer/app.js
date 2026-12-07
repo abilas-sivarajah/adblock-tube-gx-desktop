@@ -2,7 +2,7 @@
 
 import { Player } from './player.js';
 import { hydrateIcons, icon, setIcon } from './icons.js';
-import { count, duration, durationMs, el, qualityLabel, relativeTime, speedLabel } from './format.js';
+import { count, duration, durationMs, el, qualityLabel, relativeTime, speedLabel, variantLabel } from './format.js';
 import * as Twitch from './twitch-ui.js';
 import { TwitchChat, fragments as fragmentsOf, thirdPartyEmotes } from './twitch-chat.js';
 import { COMMANDS, allowed, commandSuggestions, findCommand, parseCommand } from './chat-commands.js';
@@ -1192,10 +1192,20 @@ function bindWatch() {
   $('btnQuality').addEventListener('click', (e) => {
     e.stopPropagation();
     if (isTwitch(state.video)) return openTwitchQualityMenu();
-    const heights = player.qualities();
     const items = [{ label: `Automatisch (bis ${qualityLabel(state.settings.maxQuality)})`, checked: player.fixedHeight === 0, run: () => player.setQuality(0) }];
-    for (const h of heights) items.push({ label: qualityLabel(h), checked: player.fixedHeight === h, run: () => player.setQuality(h) });
+    for (const v of player.variants()) items.push({ label: variantLabel(v), checked: player.fixedHeight === v.height, run: () => player.setQuality(v.height) });
     const s = state.stream;
+    // Tonspur: Original ist Standard, Synchronfassungen (auch automatisch übersetzte) wählbar
+    const audios = player.audioTracks();
+    if (audios.length) {
+      items.push({ note: 'Tonspur', small: true });
+      const original = s?.audioTracks?.find((t) => t.original);
+      for (const t of audios) {
+        const isOriginal = original ? t.label === original.label : t.roles?.includes('main');
+        const name = t.label || t.language || 'Tonspur';
+        items.push({ label: isOriginal && !/original/i.test(name) ? `${name} (Original)` : name, checked: t.active, run: () => player.selectAudio(t) });
+      }
+    }
     if (s?.degraded) {
       // Höhere Qualität hat YouTube gerade gesperrt – nicht so tun, als gäbe es sie
       items.push({ note: `Höhere Qualität sperrt YouTube gerade${s.kind === 'progressive' ? ` – läuft als ${qualityLabel(s.maxHeight)}-Datei` : ''}.` });
@@ -2502,10 +2512,8 @@ function openTwitchQualityMenu() {
     openMenu($('btnQuality'), [{ note, small: true }], { title: 'Qualität', above: true });
     return;
   }
-  const tracks = player.variants();
-  const label = (t) => `${t.height}p${t.frameRate >= 50 ? Math.round(t.frameRate) : ''}`;
   const items = [{ label: 'Automatisch', checked: player.fixedHeight === 0, run: () => player.setQuality(0) }];
-  for (const t of tracks) items.push({ label: label(t), checked: player.fixedHeight === t.height, run: () => player.setQuality(t.height) });
+  for (const t of player.variants()) items.push({ label: variantLabel(t), checked: player.fixedHeight === t.height, run: () => player.setQuality(t.height) });
   const s = state.stream;
   const lines = [`Werbeblocker aktiv${state.ads ? ` · ${state.ads} Werbepause${state.ads === 1 ? '' : 'n'} ausgeblendet` : ''}`, `Geladen über ${s?.client ?? 'Twitch'}${state.video?.id ? ` · ${state.video.id.replace(/^twitch(-vod)?:/, '')}` : ''}`];
   items.push({ note: lines.join('\n'), small: true });

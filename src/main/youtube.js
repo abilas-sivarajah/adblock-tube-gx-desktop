@@ -853,7 +853,23 @@ export function originalAudioTrack(formats) {
   return audios.find((f) => f.audio_track.audio_is_default)?.audio_track.id ?? null;
 }
 
-/** true für Tonspuren, die nicht das Original sind (zum Aussortieren). */
+/**
+ * Tonspuren fürs Menü (Original zuerst, dann die Synchronfassungen): { id, label, lang, original }.
+ * Leer, wenn es nur eine gibt. Spuren mit „stabiler Lautstärke“ (DRC) zählen nicht extra.
+ */
+export function audioTracksOf(formats) {
+  const original = originalAudioTrack(formats);
+  if (!original) return [];
+  const seen = new Map();
+  for (const f of formats ?? []) {
+    if (!f.has_audio || f.has_video || !f.audio_track?.id || f.is_drc || seen.has(f.audio_track.id)) continue;
+    const id = f.audio_track.id;
+    seen.set(id, { id, label: f.audio_track.display_name || f.language || id, lang: f.language ?? null, original: id === original });
+  }
+  return [...seen.values()].sort((a, b) => Number(b.original) - Number(a.original));
+}
+
+/** true für Tonspuren, die nicht das Original sind (die Prüfung beim Laden nimmt das Original). */
 function notOriginalAudio(formats) {
   const original = originalAudioTrack(formats);
   if (!original) return () => false;
@@ -1073,7 +1089,7 @@ async function attemptClient(id, group, ctx, clientName, label) {
     }
     const formats = sd?.adaptive_formats ?? [];
     const videos = formats.filter((f) => f.has_video && !f.has_audio);
-    // Immer der Originalton – Synchronfassungen fliegen raus
+    // Geprüft wird der Originalton; die Synchronfassungen bleiben im Manifest (Tonspur-Menü), Original ist Standard
     const dubbed = notOriginalAudio(formats);
     const audio = formats.filter((f) => f.has_audio && !f.has_video && !dubbed(f)).sort((a, c) => (c.bitrate || 0) - (a.bitrate || 0))[0];
     // Video mit Ton in einer Datei (meist 360p) – liefert YouTube fast immer
@@ -1110,9 +1126,9 @@ async function attemptClient(id, group, ctx, clientName, label) {
       const cap = video.height;
       const manifest = await info.toDash({
         // Nur Videospuren bis zur geprüften Auflösung – darüber sperrt YouTube
-        format_filter: (f) => (f.has_video && (f.height || 0) > cap) || dubbed(f),
+        format_filter: (f) => f.has_video && (f.height || 0) > cap,
       });
-      const result = { ...meta, kind: 'dash', manifest, maxHeight: cap, poToken: Boolean(po), degraded: tried.length > 1, note: tried.length > 1 ? `höhere Qualität gesperrt (${tried.slice(0, -1).join(', ')})` : null };
+      const result = { ...meta, kind: 'dash', manifest, audioTracks: audioTracksOf(formats), maxHeight: cap, poToken: Boolean(po), degraded: tried.length > 1, note: tried.length > 1 ? `höhere Qualität gesperrt (${tried.slice(0, -1).join(', ')})` : null };
       ctx.trail.push(`${label}: ${cap}p${result.degraded ? ` (${tried.slice(0, -1).join(', ')} gesperrt)` : ''}`);
       if (!result.degraded) {
         rememberGood(group.prefix, clientName);
@@ -1220,8 +1236,7 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
         continue;
       }
       const maxHeight = Math.max(0, ...heights.filter((h) => h <= ctx.maxHeight)) || Math.min(...heights);
-      const dubbed = notOriginalAudio(sd.adaptive_formats);
-      const manifest = await withPlayerLock(() => info.toDash({ manifest_options: { is_sabr: true }, format_filter: (f) => !mp4(f) || dubbed(f) }), ctx);
+      const manifest = await withPlayerLock(() => info.toDash({ manifest_options: { is_sabr: true }, format_filter: (f) => !mp4(f) }), ctx);
       ctx.trail.push(`${label}: bis ${maxHeight}p${po ? ' (mit PO-Token)' : ''}`);
       return {
         id,
@@ -1237,6 +1252,7 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
         storyboard: storyboardOf(info),
         kind: 'sabr',
         manifest,
+        audioTracks: audioTracksOf(sd.adaptive_formats.filter(mp4)),
         maxHeight,
         poToken: Boolean(po),
         degraded: false,

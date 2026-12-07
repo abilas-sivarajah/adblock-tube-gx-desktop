@@ -294,6 +294,7 @@ export class Player {
         await this.shaka.load(stream.url, null, 'application/x-mpegurl');
       }
       if (seq !== this.loadSeq) return;
+      if (stream.kind === 'dash' || stream.kind === 'sabr') this.#selectOriginalAudio(stream);
       this.video.playbackRate = this.isLive ? 1 : speed;
       await this.video.play().catch(() => {});
       this.#skipSponsors();
@@ -578,21 +579,36 @@ export class Player {
     if (!this.isLive) this.video.playbackRate = value;
   }
 
-  /** Verfügbare Auflösungen (absteigend). */
-  qualities() {
-    const heights = new Set((this.shaka?.getVariantTracks?.() ?? []).map((t) => t.height).filter(Boolean));
-    return [...heights].sort((a, b) => b - a);
-  }
-
-  /** Auflösungen mit Bildrate (Twitch: 1080p60, 720p60 …), absteigend. */
+  /** Auflösungen mit Bildrate und HDR (1080p60, 2160p HDR …), absteigend – je Höhe die beste. */
   variants() {
     const seen = new Map();
     for (const t of this.shaka?.getVariantTracks?.() ?? []) {
       if (!t.height) continue;
+      const hdr = Boolean(t.hdr && t.hdr !== 'SDR');
       const old = seen.get(t.height);
-      if (!old || (t.frameRate ?? 0) > (old.frameRate ?? 0)) seen.set(t.height, { height: t.height, frameRate: t.frameRate ?? 0 });
+      seen.set(t.height, { height: t.height, frameRate: Math.max(t.frameRate ?? 0, old?.frameRate ?? 0), hdr: hdr || Boolean(old?.hdr) });
     }
     return [...seen.values()].sort((a, b) => b.height - a.height);
+  }
+
+  /** Tonspuren (YouTube: Original und Synchronfassungen); leer, wenn es nur eine gibt. */
+  audioTracks() {
+    const list = this.shaka?.getAudioTracks?.() ?? [];
+    return list.length > 1 ? list : [];
+  }
+
+  selectAudio(track) {
+    this.shaka.selectAudioTrack(track);
+    this.onTracks();
+  }
+
+  /** Nach dem Laden: der Originalton (Shaka nähme sonst womöglich eine Synchronfassung, etwa in der Sprache des PCs). */
+  #selectOriginalAudio(stream) {
+    const want = stream.audioTracks?.find((t) => t.original);
+    const list = this.shaka.getAudioTracks?.() ?? [];
+    if (!want || list.length < 2) return;
+    const pick = list.find((t) => t.label === want.label) ?? list.find((t) => t.roles?.includes('main') && (!want.lang || t.language === want.lang));
+    if (pick && !pick.active) this.shaka.selectAudioTrack(pick);
   }
 
   currentHeight() {
