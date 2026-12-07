@@ -124,8 +124,9 @@ export function tvFetch(base) {
 
 export const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 export const CHANNEL_ID = /^UC[A-Za-z0-9_-]{22}$/;
-// Playlists (PL…, OLAK…, UU… usw.) – Mixe (RD…) sind keine echten Playlists und lassen sich nicht abrufen
-export const PLAYLIST_ID = /^(?!RD)[A-Za-z0-9_-]{12,64}$/;
+// Playlists (PL…, OLAK…, UU… usw.) und Mixe (RD…: über „Als Nächstes“ statt als Playlist abgerufen)
+export const PLAYLIST_ID = /^[A-Za-z0-9_-]{12,64}$/;
+export const isMix = (id) => /^RD/.test(id ?? '');
 const channelIdOf = (value) => (CHANNEL_ID.test(value ?? '') ? value : null);
 // Zeilen wie "109.546 Aufrufe" oder "vor 3 Monaten" sind kein Kanalname
 const VIEWS_TEXT = /aufrufe|views|zuschauer|watching/i;
@@ -325,6 +326,8 @@ export function toVideo(node) {
       publishedText: parts.find((p) => PUBLISHED_TEXT.test(p)) || '',
       isLive: live,
       isShort: node.content_type === 'SHORT',
+      // Rundes Kanalbild neben dem Titel (wie auf youtube.com)
+      channelAvatar: node.metadata?.image?.type === 'DecoratedAvatarView' ? bestThumb(node.metadata.image.avatar?.image) : null,
     };
   }
   if (node.type === 'ShortsLockupView') {
@@ -358,10 +361,12 @@ export function toVideo(node) {
     publishedText: text(node.published),
     isLive: Boolean(node.is_live),
     isShort: node.type === 'ReelItem',
+    channelAvatar: bestThumb(node.author?.thumbnails),
+    verified: Boolean(node.author?.is_verified || node.author?.is_verified_artist),
   };
 }
 
-/** Eine Playlist aus Suchergebnissen (LockupView mit PLAYLIST oder die ältere Playlist-Kachel). Mixe nicht. */
+/** Eine Playlist aus Suchergebnissen (LockupView mit PLAYLIST oder die ältere Playlist-Kachel), auch Mixe. */
 export function toPlaylist(node) {
   if (!node) return null;
   if (node.type === 'LockupView') {
@@ -377,7 +382,8 @@ export function toPlaylist(node) {
       channelName: firstRow.find((p) => !/^(playlist|mix|podcast)$/i.test(p)) || '',
       channelId: channelIdOf(node.metadata?.image?.renderer_context?.command_context?.on_tap?.payload?.browseId),
       thumbnail: bestThumb(image?.image),
-      countText: badges.find((b) => /\d/.test(b)) || '',
+      countText: badges.find((b) => /\d/.test(b)) || (isMix(node.content_id) ? 'Mix' : ''),
+      ...(isMix(node.content_id) ? { mix: true } : {}),
     };
   }
   if (node.type === 'Playlist' || node.type === 'GridPlaylist') {
@@ -462,26 +468,36 @@ async function guarded(fn) {
 
 // Erlaubte Suchfilter (der erste Wert ist jeweils "egal")
 const SEARCH_FILTERS = {
-  type: ['all', 'video', 'channel', 'playlist'],
+  type: ['all', 'video', 'shorts', 'channel', 'playlist'],
   upload_date: ['all', 'today', 'week', 'month', 'year'],
   duration: ['all', 'under_three_mins', 'three_to_twenty_mins', 'over_twenty_mins'],
   prioritize: ['relevance', 'popularity'],
 };
+// Merkmale (mehrere gleichzeitig): Live, 4K, HD, HDR, Untertitel, Creative Commons, 360°
+const SEARCH_FEATURES = ['live', '4k', 'hd', 'hdr', 'subtitles', 'creative_commons', '360'];
 
-/** Suchfilter prüfen: Unbekanntes wird zu "egal". */
+/** Suchfilter prüfen: Unbekanntes wird zu "egal", Merkmale ohne Doppelte in fester Reihenfolge. */
 export function searchFilters(raw = {}) {
   const out = {};
   for (const [key, allowed] of Object.entries(SEARCH_FILTERS)) out[key] = allowed.includes(raw?.[key]) ? raw[key] : allowed[0];
+  const wanted = Array.isArray(raw?.features) ? raw.features : [];
+  out.features = SEARCH_FEATURES.filter((f) => wanted.includes(f));
   return out;
+}
+
+/** Optionen für youtubei.js: nur gesetzte Filter; Merkmale gelten (wie auf youtube.com) nicht für Kanäle und Playlists. */
+export function searchOptions(filters) {
+  const f = searchFilters(filters);
+  const opts = { type: f.type };
+  for (const key of ['upload_date', 'duration', 'prioritize']) if (f[key] !== SEARCH_FILTERS[key][0]) opts[key] = f[key];
+  if (f.features.length && (f.type === 'all' || f.type === 'video')) opts.features = f.features;
+  return opts;
 }
 
 export async function search(query, filters = {}) {
   return guarded(async () => {
     const yt = await client();
-    const f = searchFilters(filters);
-    const opts = { type: f.type };
-    for (const key of ['upload_date', 'duration', 'prioritize']) if (f[key] !== SEARCH_FILTERS[key][0]) opts[key] = f[key];
-    const res = await yt.search(query, opts);
+    const res = await yt.search(query, searchOptions(filters));
     return storeSearch(res);
   });
 }
@@ -590,6 +606,7 @@ export function detailsFrom(id, info) {
     channelId: channelIdOf(owner?.id),
     channelAvatar: bestThumb(owner?.thumbnails),
     subscribersText: text(s?.owner?.subscriber_count),
+    channelVerified: Boolean(owner?.is_verified || owner?.is_verified_artist),
     thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
     durationSec: -1,
     viewsText,
@@ -599,7 +616,8 @@ export function detailsFrom(id, info) {
     description,
     chapters: chapters.length ? chapters : chaptersFromDescription(description),
     isLive: Boolean(p?.view_count?.is_live),
-    related: unique((info?.watch_next_feed ?? []).map(toVideo)),
+    // Regale (z. B. Shorts) aufklappen: Autoplay und die Seitenleiste lassen Shorts aus, die Startseite zeigt sie
+    related: unique((info?.watch_next_feed ?? []).flatMap((n) => (/Shelf/.test(n?.type ?? '') ? [...(n.items ?? n.contents ?? [])] : [n])).map(toVideo)),
   };
 }
 
@@ -706,9 +724,45 @@ function storePlaylistVideos(pl, info) {
   return { items, next };
 }
 
-/** Kopf und Videos einer Playlist. */
+/**
+ * Ein Mix (RD…) ist keine gespeicherte Playlist: YouTube stellt ihn beim Abspielen zusammen. Seine Videos stehen in der
+ * „Als Nächstes“-Antwort (mit dem Start-Video, wenn die ID eins enthält: RD + Video-ID).
+ */
+export function mixFromNext(id, res) {
+  const memo = res?.contents_memo;
+  const panel = memo?.get('PlaylistPanel')?.[0];
+  const items = unique((memo?.get('PlaylistPanelVideo') ?? []).map(toVideo)).map((v) => ({ ...v, kind: 'video' }));
+  return {
+    id,
+    mix: true,
+    title: text(panel?.title) || 'Mix',
+    channelName: text(panel?.owner_name) || 'YouTube',
+    channelId: null,
+    countText: items.length ? `${items.length} Videos` : 'Mix',
+    viewsText: '',
+    updatedText: '',
+    description: 'Mix – von YouTube passend zusammengestellt, wird beim Abspielen fortgesetzt.',
+    thumbnail: items[0]?.thumbnail ?? null,
+    items,
+    next: null,
+  };
+}
+
+async function mix(id) {
+  const seed = /^RD([A-Za-z0-9_-]{11})$/.exec(id)?.[1];
+  return guarded(async () => {
+    const yt = await client();
+    const res = await yt.actions.execute('/next', { playlistId: id, ...(seed ? { videoId: seed } : {}), parse: true });
+    const out = mixFromNext(id, res);
+    if (!out.items.length) throw new Error('Mix nicht gefunden');
+    return out;
+  });
+}
+
+/** Kopf und Videos einer Playlist (Mixe siehe [mix]). */
 export async function playlist(id) {
   if (!PLAYLIST_ID.test(id)) throw new Error('Ungültige Playlist');
+  if (isMix(id)) return mix(id);
   return guarded(async () => {
     const yt = await client();
     const pl = await yt.getPlaylist(id);
@@ -771,12 +825,23 @@ class StreamError extends Error {
   }
 }
 
-/** Prüft ein kleines Stück der Datei ab [offset] – YouTube sperrt manchmal erst weiter hinten oder höhere Qualitäten. */
-async function urlWorks(url, fetchImpl, offset = 0) {
+// Eine Prüfanfrage (1 KB der Datei) darf nicht ewig hängen: Ohne Antwort in dieser Zeit gilt die Adresse als gesperrt
+const PROBE_TIMEOUT_MS = 4000;
+
+/**
+ * Prüft ein kleines Stück der Datei ab [offset] – YouTube sperrt manchmal erst weiter hinten oder höhere Qualitäten.
+ * [signal]: bricht ab (Videowechsel).
+ */
+async function urlWorks(url, fetchImpl, offset = 0, signal = null) {
   try {
     const start = Math.max(0, Math.floor(offset));
     const ua = streamUserAgent(url);
-    const r = await fetchImpl(url + (url.includes('?') ? '&' : '?') + `range=${start}-${start + 1023}`, { method: 'GET', ...(ua ? { headers: { 'User-Agent': ua } } : {}) });
+    const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+    const r = await fetchImpl(url + (url.includes('?') ? '&' : '?') + `range=${start}-${start + 1023}`, {
+      method: 'GET',
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      ...(ua ? { headers: { 'User-Agent': ua } } : {}),
+    });
     await r.arrayBuffer().catch(() => {});
     return r.ok;
   } catch {
@@ -842,7 +907,23 @@ export function originalAudioTrack(formats) {
   return audios.find((f) => f.audio_track.audio_is_default)?.audio_track.id ?? null;
 }
 
-/** true für Tonspuren, die nicht das Original sind (zum Aussortieren). */
+/**
+ * Tonspuren fürs Menü (Original zuerst, dann die Synchronfassungen): { id, label, lang, original }.
+ * Leer, wenn es nur eine gibt. Spuren mit „stabiler Lautstärke“ (DRC) zählen nicht extra.
+ */
+export function audioTracksOf(formats) {
+  const original = originalAudioTrack(formats);
+  if (!original) return [];
+  const seen = new Map();
+  for (const f of formats ?? []) {
+    if (!f.has_audio || f.has_video || !f.audio_track?.id || f.is_drc || seen.has(f.audio_track.id)) continue;
+    const id = f.audio_track.id;
+    seen.set(id, { id, label: f.audio_track.display_name || f.language || id, lang: f.language ?? null, original: id === original });
+  }
+  return [...seen.values()].sort((a, b) => Number(b.original) - Number(a.original));
+}
+
+/** true für Tonspuren, die nicht das Original sind (die Prüfung beim Laden nimmt das Original). */
 function notOriginalAudio(formats) {
   const original = originalAudioTrack(formats);
   if (!original) return () => false;
@@ -879,11 +960,47 @@ function checkAborted(ctx) {
 // Das PO-Token für die Video-Server hängt am gemeinsamen Player-Objekt von YouTube.js (player.po_token).
 // Zwei Suchen gleichzeitig (schnell weitergeklickt) würden es sich gegenseitig überschreiben – dann hätten
 // Adressen das Token des falschen Videos oder gar keins (später HTTP 403). Deshalb nacheinander.
+// Hing früher eine Anfrage unter der Sperre (Server antwortet nicht), warteten alle weiteren Videos ewig.
+// Jetzt: Wer wartet, hört beim Videowechsel auf ([ctx.signal]), und wer die Sperre hat, gibt sie spätestens
+// nach LOCK_MAX_MS frei – sein Versuch wird dann abgebrochen (eigenes signal in seinem ctx).
+const LOCK_MAX_MS = 30_000;
 let playerLock = Promise.resolve();
-function withPlayerLock(fn) {
-  const run = playerLock.then(fn, fn);
-  playerLock = run.catch(() => {});
-  return run;
+
+/** [promise], aber abgebrochen, sobald [signal] abbricht: StreamAborted beim Videowechsel, sonst Zeitlimit. */
+function untilAborted(promise, signal, ctx) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(ctx?.signal?.aborted ? new StreamAborted() : new Error('keine Antwort (Zeitlimit)'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(ctx?.signal?.aborted ? new StreamAborted() : new Error('keine Antwort (Zeitlimit)'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => (signal.removeEventListener('abort', onAbort), resolve(v)),
+      (e) => (signal.removeEventListener('abort', onAbort), reject(e)),
+    );
+  });
+}
+
+/**
+ * [fn] unter der Sperre, nacheinander. [fn] bekommt ein ctx, dessen signal auch beim Zeitlimit abbricht
+ * (alles andere liest es aus [ctx]). [maxMs]: nur für Tests.
+ */
+export function withPlayerLock(fn, ctx = null, maxMs = LOCK_MAX_MS) {
+  const prev = playerLock;
+  let release;
+  const mine = new Promise((r) => (release = r));
+  // der Nächste wartet auf den Vorgänger und auf diesen hier – auch wenn dieser aufhört zu warten
+  playerLock = prev.then(() => mine);
+  return (async () => {
+    try {
+      await untilAborted(prev, ctx?.signal, ctx);
+      const timeout = AbortSignal.timeout(maxMs);
+      const signal = ctx?.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+      const inner = ctx ? Object.create(ctx, { signal: { value: signal } }) : { signal };
+      return await untilAborted(Promise.resolve().then(() => fn(inner)), signal, ctx);
+    } finally {
+      release();
+    }
+  })();
 }
 
 /** Untertitel eines Videos: Sprache, Name, automatisch erzeugt?, Adresse (immer absolut). */
@@ -955,7 +1072,7 @@ async function tryClients(id, group, ctx) {
     const label = group.prefix + clientName;
     let outcome;
     try {
-      outcome = await withPlayerLock(() => attemptClient(id, group, ctx, clientName, label));
+      outcome = await withPlayerLock((inner) => attemptClient(id, group, inner, clientName, label), ctx);
     } catch (e) {
       if (e instanceof StreamAborted) throw e;
       // Token in Google widerrufen: nicht weiter mit Konto probieren, Anmeldung als abgelaufen zeigen
@@ -988,10 +1105,13 @@ async function tryClients(id, group, ctx) {
 async function attemptClient(id, group, ctx, clientName, label) {
   const { yt } = group;
   checkAborted(ctx);
+  let mine;
   try {
     const po = await poTokensFor(yt, clientName, id, group.binding);
+    checkAborted(ctx);
     // Token für die Video-Server: hängt der Player an jede Stream-Adresse an (&pot=)
-    yt.session.player.po_token = po?.session;
+    mine = po?.session;
+    yt.session.player.po_token = mine;
     const info = await yt.getBasicInfo(id, { client: clientName, po_token: po?.content });
     checkAborted(ctx);
     const status = info.playability_status;
@@ -1023,13 +1143,13 @@ async function attemptClient(id, group, ctx, clientName, label) {
     }
     const formats = sd?.adaptive_formats ?? [];
     const videos = formats.filter((f) => f.has_video && !f.has_audio);
-    // Immer der Originalton – Synchronfassungen fliegen raus
+    // Geprüft wird der Originalton; die Synchronfassungen bleiben im Manifest (Tonspur-Menü), Original ist Standard
     const dubbed = notOriginalAudio(formats);
     const audio = formats.filter((f) => f.has_audio && !f.has_video && !dubbed(f)).sort((a, c) => (c.bitrate || 0) - (a.bitrate || 0))[0];
     // Video mit Ton in einer Datei (meist 360p) – liefert YouTube fast immer
     const muxed = (sd?.formats ?? []).filter((f) => f.has_video && f.has_audio).sort((a, c) => (c.height || 0) - (a.height || 0))[0];
     const middle = (f) => (Number(f.content_length) || 0) * 0.5;
-    const works = async (f) => !ctx.check || urlWorks(await f.decipher(yt.session.player), ctx.fetchImpl, middle(f));
+    const works = async (f) => !ctx.check || urlWorks(await f.decipher(yt.session.player), ctx.fetchImpl, middle(f), ctx.signal);
     const bestAt = (h) => videos.filter((f) => f.height === h).sort((a, c) => (c.bitrate || 0) - (a.bitrate || 0))[0];
 
     // Beste Auflösung bis maxHeight, die YouTube wirklich ausliefert – manche Clients sperren
@@ -1060,9 +1180,9 @@ async function attemptClient(id, group, ctx, clientName, label) {
       const cap = video.height;
       const manifest = await info.toDash({
         // Nur Videospuren bis zur geprüften Auflösung – darüber sperrt YouTube
-        format_filter: (f) => (f.has_video && (f.height || 0) > cap) || dubbed(f),
+        format_filter: (f) => f.has_video && (f.height || 0) > cap,
       });
-      const result = { ...meta, kind: 'dash', manifest, maxHeight: cap, poToken: Boolean(po), degraded: tried.length > 1, note: tried.length > 1 ? `höhere Qualität gesperrt (${tried.slice(0, -1).join(', ')})` : null };
+      const result = { ...meta, kind: 'dash', manifest, audioTracks: audioTracksOf(formats), maxHeight: cap, poToken: Boolean(po), degraded: tried.length > 1, note: tried.length > 1 ? `höhere Qualität gesperrt (${tried.slice(0, -1).join(', ')})` : null };
       ctx.trail.push(`${label}: ${cap}p${result.degraded ? ` (${tried.slice(0, -1).join(', ')} gesperrt)` : ''}`);
       if (!result.degraded) {
         rememberGood(group.prefix, clientName);
@@ -1083,7 +1203,8 @@ async function attemptClient(id, group, ctx, clientName, label) {
     failed(ctx, `${label}: Stream gesperrt (${what}${muxed ? ', auch die 360p-Datei' : ''})`);
     return {};
   } finally {
-    yt.session.player.po_token = undefined;
+    // Nach einem Zeitlimit hat schon der Nächste die Sperre: dessen Token nicht wegnehmen
+    if (yt.session.player.po_token === mine) yt.session.player.po_token = undefined;
   }
 }
 
@@ -1145,7 +1266,7 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
     try {
       const po = await poTokensFor(yt, clientName, id, group.binding);
       // Unter der Sperre: Entschlüsseln darf kein fremdes PO-Token vom gemeinsamen Player erwischen
-      const { info, sd, ustreamerConfig, url } = await withPlayerLock(() => sabrData(yt, id, clientName, po));
+      const { info, sd, ustreamerConfig, url } = await withPlayerLock(() => sabrData(yt, id, clientName, po), ctx);
       checkAborted(ctx);
       const status = info.playability_status;
       if (status?.status !== 'OK') {
@@ -1169,8 +1290,7 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
         continue;
       }
       const maxHeight = Math.max(0, ...heights.filter((h) => h <= ctx.maxHeight)) || Math.min(...heights);
-      const dubbed = notOriginalAudio(sd.adaptive_formats);
-      const manifest = await withPlayerLock(() => info.toDash({ manifest_options: { is_sabr: true }, format_filter: (f) => !mp4(f) || dubbed(f) }));
+      const manifest = await withPlayerLock(() => info.toDash({ manifest_options: { is_sabr: true }, format_filter: (f) => !mp4(f) }), ctx);
       ctx.trail.push(`${label}: bis ${maxHeight}p${po ? ' (mit PO-Token)' : ''}`);
       return {
         id,
@@ -1186,6 +1306,7 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
         storyboard: storyboardOf(info),
         kind: 'sabr',
         manifest,
+        audioTracks: audioTracksOf(sd.adaptive_formats.filter(mp4)),
         maxHeight,
         poToken: Boolean(po),
         degraded: false,
@@ -1531,12 +1652,55 @@ export async function startDeviceLogin() {
 
 // ------------------------------------------------------------------ Kanäle und Abos
 
-/** Kopf und Videos eines Kanals (anonym – klappt auch, wenn die Player-Anfragen gesperrt sind). */
-export async function channel(id) {
+// Reiter der Kanalseite und ihre Sortierung (Neueste ist jeweils der Standard)
+export const CHANNEL_TABS = ['videos', 'shorts', 'live', 'playlists'];
+export const CHANNEL_SORTS = ['newest', 'popular', 'oldest'];
+const SORT_NAMES = { newest: /neueste|latest|newest/i, popular: /beliebt|popular/i, oldest: /älteste|oldest/i };
+
+/** Sortier-Chip eines Reiters: nach dem Namen (de/en), sonst nach der Position (Neueste, Beliebt, Älteste). */
+export function sortChip(filters, sort) {
+  if (!Array.isArray(filters) || !filters.length || !SORT_NAMES[sort]) return null;
+  return filters.find((f) => SORT_NAMES[sort].test(f)) ?? filters[CHANNEL_SORTS.indexOf(sort)] ?? null;
+}
+
+/** Reiter, die der Kanal hat (in der Reihenfolge von youtube.com). */
+export function channelTabs(ch) {
+  return [ch?.has_videos && 'videos', ch?.has_shorts && 'shorts', ch?.has_live_streams && 'live', ch?.has_playlists && 'playlists'].filter(Boolean);
+}
+
+// Kanalseite merken: Reiter und Sortierung wechseln ohne den Kopf neu zu laden
+const channelPages = new Map(); // id → { at, ch }
+const CHANNEL_TTL_MS = 10 * 60 * 1000;
+
+async function channelPage(yt, id) {
+  const hit = channelPages.get(id);
+  if (hit && Date.now() - hit.at < CHANNEL_TTL_MS) return hit.ch;
+  const ch = await yt.getChannel(id);
+  channelPages.set(id, { at: Date.now(), ch });
+  for (const key of channelPages.keys()) if (channelPages.size > 10) channelPages.delete(key);
+  return ch;
+}
+
+async function channelTab(ch, tab, sort) {
+  const open = { videos: () => ch.getVideos(), shorts: () => ch.getShorts(), live: () => ch.getLiveStreams(), playlists: () => ch.getPlaylists() };
+  let list = await open[tab]();
+  // Playlists haben nur "Zuletzt hinzugefügt" – Sortieren gibt es für Videos, Shorts und Live
+  if (tab !== 'playlists' && sort !== 'newest') {
+    const chip = sortChip(list.filters, sort);
+    if (chip) list = await list.applyFilter(chip);
+  }
+  return list;
+}
+
+/**
+ * Kopf und ein Reiter eines Kanals (anonym – klappt auch, wenn die Player-Anfragen gesperrt sind).
+ * [tab]: videos | shorts | live | playlists (ohne: der erste, den der Kanal hat); [sort]: newest | popular | oldest.
+ */
+export async function channel(id, tab = null, sort = 'newest') {
   if (!CHANNEL_ID.test(id)) throw new Error('Ungültige Kanal-ID');
   return guarded(async () => {
     const yt = await client();
-    const ch = await yt.getChannel(id);
+    const ch = await channelPage(yt, id);
     const head = ch.header?.content ?? ch.header; // PageHeaderView (neu) oder ältere Kopf-Varianten
     const name = ch.metadata?.title || text(head?.title) || text(ch.header?.author?.name) || '';
     const parts = (head?.metadata?.metadata_rows ?? []).flatMap((r) => (r.metadata_parts ?? []).map((p) => text(p.text))).filter(Boolean);
@@ -1545,9 +1709,12 @@ export async function channel(id) {
     const videosText = parts.find((p) => /video/i.test(p)) || '';
     const avatar = bestThumb(head?.image?.avatar?.image ?? head?.image?.image ?? ch.metadata?.avatar ?? ch.metadata?.thumbnail ?? ch.header?.author?.thumbnails);
     const banner = fittingThumb(head?.banner?.image ?? ch.header?.banner, 1060);
+    const tabs = channelTabs(ch);
+    const current = tabs.includes(tab) ? tab : (tabs[0] ?? null);
+    const s = CHANNEL_SORTS.includes(sort) && current !== 'playlists' ? sort : 'newest';
     let list = { items: [], next: null };
-    if (ch.has_videos) list = storeChannelVideos(await ch.getVideos(), { id, name });
-    return { id, name, handle, subscribersText, videosText, avatar, banner, description: String(ch.metadata?.description ?? '').slice(0, 400), ...list };
+    if (current) list = storeChannelList(await channelTab(ch, current, s), { id, name }, current);
+    return { id, name, handle, subscribersText, videosText, avatar, banner, description: String(ch.metadata?.description ?? '').slice(0, 400), tabs, tab: current, sort: s, ...list };
   });
 }
 
@@ -1558,27 +1725,36 @@ function fittingThumb(list, width) {
   return pick ? (pick.url.startsWith('//') ? 'https:' + pick.url : pick.url) : null;
 }
 
-/** Weitere Videos eines Kanals. */
+/** Weitere Einträge des Kanal-Reiters. */
 export async function channelMore(token) {
   const prev = continuations.get(token);
   if (!prev) return { items: [], next: null };
   continuations.delete(token);
-  return guarded(async () => storeChannelVideos(await prev.list.getContinuation(), prev.channel));
+  return guarded(async () => storeChannelList(await prev.list.getContinuation(), prev.channel, prev.tab));
 }
 
 const continuations = new Map();
 let continuationCounter = 0;
 
-function storeChannelVideos(list, channelInfo) {
+export function storeChannelList(list, channelInfo, tab = 'videos') {
   let next = null;
   if (list.has_continuation) {
     next = 'c' + ++continuationCounter;
-    continuations.set(next, { list, channel: channelInfo });
+    continuations.set(next, { list, channel: channelInfo, tab });
     for (const key of continuations.keys()) if (continuations.size > 20) continuations.delete(key);
   }
-  // Auf der Kanalseite fehlt der Kanalname an den Videos – er ist ja klar
-  const items = unique((list.videos ?? []).map(toVideo)).map((v) => ({ ...v, kind: 'video', channelId: v.channelId ?? channelInfo.id, channelName: channelInfo.name || v.channelName }));
-  return { items, next };
+  // Auf der Kanalseite fehlt der Kanalname an den Einträgen – er ist ja klar
+  const own = (x) => ({ ...x, channelId: x.channelId ?? channelInfo.id, channelName: channelInfo.name || x.channelName });
+  if (tab === 'playlists') {
+    const seen = new Set();
+    const items = (list.playlists ?? []).map(toPlaylist).filter((p) => p && !seen.has(p.id) && seen.add(p.id)).map(own);
+    return { items, next };
+  }
+  let videos = unique((list.videos ?? []).map(toVideo));
+  // Im Shorts-Reiter ist alles ein Short, in "Videos" und "Live" keins (Kacheln sagen es nicht immer selbst)
+  if (tab === 'shorts') videos = videos.map((v) => ({ ...v, isShort: true }));
+  else videos = videos.filter((v) => !v.isShort);
+  return { items: videos.map((v) => own({ ...v, kind: 'video' })), next };
 }
 
 /** Mit Google-Konto bei YouTube abonnieren bzw. das Abo beenden (Web-Client, sonst wie der Fernseher). */
@@ -1729,13 +1905,13 @@ export function _setRssOff(until) {
   accountFeedCache = { at: 0, videos: null };
 }
 
-/** Neueste Videos aller Abos (ohne Shorts), neueste zuerst. */
-export async function subscriptionFeed(channels, limit = 48) {
+/** Neueste Videos aller Abos (ohne Shorts – mit [shorts] nur die Shorts), neueste zuerst. */
+export async function subscriptionFeed(channels, limit = 48, { shorts = false } = {}) {
   // Früher nur die ersten 100 Abos – von allen weiteren Kanälen kam nie ein neues Video
   const list = (channels ?? []).filter((c) => CHANNEL_ID.test(c?.id ?? '')).slice(0, 500);
   const finish = (videos) =>
     unique(videos)
-      .filter((v) => !v.isShort)
+      .filter((v) => Boolean(v.isShort) === shorts)
       .sort((a, b) => b.publishedAt - a.publishedAt)
       .slice(0, limit);
   // RSS gerade abgeschaltet und im Fenster bei Google angemeldet: der Abo-Feed von YouTube selbst

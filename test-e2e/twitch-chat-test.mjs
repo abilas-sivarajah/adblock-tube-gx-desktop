@@ -112,8 +112,7 @@ try {
   const cv = await win.evaluate(() => ({ h: document.getElementById('video').videoHeight, t: document.getElementById('video').currentTime }));
   console.log('[clip läuft]', cv);
   assert.ok(cv.h >= 360);
-  await win.keyboard.press('i');
-  await win.waitForSelector('#infoPanel:not([hidden])');
+  await win.waitForSelector('#infoPanel .tw-info');
   await win.waitForTimeout(800);
   console.log('[clip-info]', (await win.locator('#infoPanel').textContent()).replace(/\s+/g, ' ').slice(0, 160));
   await shot(win, 'clip-playing.png');

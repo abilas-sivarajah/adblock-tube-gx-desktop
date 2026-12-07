@@ -9,7 +9,7 @@
 //
 //   npm run test:twitch-ads                 beide Formate, alle Fälle
 //   AD_FORMAT=mp4 npm run test:twitch-ads   nur ein Format (ts | mp4)
-//   AD_CASES=bruecke,ueberall npm run …     nur einzelne Fälle (eigene | bruecke | ueberall)
+//   AD_CASES=bruecke,ueberall npm run …     nur einzelne Fälle (eigene | bruecke | notloesung | ueberall)
 //   AD_CHANNEL=<login>                      bestimmter Kanal statt der meistgesehenen
 //
 // Das Fenster bleibt unsichtbar und ohne Ton.
@@ -26,7 +26,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * Läuft im Fenster vor allen anderen Skripten: stellt sich vor fetch und markiert in den Playlisten der
  * betroffenen Sitzungen die Stücke der Werbepause wie Twitch (der Werbeblocker sieht nur das Ergebnis).
- * __adSim.mode: off | native (nur die eigene Sitzung) | hq (eigene + alle in voller Qualität) | all
+ * __adSim.mode: off | native (nur die eigene Sitzung) | hq (eigene + alle in voller Qualität) |
+ * twitch (alle Twitch-Sitzungen, nicht der Proxy) | all (auch der Proxy)
  * Anders als über Playwright-Routen bleibt der Abruf der Videostücke dabei unberührt (Routen bremsen ihn
  * so sehr, dass der Player ins Stocken kommt).
  */
@@ -34,7 +35,7 @@ function installSim() {
   const real = window.fetch.bind(window);
   const sim = (window.__adSim = { mode: 'off', since: 0, until: 0, ads: 0, native: null, kinds: new Map(), mp4: new Map() });
   const LQ = ['autoplay', 'picture-by-picture'];
-  const hit = (kind) => sim.mode !== 'off' && (sim.mode === 'all' || kind === 'native' || (sim.mode === 'hq' && kind === 'hq'));
+  const hit = (kind) => sim.mode !== 'off' && (sim.mode === 'all' || (sim.mode === 'twitch' && kind !== 'proxy') || kind === 'native' || (sim.mode === 'hq' && kind === 'hq'));
   const adify = (text) => {
     const out = [];
     let pdt = null;
@@ -79,6 +80,14 @@ function installSim() {
         const kind = url === sim.native ? 'native' : LQ.includes(type) ? 'lq' : 'hq';
         const lines = text.split('\n');
         for (let i = 0; i < lines.length - 1; i++) if (lines[i].startsWith('#EXT-X-STREAM-INF')) sim.kinds.set(lines[i + 1].trim(), kind);
+        return resp;
+      }
+      // Master-Playlist vom Proxy (Notlösung, anderes Land): ihre Varianten liegen bei Twitch
+      if (!sim.kinds.has(url) && /mpegurl|^text\//i.test(resp.headers.get('content-type') ?? '') && !/(\.ttvnw\.net|twitch\.tv|googlevideo\.com)\//.test(url)) {
+        const text = await resp.clone().text();
+        if (!text.startsWith('#EXTM3U')) return resp;
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length - 1; i++) if (lines[i].startsWith('#EXT-X-STREAM-INF')) sim.kinds.set(lines[i + 1].trim(), 'proxy');
         return resp;
       }
       const kind = sim.kinds.get(url);
@@ -259,6 +268,11 @@ try {
     if (expect.hold === true) check(has('masked', (e) => e.hold), 'schwarzes Ersatzbild statt Werbung');
     if (expect.hold === false) check(!has('masked'), 'kein schwarzes Bild, nichts verdeckt');
     if (expect.masked) check(has('masked'), 'Werbung wird verdeckt und stumm geschaltet');
+    if (expect.proxy) {
+      // Proxy erreichbar: er übernimmt ohne Werbung – sonst bleibt nur das Ersatzbild
+      const viaProxy = has('backup', (e) => e.type === 'proxy');
+      check(viaProxy ? !has('masked') : has('masked'), viaProxy ? 'Notlösung: der Proxy übernimmt, nichts verdeckt' : 'Proxy nicht erreichbar – Werbung verdeckt');
+    }
     if (expect.maxBackSec !== undefined) check(ended && back <= expect.maxBackSec, `zügig zurück zur eigenen Sitzung (${back.toFixed(0)} s nach Ende der Werbung, erlaubt ${expect.maxBackSec} s)`);
     if (from.latency != null && last.latency != null) check(last.latency - from.latency <= 5, `nicht weiter hinter live als vorher (${(last.latency - from.latency).toFixed(1)} s dazu, erlaubt 5 s)`);
   }
@@ -267,7 +281,7 @@ try {
   const wantFormats = (process.env.AD_FORMAT ?? 'ts,mp4').split(',').map((s) => s.trim()).filter(Boolean);
   const candidates = process.env.AD_CHANNEL ? [process.env.AD_CHANNEL] : (await win.evaluate(() => window.gx.twitchStreams(''))).items.slice(0, 14).map((s) => s.channelLogin);
   assert.ok(candidates.length, 'kein Live-Kanal gefunden');
-  const wantCases = (process.env.AD_CASES ?? 'eigene,bruecke,ueberall').split(',').map((s) => s.trim()).filter(Boolean);
+  const wantCases = (process.env.AD_CASES ?? 'eigene,bruecke,notloesung,ueberall').split(',').map((s) => s.trim()).filter(Boolean);
   const done = new Set();
   let n = 0;
   for (const login of candidates) {
@@ -289,7 +303,9 @@ try {
       eigene: () => run('Werbung nur in der eigenen Sitzung', 'native', 30, { maxStallMs: 3000, hold: false, backup: true, maxBackSec: 20 }),
       // Alle Sitzungen in voller Qualität zeigen Werbung: die 360p-Brücke trägt die Pause
       bruecke: () => run('Werbung in allen Sitzungen mit voller Qualität', 'hq', 30, { maxStallMs: 3000, hold: false, backup: true, maxBackSec: 20 }),
-      // Überall Werbung: schwarzes Ersatzbild (MPEG-TS) bzw. verdeckt und stumm (fMP4), danach live weiter
+      // Alle Twitch-Sitzungen zeigen Werbung: der Proxy (Notlösung) übernimmt
+      notloesung: () => run('Werbung bei Twitch überall – Proxy als Notlösung', 'twitch', 24, { maxStallMs: 3500, proxy: true, maxBackSec: 20 }),
+      // Überall Werbung, auch beim Proxy: schwarzes Ersatzbild (MPEG-TS) bzw. verdeckt und stumm (fMP4), danach live weiter
       ueberall: () => run('Werbung überall', 'all', 24, format === 'mp4' ? { maxStallMs: 3500, masked: true, maxBackSec: 20 } : { maxStallMs: 3500, hold: true, maxBackSec: 20 }),
     };
     for (const name of wantCases) {

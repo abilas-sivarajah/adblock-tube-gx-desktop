@@ -16,6 +16,11 @@ export const DEFAULT_SETTINGS = {
   captionLang: 'de',
   dearrow: false, // DeArrow: Titel und Vorschaubilder ohne Clickbait (Community)
   returnDislike: false, // Return YouTube Dislike: Dislike-Zahl im Info-Bereich
+  showShorts: true, // Shorts-Reihen auf der Startseite, in der Suche und im Kanal
+  theater: false, // Kinomodus: Video über die ganze Breite (Taste t)
+  ambientMode: true, // Ambient Mode: Farbschein des Videos hinter dem Player (wie youtube.com)
+  guideMini: false, // YouTube-Seitenleiste eingeklappt (nur Symbole)
+  castBanner: true, // Hinweis "Streamen vom Handy" auf der Startseite
   volume: 100,
   speed: 1,
   fullscreenOnCast: false,
@@ -28,6 +33,11 @@ export const DEFAULT_SETTINGS = {
   twitchLanguage: 'de', // beliebte Twitch-Streams: 'de', 'en' oder '' (alle Sprachen)
   twitchAdSpoofing: true, // Twitch-Werbung zuerst als gesehen melden (Ad-Spoofing), sonst nur Ersatz-Sitzungen
   twitchChatOpen: false, // Chat neben Twitch-Live-Streams gleich zeigen (sonst ausgeblendet)
+  // Playlist-Proxy gegen Werbung: 'off', 'fallback' (nur wenn keine eigene Sitzung werbefrei ist) oder 'always'
+  twitchProxyMode: 'fallback',
+  twitchProxyUrl: '', // eigene Proxy-Adressen (mehrere mit Leerzeichen/Komma); leer = luminous.dev
+  twitchEnhanced: false, // Twitch in 1440p / HEVC / AV1 anfragen (Enhanced Broadcasting), sonst nur H.264
+  twitchPreview: true, // stumme Live-Vorschau im Titelbild der Twitch-Startseite
   twitchNotify: true, // Benachrichtigung, wenn ein Twitch-Favorit (Stern) live geht
   twitchNotifyFollowed: false, // ... auch für alle gefolgten Kanäle
   twitchFollowRaids: true, // bei einem Raid des laufenden Kanals zum Ziel mitgehen (wie twitch.tv)
@@ -36,8 +46,13 @@ export const DEFAULT_SETTINGS = {
   remotePower: true, // Handy darf den PC neu starten und herunterfahren
 };
 
+// Einstellungen mit festen Werten und längere Texte (sonst höchstens 60 Zeichen)
+const CHOICES = { twitchProxyMode: ['off', 'fallback', 'always'] };
+const MAX_TEXT = { twitchProxyUrl: 500 };
+
 const MAX_HISTORY = 500;
 const MAX_RECOMMENDATIONS = 200;
+const MAX_SHORT_RECOMMENDATIONS = 60;
 
 function readJson(file, fallback) {
   let text;
@@ -80,6 +95,7 @@ export class Store {
     const lib = readJson(this.libraryFile, {});
     this.history = Array.isArray(lib.history) ? lib.history : [];
     this.recommendations = Array.isArray(lib.recommendations) ? lib.recommendations : [];
+    this.shortRecommendations = Array.isArray(lib.shortRecommendations) ? lib.shortRecommendations : [];
     this.searchHistory = Array.isArray(lib.searchHistory) ? lib.searchHistory : [];
     // Twitch hat einen eigenen Suchverlauf
     this.twitchSearchHistory = Array.isArray(lib.twitchSearchHistory) ? lib.twitchSearchHistory : [];
@@ -89,6 +105,8 @@ export class Store {
     this.twitchFollows = Array.isArray(lib.twitchFollows) ? lib.twitchFollows : [];
     // Twitch-Favoriten (Stern) – nur auf diesem PC, unabhängig vom Folgen
     this.twitchFavorites = Array.isArray(lib.twitchFavorites) ? lib.twitchFavorites : [];
+    // Gespeicherte YouTube-Playlists: { id, title, thumbnail, channelName, channelId, countText, mix, since }
+    this.savedPlaylists = Array.isArray(lib.savedPlaylists) ? lib.savedPlaylists : [];
     let dirty = false;
     if (!this.settings.deviceId) {
       this.settings.deviceId = randomUUID();
@@ -118,7 +136,10 @@ export class Store {
       const def = DEFAULT_SETTINGS[key];
       if (typeof def === 'boolean' && typeof value === 'boolean') next[key] = value;
       else if (typeof def === 'number' && Number.isFinite(value)) next[key] = value;
-      else if (typeof def === 'string' && typeof value === 'string') next[key] = value.trim().slice(0, 60);
+      else if (typeof def === 'string' && typeof value === 'string') {
+        if (CHOICES[key] && !CHOICES[key].includes(value)) continue;
+        next[key] = value.trim().slice(0, MAX_TEXT[key] ?? 60);
+      }
       else if (Array.isArray(def) && Array.isArray(value)) next[key] = value.filter((v) => typeof v === 'string').slice(0, 20);
     }
     if (!next.deviceName) next.deviceName = defaultDeviceName();
@@ -137,7 +158,7 @@ export class Store {
   saveLibraryNow() {
     clearTimeout(this.libraryTimer);
     try {
-      writeJson(this.libraryFile, { history: this.history, recommendations: this.recommendations, searchHistory: this.searchHistory, twitchSearchHistory: this.twitchSearchHistory, subscriptions: this.subscriptions, twitchFollows: this.twitchFollows, twitchFavorites: this.twitchFavorites });
+      writeJson(this.libraryFile, { history: this.history, recommendations: this.recommendations, shortRecommendations: this.shortRecommendations, searchHistory: this.searchHistory, twitchSearchHistory: this.twitchSearchHistory, subscriptions: this.subscriptions, twitchFollows: this.twitchFollows, twitchFavorites: this.twitchFavorites, savedPlaylists: this.savedPlaylists });
     } catch (err) {
       // Läuft aus einem Timer: eine Ausnahme hier brächte Electrons Absturz-Dialog. Beim nächsten Mal klappt es
       console.warn('[speicher] Bibliothek nicht gespeichert', err?.message ?? err);
@@ -182,12 +203,38 @@ export class Store {
     this.saveLibrarySoon();
   }
 
+  /** Ähnliche Videos merken – Shorts getrennt (für die Shorts-Reihe der Startseite). */
   addRecommendations(list) {
     const watched = new Set(this.history.slice(0, 100).map((h) => h.video.id));
-    const fresh = (list ?? []).filter((v) => v && !v.isShort && !watched.has(v.id));
-    const ids = new Set(fresh.map((v) => v.id));
-    this.recommendations = [...fresh, ...this.recommendations.filter((v) => !ids.has(v.id))].slice(0, MAX_RECOMMENDATIONS);
+    const merge = (old, add, max) => {
+      const ids = new Set(add.map((v) => v.id));
+      return [...add, ...old.filter((v) => !ids.has(v.id))].slice(0, max);
+    };
+    const fresh = (list ?? []).filter((v) => v && !watched.has(v.id));
+    this.recommendations = merge(this.recommendations, fresh.filter((v) => !v.isShort).slice(0, 12), MAX_RECOMMENDATIONS);
+    this.shortRecommendations = merge(this.shortRecommendations, fresh.filter((v) => v.isShort).slice(0, 10), MAX_SHORT_RECOMMENDATIONS);
     this.saveLibrarySoon();
+  }
+
+  /** Playlist merken (Seitenleiste "Playlists") oder vergessen. */
+  setPlaylistSaved(playlist, on) {
+    const id = typeof playlist?.id === 'string' ? playlist.id.slice(0, 64) : '';
+    if (!/^[\w-]{10,64}$/.test(id)) return this.savedPlaylists;
+    const rest = this.savedPlaylists.filter((p) => p.id !== id);
+    const str = (v, max = 200) => (typeof v === 'string' ? v.slice(0, max) : '');
+    const entry = {
+      id,
+      title: str(playlist.title),
+      thumbnail: /^https:\/\//.test(playlist.thumbnail ?? '') ? str(playlist.thumbnail, 500) : null,
+      channelName: str(playlist.channelName, 100),
+      channelId: /^UC[\w-]{22}$/.test(playlist.channelId ?? '') ? playlist.channelId : null,
+      countText: str(playlist.countText, 60),
+      mix: playlist.mix === true,
+      since: Date.now(),
+    };
+    this.savedPlaylists = on ? [entry, ...rest].slice(0, 200) : rest;
+    this.saveLibrarySoon();
+    return this.savedPlaylists;
   }
 
   isSubscribed(id) {

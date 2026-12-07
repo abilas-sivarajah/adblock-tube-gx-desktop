@@ -23,6 +23,21 @@ test('Einstellungen: Standardwerte, Gerätekennung, nur bekannte Felder', () => 
   assert.equal(again.settings.deviceName, 'Wohnzimmer');
 });
 
+test('Twitch: Proxy-Modus nur bekannte Werte, Proxy-Adressen dürfen lang sein, 1440p aus', () => {
+  const s = new Store(tmp());
+  assert.equal(s.settings.twitchProxyMode, 'fallback', 'Standard: nur als Notlösung');
+  assert.equal(s.settings.twitchEnhanced, false);
+  s.updateSettings({ twitchProxyMode: 'irgendwas' });
+  assert.equal(s.settings.twitchProxyMode, 'fallback');
+  s.updateSettings({ twitchProxyMode: 'off' });
+  assert.equal(s.settings.twitchProxyMode, 'off');
+  const urls = Array.from({ length: 5 }, (_, i) => `https://proxy-${i}.example.org/live/{channel}`).join(' ');
+  s.updateSettings({ twitchProxyUrl: urls });
+  assert.equal(s.settings.twitchProxyUrl, urls, 'länger als 60 Zeichen');
+  s.updateSettings({ twitchProxyUrl: 'x'.repeat(900) });
+  assert.equal(s.settings.twitchProxyUrl.length, 500);
+});
+
 test('Verlauf und Weiterschauen', () => {
   const dir = tmp();
   const s = new Store(dir);
@@ -40,11 +55,18 @@ test('Verlauf und Weiterschauen', () => {
   assert.equal(again.history.length, 1);
 });
 
-test('Empfehlungen ohne Gesehenes und ohne Shorts', () => {
-  const s = new Store(tmp());
+test('Empfehlungen ohne Gesehenes, Shorts getrennt (für die Shorts-Reihe)', () => {
+  const dir = tmp();
+  const s = new Store(dir);
   s.recordWatch(video('seen_______'));
   s.addRecommendations([video('seen_______'), { ...video('short______'), isShort: true }, video('new________')]);
   assert.deepEqual(s.recommendations.map((v) => v.id), ['new________']);
+  assert.deepEqual(s.shortRecommendations.map((v) => v.id), ['short______']);
+  // Neue zuerst, nichts doppelt; bleibt gespeichert
+  s.addRecommendations([{ ...video('short2_____'), isShort: true }, { ...video('short______'), isShort: true }]);
+  assert.deepEqual(s.shortRecommendations.map((v) => v.id), ['short2_____', 'short______']);
+  s.saveLibraryNow();
+  assert.deepEqual(new Store(dir).shortRecommendations.map((v) => v.id), ['short2_____', 'short______']);
 });
 
 test('Abos: abonnieren, beenden, aus dem Konto dazunehmen, bleiben gespeichert', () => {

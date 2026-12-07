@@ -4,6 +4,7 @@
 
 import { icon } from './icons.js';
 import { count, duration, el, relativeTime } from './format.js';
+import { previewPlaying, showPreview, stopPreview } from './live-preview.js';
 
 const gx = window.gx;
 const $ = (id) => document.getElementById(id);
@@ -80,6 +81,35 @@ function openView(name) {
 
 function back() {
   ctx.showView(tw.prevView && tw.prevView !== ctx.state.view ? tw.prevView : 'twhome');
+}
+
+/** Für Zurück/Vorwärts (app.js): was auf der Twitch-Seite gerade offen ist. */
+export function capture() {
+  const v = ctx.state.view;
+  if (v === 'twchannel') return { login: tw.channel?.login ?? null, name: tw.channel?.data?.name ?? '', tab: tw.channel?.tab ?? 'home' };
+  if (v === 'twcategory') return { name: tw.category?.name ?? null, tab: tw.category?.tab ?? 'live' };
+  if (v === 'twsearch') return { query: tw.search.query };
+  return {};
+}
+
+/** Gemerkte Twitch-Seite wieder öffnen (gleicher Inhalt: nur zeigen); false, wenn app.js sie einfach zeigen soll. */
+export function restore(view, c) {
+  if (view === 'twchannel' && c?.login) {
+    if (tw.channel?.login === c.login) ctx.showView('twchannel');
+    else openChannel(c.login, c.name, c.tab);
+    return true;
+  }
+  if (view === 'twcategory' && c?.name) {
+    if (tw.category?.name === c.name) ctx.showView('twcategory');
+    else openCategory(c.name, c.tab);
+    return true;
+  }
+  if (view === 'twsearch' && c?.query) {
+    if (tw.search.query === c.query) ctx.showView('twsearch');
+    else search(c.query);
+    return true;
+  }
+  return false;
 }
 
 /** Von app.js bei jedem Seitenwechsel: Reiter oben markieren, Seite füllen. */
@@ -686,7 +716,10 @@ function renderFeatured(list) {
     img.alt = '';
     img.addEventListener('error', () => (img.src = liveThumbSrc(v)), { once: true });
     stage.append(img, el('span', 'tw-live', 'LIVE'));
-    stage.addEventListener('click', () => play(v));
+    stage.addEventListener('click', () => {
+      stopPreview();
+      play(v);
+    });
     const play1 = el('div', 'tw-featured-play');
     play1.append(icon('play'));
     stage.append(play1);
@@ -716,7 +749,10 @@ function renderFeatured(list) {
     info.append(el('p', 'tw-featured-title', v.title));
     const actions = el('div', 'tw-featured-actions');
     const watch = el('button', 'pill tw-watch', 'Jetzt ansehen');
-    watch.addEventListener('click', () => play(v));
+    watch.addEventListener('click', () => {
+      stopPreview();
+      play(v);
+    });
     actions.append(watch, followButton({ login: v.channelLogin, userId: v.channelUserId, name: v.channelName, avatar: v.avatar }));
     info.append(actions);
 
@@ -739,15 +775,17 @@ function renderFeatured(list) {
       dots.append(d);
     });
     box.replaceChildren(prev, stage, info, next, dots);
+    // Stumme Live-Vorschau wie auf twitch.tv – nur, wenn gerade nichts anderes läuft
+    showPreview(stage, v.channelLogin, () => ctx.state.view === 'twhome' && !ctx.state.video && ctx.state.settings?.twitchPreview !== false && !document.hidden);
   };
   const step = (d) => {
     featuredIndex = (featuredIndex + d + list.length) % list.length;
     draw();
   };
   draw();
-  // Weiterblättern, solange die Maus nicht darauf liegt und die Startseite zu sehen ist
+  // Weiterblättern, solange die Maus nicht darauf liegt, die Startseite zu sehen ist und keine Vorschau läuft
   featuredTimer = setInterval(() => {
-    if (ctx.state.view === 'twhome' && !box.matches(':hover') && ctx.state.watch !== 'full' && !document.hidden) step(1);
+    if (ctx.state.view === 'twhome' && !box.matches(':hover') && ctx.state.watch !== 'full' && !document.hidden && !previewPlaying()) step(1);
   }, 9000);
 }
 
@@ -941,7 +979,6 @@ function moreBrowse(n = STEP) {
 const SEARCH_SECTIONS = ['Games', 'Channels', 'Live', 'Videos'];
 
 export async function search(q) {
-  if (ctx.state.watch === 'full') ctx.setWatch('mini');
   openView('twsearch');
   const s = tw.search;
   const seq = ++s.seq;
@@ -1109,7 +1146,6 @@ function chips(options, active, onPick) {
 export async function openCategory(name, tab = 'live') {
   if (!name) return;
   ctx.closeMenu();
-  if (ctx.state.watch === 'full') ctx.setWatch('mini');
   openView('twcategory');
   tw.category = { name, items: [], shown: 0, game: null, tab, period: 'week' };
   renderCategoryHead();
@@ -1205,7 +1241,6 @@ const VIDEO_TYPES = [
 export async function openChannel(login, name = '', tab = 'home') {
   if (!login) return;
   ctx.closeMenu();
-  if (ctx.state.watch === 'full') ctx.setWatch('mini');
   openView('twchannel');
   const seq = ++channelSeq;
   tw.channel = {

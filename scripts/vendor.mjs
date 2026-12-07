@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { TWITCH_INIT } from './twitch-init.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const vendor = path.join(root, 'src/renderer/vendor');
@@ -29,13 +30,7 @@ await build({
 });
 console.log('googlevideo →', path.relative(root, googlevideo));
 
-// Twitch-Werbeblocker: läuft im Fenster vor Shaka und hängt sich in fetch ein
-const TWITCH_INIT = {
-  clientId: 'kimne78kx3ncx6brgo4mv6wki5h1ko',
-  channel: 'gx-twitch-adblock', // BroadcastChannel für Meldungen und das Konto (Authorization)
-  relay: false,
-  adSpoofing: true, // Primär Ad-Spoofing versuchen, Ersatz-Sitzung als Fallback
-};
+// Twitch-Werbeblocker: läuft im Fenster vor Shaka und hängt sich in fetch ein (Einstellungen: twitch-init.mjs)
 const twitchSrc = fs.readFileSync(path.join(root, 'third_party/adblock-gx/twitch_worker.js'), 'utf8');
 const hold = fs.readFileSync(path.join(root, 'third_party/adblock-gx/twitch_hold.ts')).toString('base64');
 const twitch = path.join(vendor, 'twitch-adblock.js');

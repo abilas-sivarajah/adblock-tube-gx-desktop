@@ -141,6 +141,16 @@ test('Immer der Originalton: Original-Spur wird erkannt', async () => {
   assert.equal(originalAudioTrack([{ has_audio: true, has_video: false }]), null);
 });
 
+test('Tonspur-Menü: Original zuerst und markiert, Synchronfassungen wählbar, DRC nicht doppelt', async () => {
+  const { audioTracksOf } = await import('../src/main/youtube.js');
+  const a = (id, extra = {}) => ({ has_audio: true, has_video: false, language: id.split('.')[0], is_drc: Boolean(extra.drc), audio_track: { id, display_name: extra.name ?? id, audio_is_default: Boolean(extra.def) }, is_original: extra.orig ?? false, is_auto_dubbed: extra.auto ?? false });
+  const tracks = audioTracksOf([a('en.3', { auto: true, def: true, name: 'Englisch (automatisch synchronisiert)' }), a('de.4', { orig: true, name: 'Deutsch (Original)' }), a('de.4', { orig: true, drc: true }), a('fr.3', { auto: true, name: 'Französisch' })]);
+  assert.deepEqual(tracks.map((t) => [t.id, t.original]), [['de.4', true], ['en.3', false], ['fr.3', false]]);
+  assert.equal(tracks[0].label, 'Deutsch (Original)');
+  assert.equal(tracks[1].lang, 'en');
+  assert.deepEqual(audioTracksOf([a('de.4', { orig: true })]), [], 'nur eine Spur: kein Menü');
+});
+
 test('Ungefähres Datum aus "vor 3 Tagen" für den Abo-Feed', async () => {
   const { approxPublished } = await import('../src/main/youtube.js');
   const now = Date.parse('2026-10-22T12:00:00Z');

@@ -331,12 +331,20 @@ function applyLoginItem() {
 
 /**
  * YouTube liefert die Video-Daten von googlevideo.com ohne CORS-Freigabe, Twitch die VODs
- * (cloudfront.net) ebenso. Für den eingebauten Player geben wir sie hier frei (nur für diese Adressen).
- * Pro Sitzung gibt es nur einen Empfänger je Ereignis – deshalb alles in einem Filter.
+ * (cloudfront.net) ebenso. Für den eingebauten Player geben wir sie hier frei (nur für diese Adressen),
+ * ebenso die Playlist-Proxys – ohne Origin und Referer, die erfahren nichts über die App.
+ * Pro Sitzung gibt es nur einen Empfänger je Ereignis – deshalb alles in einem Filter; ein neuer Aufruf
+ * (andere Proxy-Adresse) ersetzt ihn.
  */
 function setupMediaHeaders() {
   const filter = {
-    urls: ['https://*.googlevideo.com/*', 'https://*.youtube.com/api/manifest/*', 'https://*.ttvnw.net/*', 'https://*.cloudfront.net/*'],
+    urls: [
+      'https://*.googlevideo.com/*',
+      'https://*.youtube.com/api/manifest/*',
+      'https://*.ttvnw.net/*',
+      'https://*.cloudfront.net/*',
+      ...(store.settings.twitchProxyMode === 'off' ? [] : TW.proxyPatterns(store.settings.twitchProxyUrl)),
+    ],
   };
   const ses = electronSession.defaultSession;
   ses.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
@@ -406,7 +414,7 @@ async function loadVideo({ video, startMs, exclude = [], fallback = false, notes
       .then((d) => {
         if (token !== loadToken) return;
         session.setRelated(video.id, d.related);
-        store.addRecommendations(d.related.slice(0, 12));
+        store.addRecommendations(d.related);
         const enriched = { ...video, title: d.title || video.title, channelName: d.channelName || video.channelName, channelId: d.channelId || video.channelId || null, durationSec: d.durationSec > 0 ? d.durationSec : video.durationSec, isLive: d.isLive };
         updateCurrentVideo(enriched);
         current.details = { ...d, related: d.related.slice(0, 20) };
@@ -454,7 +462,7 @@ async function loadTwitch(token, video, resume, again) {
   // VODs: Vorschaubilder für die Zeitleiste gleich mitholen (höchstens 2,5 s warten – sie sind nur Beiwerk)
   const vod = TW.parseId(video.id)?.vod;
   const storyboard = vod ? Promise.race([TW.vodStoryboard(vod).catch(() => null), new Promise((r) => setTimeout(() => r(null), 2500))]) : null;
-  const [info, play] = await Promise.allSettled([TW.watchInfo(video.id), TW.playback(video.id, { maxHeight: store.settings.maxQuality })]);
+  const [info, play] = await Promise.allSettled([TW.watchInfo(video.id), TW.playback(video.id, { maxHeight: store.settings.maxQuality, enhanced: store.settings.twitchEnhanced })]);
   if (token !== loadToken) return;
   const failed = info.status === 'rejected' && info.reason?.code === 'offline' ? info.reason : play.status === 'rejected' ? play.reason : null;
   if (failed) {
@@ -1088,11 +1096,15 @@ function setupIpc() {
     }
     if (s.autoplay !== session.autoplay) session.setAutoplay(s.autoplay);
     if (s.openAtLogin !== before.openAtLogin) applyLoginItem();
+    if (s.twitchProxyUrl !== before.twitchProxyUrl || s.twitchProxyMode !== before.twitchProxyMode) setupMediaHeaders();
     send('app:info', appInfo());
     broadcastState();
     return s;
   });
-  ipcMain.handle('library:get', () => ({ history: store.history.slice(0, 60), recommendations: store.recommendations.slice(0, 60), searchHistory: store.searchHistory, twitchSearchHistory: store.twitchSearchHistory }));
+  ipcMain.handle('library:get', () => ({ history: store.history.slice(0, 60), recommendations: store.recommendations.slice(0, 60), shorts: store.shortRecommendations.slice(0, 30), searchHistory: store.searchHistory, twitchSearchHistory: store.twitchSearchHistory, savedPlaylists: store.savedPlaylists }));
+  // Seite "Verlauf": mehr Einträge als die Startseite braucht
+  ipcMain.handle('library:history', () => store.history.slice(0, 300));
+  ipcMain.handle('library:savePlaylist', (_e, playlist, on) => store.setPlaylistSaved(playlist, on === true));
   ipcMain.handle('library:removeHistory', (_e, id) => {
     store.removeHistory(typeof id === 'string' ? id : null);
     return true;
@@ -1208,7 +1220,7 @@ function setupIpc() {
   });
   ipcMain.handle('window:isFullscreen', () => Boolean(win?.isFullScreen()));
   ipcMain.on('clients:kick', (_e, id) => server?.kick(Number(id)));
-  ipcMain.handle('yt:channel', (_e, id) => YT.channel(String(id)));
+  ipcMain.handle('yt:channel', (_e, id, tab, sort) => YT.channel(String(id), tab == null ? null : String(tab), String(sort ?? 'newest')));
   ipcMain.handle('yt:playlist', (_e, id) => YT.playlist(String(id)));
   ipcMain.handle('yt:playlistMore', (_e, token) => YT.playlistMore(String(token)));
   ipcMain.handle('yt:comments', (_e, id, sort) => YT.comments(String(id), sort === 'NEWEST_FIRST' ? 'NEWEST_FIRST' : 'TOP_COMMENTS'));
@@ -1225,6 +1237,7 @@ function setupIpc() {
   ipcMain.handle('subs:list', () => store.subscriptions);
   ipcMain.handle('subs:set', (_e, channel, on) => setSubscribed(channel, on === true));
   ipcMain.handle('subs:feed', () => YT.subscriptionFeed(store.subscriptions));
+  ipcMain.handle('subs:shorts', () => YT.subscriptionFeed(store.subscriptions, 30, { shorts: true }));
   ipcMain.handle('potoken:mint', (_e, binding) => YT.mintPoToken(String(binding)));
   ipcMain.handle('yt:sabrReload', (_e, id, client, reloadContext) =>
     YT.sabrReload(String(id), String(client), reloadContext && typeof reloadContext === 'object' ? reloadContext : null),
@@ -1243,6 +1256,8 @@ function setupIpc() {
   ipcMain.handle('tw:categoryClips', (_e, name, period, language) => TW.categoryClips(String(name), { period: String(period ?? ''), language: String(language ?? '') }));
   ipcMain.handle('tw:categoryVideos', (_e, name, language) => TW.categoryVideos(String(name), { language: String(language ?? '') }));
   ipcMain.handle('tw:channel', (_e, login) => TW.channel(String(login)));
+  ipcMain.handle('tw:about', (_e, login) => TW.channelAbout(String(login)));
+  ipcMain.handle('tw:preview', (_e, login) => (store.settings.twitchPreview === false ? null : TW.previewUrl(String(login))));
   ipcMain.handle('tw:channelMore', (_e, login, cursor, type) => TW.channelMore(String(login), String(cursor), String(type ?? 'all')));
   ipcMain.handle('tw:channelVideos', (_e, login, type) => TW.channelVideos(String(login), { type: String(type ?? 'all') }));
   ipcMain.handle('tw:channelClips', (_e, login, period) => TW.channelClips(String(login), { period: String(period ?? '') }));

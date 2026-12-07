@@ -6,6 +6,10 @@
 import { attachSabr } from './sabr.js';
 import { videoTrackId, videoTrafFirst } from './mp4-fix.js';
 import { parseEmsgSegmentMetadata } from './vendor/googlevideo.js';
+import { audioRenditions, firstSegment, isPackedAdts, markPackedAudio, unmarkSegmentUrl } from './packed-audio.js';
+
+// Ist die Tonspur (Playlist-Adresse) "packed audio"? Einmal je Tonspur anhand des ersten Stücks geprüft
+const packedAudio = new Map();
 
 const REPORT_EVERY_MS = 1000;
 
@@ -37,6 +41,22 @@ function errorDetail(err) {
 }
 const SAVE_EVERY_MS = 10000;
 
+/** Twitch-Master-Playlist ohne die Variante "nur Ton" (samt ihrer Adresse). */
+export function stripAudioOnly(text) {
+  if (!text.includes('audio_only')) return text;
+  const lines = text.split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^#EXT-X-STREAM-INF:/.test(lines[i]) && /audio_only/.test(lines[i])) {
+      i++; // dazugehörige Adresse auch
+      continue;
+    }
+    if (/^#EXT-X-MEDIA:/.test(lines[i]) && /audio_only/.test(lines[i])) continue;
+    out.push(lines[i]);
+  }
+  return out.join('\n');
+}
+
 export class Player {
   constructor(video, { onStatus, onSkip, onTracks, onStalled } = {}) {
     this.video = video;
@@ -58,7 +78,9 @@ export class Player {
     this.sabr = null; // SABR-Adapter des aktuellen Videos (nur bei kind 'sabr')
     this.stallTimer = null;
     this.videoId = null;
-    this.mutedBySponsor = null; // { wasMuted } solange ein SponsorBlock-Abschnitt stumm geschaltet ist
+    this.mutedBySponsor = false; // ein SponsorBlock-Abschnitt ist gerade stumm geschaltet
+    this.forcedMute = new Set(); // Gründe, aus denen das Video stumm bleibt ('ad', 'sponsor')
+    this.wantMuted = false; // stumm, wie der Nutzer es will – gilt wieder, sobald kein Grund mehr besteht
     this.lastSkip = null; // zuletzt übersprungener Abschnitt (für "Rückgängig")
     this.adRanges = []; // serverseitig eingefügte Werbung (ms im Video), aus den emsg-Daten erkannt
     this.captions = new Map(); // geladene Untertitel: Schlüssel → <track>-Element
@@ -83,6 +105,7 @@ export class Player {
     this.shaka.getNetworkingEngine().registerRequestFilter((type, request) => this.#filterRequest(request));
     this.shaka.getNetworkingEngine().registerResponseFilter((type, response) => this.#filterResponse(type, response));
     this.shaka.getNetworkingEngine().registerResponseFilter((type, response) => this.#fixMuxedMp4(type, response));
+    this.shaka.getNetworkingEngine().registerResponseFilter((type, response) => this.#fixLiveAudio(type, response));
     this.shaka.getNetworkingEngine().registerResponseFilter((type, response, context) => this.#detectStitchedAd(type, response, context));
     this.shaka.addEventListener('error', (e) => this.#onShakaError(e.detail));
     this.shaka.addEventListener('adaptation', () => this.onTracks());
@@ -149,8 +172,13 @@ export class Player {
 
   /** YouTube möchte den Bereich als URL-Parameter (&range=) statt als Header – so gibt es auch keine CORS-Vorabfrage. */
   #filterRequest(request) {
-    const uri = request.uris[0] ?? '';
+    let uri = request.uris[0] ?? '';
     if (!uri.includes('.googlevideo.com/')) return;
+    // Ton von Livestreams: Endung wieder zurück (siehe #fixLiveAudio)
+    if (uri.includes('.ts.aac')) {
+      request.uris = request.uris.map(unmarkSegmentUrl);
+      uri = request.uris[0];
+    }
     const range = request.headers.Range ?? request.headers.range;
     if (!range) return;
     // Nur geschlossene Bereiche umschreiben; offene ("ab Byte N") bleiben als Header
@@ -163,22 +191,43 @@ export class Player {
     delete request.headers.range;
   }
 
+  /**
+   * YouTube-Livestreams: Die Tonspur ist "packed audio" (ID3 + AAC) unter …/seg.ts – Shaka hielte sie für MPEG-TS, legt
+   * den Ton dann Stunden neben das Bild (das Video steht) und verwirft zufällige Stücke als MP3. In ihrer Playlist
+   * heißen die Stücke deshalb …/seg.ts.aac (rohes AAC), siehe packed-audio.js.
+   */
+  async #fixLiveAudio(type, response) {
+    if (this.kind !== 'hls' || type !== shaka.net.NetworkingEngine.RequestType.MANIFEST) return;
+    const uri = response.originalUri || response.uri || '';
+    if (!/googlevideo\.com\//.test(uri)) return;
+    const text = new TextDecoder().decode(response.data);
+    if (text.includes('#EXT-X-STREAM-INF')) {
+      this.liveAudio = audioRenditions(text, uri);
+      return;
+    }
+    if (!this.liveAudio?.has(uri) && !this.liveAudio?.has(response.uri)) return;
+    let packed = packedAudio.get(uri);
+    if (packed === undefined) {
+      const first = firstSegment(text, uri);
+      packed = first
+        ? fetch(first, { cache: 'no-store' })
+            .then((r) => (r.ok ? r.arrayBuffer() : null))
+            .then((b) => (b ? isPackedAdts(new Uint8Array(b)) : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+      packedAudio.set(uri, packed);
+      // Nicht prüfbar (Netz): beim nächsten Abruf der Playlist nochmal versuchen
+      packed.then((ok) => ok === null && packedAudio.delete(uri));
+    }
+    if ((await packed) === true) response.data = new TextEncoder().encode(markPackedAudio(text)).buffer;
+  }
+
   /** Twitch: die Variante "nur Ton" weglassen – sonst schaltet die Automatik bei schlechter Leitung aufs schwarze Bild. */
   #filterResponse(type, response) {
     if (type !== shaka.net.NetworkingEngine.RequestType.MANIFEST || !/usher\.ttvnw\.net\//.test(response.uri ?? '')) return;
     const text = new TextDecoder().decode(response.data);
-    if (!text.includes('audio_only')) return;
-    const lines = text.split('\n');
-    const out = [];
-    for (let i = 0; i < lines.length; i++) {
-      if (/^#EXT-X-STREAM-INF:/.test(lines[i]) && /audio_only/.test(lines[i])) {
-        i++; // dazugehörige Adresse auch
-        continue;
-      }
-      if (/^#EXT-X-MEDIA:/.test(lines[i]) && /audio_only/.test(lines[i])) continue;
-      out.push(lines[i]);
-    }
-    response.data = new TextEncoder().encode(out.join('\n')).buffer;
+    const out = stripAudioOnly(text);
+    if (out !== text) response.data = new TextEncoder().encode(out).buffer;
   }
 
   /**
@@ -212,6 +261,28 @@ export class Player {
     return Math.round(d * 1000);
   }
 
+  /** Live: Bereich (ms), in dem gespult werden kann (YouTube: die letzte Stunde) – sonst null. */
+  get liveWindow() {
+    if (!this.isLive) return null;
+    const r = this.shaka.seekRange();
+    if (!r || !Number.isFinite(r.start) || !Number.isFinite(r.end) || r.end <= r.start) return null;
+    return { start: Math.round(r.start * 1000), end: Math.round(r.end * 1000) };
+  }
+
+  /** Live: wie weit hinter dem Live-Rand (ms), 0 am Rand. */
+  get behindLiveMs() {
+    const w = this.liveWindow;
+    return w ? Math.max(0, w.end - this.positionMs) : 0;
+  }
+
+  /** Zum Live-Rand springen und weiterspielen. */
+  goLive() {
+    const w = this.liveWindow;
+    if (!w) return;
+    this.video.currentTime = w.end / 1000;
+    this.video.play().catch(() => {});
+  }
+
   get bufferedMs() {
     const b = this.video.buffered;
     const t = this.video.currentTime;
@@ -233,7 +304,7 @@ export class Player {
       durationMs: this.durationMs,
       bufferedMs: this.bufferedMs,
       volume: Math.round(this.video.volume * 100),
-      muted: this.video.muted,
+      muted: this.userMuted,
       speed: this.video.playbackRate,
       save,
     });
@@ -258,6 +329,7 @@ export class Player {
     const seq = ++this.loadSeq;
     clearTimeout(this.stallTimer);
     this.httpErrors = [];
+    this.liveAudio = null;
     this.token = token;
     this.kind = stream.kind;
     this.#resetVideoState();
@@ -292,6 +364,9 @@ export class Player {
         await this.shaka.load(stream.url, null, 'application/x-mpegurl');
       }
       if (seq !== this.loadSeq) return;
+      // Beendeter Stream (Aufzeichnung direkt danach): wie ein Video, mit Dauer
+      if (stream.kind === 'hls' && !this.shaka.isLive()) this.isLive = false;
+      if (stream.kind === 'dash' || stream.kind === 'sabr') this.#selectOriginalAudio(stream);
       this.video.playbackRate = this.isLive ? 1 : speed;
       await this.video.play().catch(() => {});
       this.#skipSponsors();
@@ -349,8 +424,8 @@ export class Player {
 
   /** Neues Video: Stummschaltung zurück, Untertitel und erkannte Werbung vergessen. */
   #resetVideoState() {
-    if (this.mutedBySponsor) this.video.muted = this.mutedBySponsor.wasMuted;
-    this.mutedBySponsor = null;
+    this.forceMute('sponsor', false);
+    this.mutedBySponsor = false;
     this.lastSkip = null;
     this.adRanges = [];
     this.mp4VideoTrack = null;
@@ -397,12 +472,12 @@ export class Player {
     // Abschnitte zum Stummschalten (z. B. eingesprochene Werbung in Musikvideos)
     const mute = this.segments.find((s) => s.action === 'mute' && pos >= this.#media(s.startMs) && pos < this.#media(s.endMs));
     if (mute && !this.mutedBySponsor) {
-      this.mutedBySponsor = { wasMuted: this.video.muted };
-      this.video.muted = true;
+      this.mutedBySponsor = true;
+      this.forceMute('sponsor', true);
       this.onSkip({ ...mute, muted: true });
     } else if (!mute && this.mutedBySponsor) {
-      this.video.muted = this.mutedBySponsor.wasMuted;
-      this.mutedBySponsor = null;
+      this.mutedBySponsor = false;
+      this.forceMute('sponsor', false);
     }
     const seg = this.segments.find((s) => s.action !== 'mute' && pos >= this.#media(s.startMs) && pos < this.#media(s.endMs) - 500 && !this.skipped.has(s.uuid));
     if (!seg) return;
@@ -539,36 +614,97 @@ export class Player {
 
   setVolume(value) {
     this.video.volume = Math.min(100, Math.max(0, value)) / 100;
-    if (value > 0) this.video.muted = false;
+    if (value > 0) this.setMuted(false);
   }
 
   volumeBy(delta) {
     this.setVolume(Math.round(this.video.volume * 100) + delta);
   }
 
+  /** Stumm, wie der Nutzer es will. Während Werbung oder eines SponsorBlock-Abschnitts gilt das erst danach. */
   setMuted(muted) {
-    this.video.muted = muted;
+    if (this.forcedMute.size) this.wantMuted = Boolean(muted);
+    else this.video.muted = Boolean(muted);
+  }
+
+  get userMuted() {
+    return this.forcedMute.size ? this.wantMuted : this.video.muted;
+  }
+
+  /**
+   * Stumm aus einem Grund (verdeckte Werbung, SponsorBlock): Das Video bleibt stumm, bis kein Grund mehr
+   * besteht – auch wenn der Nutzer währenddessen die Lautstärke ändert (früher war dann der Werbeton zu hören).
+   */
+  forceMute(reason, on) {
+    if (on === this.forcedMute.has(reason)) return;
+    if (on) {
+      if (!this.forcedMute.size) this.wantMuted = this.video.muted;
+      this.forcedMute.add(reason);
+      this.video.muted = true;
+    } else {
+      this.forcedMute.delete(reason);
+      if (!this.forcedMute.size) this.video.muted = this.wantMuted;
+    }
   }
 
   setSpeed(value) {
     if (!this.isLive) this.video.playbackRate = value;
   }
 
-  /** Verfügbare Auflösungen (absteigend). */
-  qualities() {
-    const heights = new Set((this.shaka?.getVariantTracks?.() ?? []).map((t) => t.height).filter(Boolean));
-    return [...heights].sort((a, b) => b - a);
-  }
-
-  /** Auflösungen mit Bildrate (Twitch: 1080p60, 720p60 …), absteigend. */
+  /** Auflösungen mit Bildrate und HDR (1080p60, 2160p HDR …), absteigend – je Höhe die beste. */
   variants() {
     const seen = new Map();
     for (const t of this.shaka?.getVariantTracks?.() ?? []) {
       if (!t.height) continue;
+      const hdr = Boolean(t.hdr && t.hdr !== 'SDR');
       const old = seen.get(t.height);
-      if (!old || (t.frameRate ?? 0) > (old.frameRate ?? 0)) seen.set(t.height, { height: t.height, frameRate: t.frameRate ?? 0 });
+      seen.set(t.height, { height: t.height, frameRate: Math.max(t.frameRate ?? 0, old?.frameRate ?? 0), hdr: hdr || Boolean(old?.hdr) });
     }
     return [...seen.values()].sort((a, b) => b.height - a.height);
+  }
+
+  /** Tonspuren (YouTube: Original und Synchronfassungen); leer, wenn es nur eine gibt. */
+  audioTracks() {
+    const list = this.shaka?.getAudioTracks?.() ?? [];
+    return list.length > 1 ? list : [];
+  }
+
+  selectAudio(track) {
+    this.shaka.selectAudioTrack(track);
+    this.onTracks();
+  }
+
+  /** Nach dem Laden: der Originalton (Shaka nähme sonst womöglich eine Synchronfassung, etwa in der Sprache des PCs). */
+  #selectOriginalAudio(stream) {
+    const want = stream.audioTracks?.find((t) => t.original);
+    const list = this.shaka.getAudioTracks?.() ?? [];
+    if (!want || list.length < 2) return;
+    const pick = list.find((t) => t.label === want.label) ?? list.find((t) => t.roles?.includes('main') && (!want.lang || t.language === want.lang));
+    if (pick && !pick.active) this.shaka.selectAudioTrack(pick);
+  }
+
+  /** "Statistiken für Interessierte": Auflösung, Bildrate, Codecs, Bitrate, Schätzung der Leitung, Puffer, verworfene Bilder. */
+  stats() {
+    const s = this.shaka?.getStats?.() ?? {};
+    const tracks = this.shaka?.getVariantTracks?.() ?? [];
+    const active = tracks.find((t) => t.active) ?? null;
+    const q = this.video.getVideoPlaybackQuality?.() ?? null;
+    const best = tracks.reduce((a, t) => (t.height > (a?.height ?? 0) ? t : a), null);
+    const num = (v) => (Number.isFinite(v) && v > 0 ? v : null);
+    return {
+      width: this.video.videoWidth,
+      height: this.video.videoHeight,
+      frameRate: num(active?.frameRate),
+      hdr: active?.hdr ?? null,
+      videoCodec: active?.videoCodec ?? null,
+      audioCodec: active?.audioCodec ?? null,
+      bitrate: num(active?.bandwidth) ?? num(s.streamBandwidth),
+      estimate: num(s.estimatedBandwidth),
+      dropped: q?.droppedVideoFrames ?? null,
+      frames: q?.totalVideoFrames ?? null,
+      bufferMs: Math.max(0, this.bufferedMs - this.positionMs),
+      bestHeight: best?.height ?? null,
+    };
   }
 
   currentHeight() {

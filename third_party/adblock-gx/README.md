@@ -50,3 +50,22 @@ Dazu (ebenfalls 2026-12-02):
   begann sie erst am Wechsel, und der Player übersprang die Lücke bis dorthin (~2 s).
 
 `test-e2e/twitch-ad-test.mjs` spielt Werbepausen im echten Programm durch (MPEG-TS- und fMP4-Kanäle).
+
+**Eigene Änderung (2026-12-07)**, ebenfalls beim Aktualisieren übernehmen: **Format bei Start-Werbung**
+(`canHold`, `learnFormat`, `ctx.adFmp4`). Bestand die erste Playlist nur aus Werbung, blieb das Format
+unbekannt und das MPEG-TS-Ersatzbild landete in fMP4-Streams (Decoder-Fehler). Jetzt verrät eine
+Ersatz-Sitzung mit Live-Stücken das Format, sonst entscheiden die Werbestücke selbst (fMP4-Werbung →
+verdecken statt schwarzes Bild). Getestet in `test/twitch-adblock.test.js` (Start-Werbung).
+
+**Eigene Änderungen (2026-12-07, Phase 1)**, ebenfalls beim Aktualisieren übernehmen:
+
+- **Playlist-Proxy** (`proxyMaster`, `trustedMaster`, `proxyMode` 'off' | 'fallback' | 'always', Ereignis
+  `proxy`): letzte Möglichkeit vor dem schwarzen Bild. Nur Master-Playlists, ohne Anmeldung, Cookies und
+  Geräte-ID; nur Playlists, in denen jede Adresse https und `*.ttvnw.net` / `*.twitch.tv` ist. Der zuletzt
+  funktionierende Proxy zuerst, sonst alle gleichzeitig; mit Werbung oder Fehler 20 s Pause.
+- **Mehr Player-Typen** (`embed`, `tv` mit eigener Client-ID, `thunderdome`), **eigene Geräte-ID** je
+  anonymer Ersatz-Sitzung (`freshIdentity`, neu nach Werbung), **gespeicherte Abfrage** (`PAT_HASH`), wenn
+  Twitch die Abfrage selbst nicht annimmt.
+- **Vorwärmen** (`prewarm`), **nochmal schauen nach dem Melden** (`spoofSettle`), **angekündigte Werbung
+  gleich melden** (`earlySpoof`), **Zusammenfassung je Werbepause** (Ereignis `ad-summary`).
+- Die Einstellungen der App stehen in `scripts/twitch-init.mjs`; die Tests prüfen auch genau diese.

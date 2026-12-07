@@ -8,6 +8,7 @@
 </head>
 <body>
   <header id="topbar">
+    <button id="btnGuide" class="icon-btn guide-btn" title="Seitenleiste" data-icon="menu"></button>
     <button id="btnHome" class="logo" title="Startseite">
       <svg viewBox="0 0 50 58" aria-hidden="true">
         <path d="M25,2 L3,9 L3,28 C3,42 13,51 25,56" fill="none" stroke="#FF3355" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -43,6 +44,10 @@
   <!-- Twitch: Seitenleiste wie auf twitch.tv (gefolgte und empfohlene Kanäle) -->
   <aside id="twSidebar" class="tw-sidebar" hidden></aside>
 
+  <!-- YouTube: Seitenleiste wie auf youtube.com (Startseite, Shorts, Abos, Verlauf, Playlists, abonnierte Kanäle) -->
+  <nav id="ytGuide" class="yt-guide" hidden></nav>
+  <div id="guideBackdrop" class="guide-backdrop" hidden></div>
+
   <main id="views">
     <section id="view-home" class="view active">
       <div id="castHero" class="hero"></div>
@@ -50,6 +55,10 @@
         <div class="shelf-head"><h2>Neu von deinen Abos</h2><span class="hint" id="subsHint"></span></div>
         <div class="sub-chips" id="subChips"></div>
         <div class="grid" id="subsGrid"></div>
+      </div>
+      <div id="shelfShorts" class="shelf" hidden>
+        <div class="shelf-head"><h2>Shorts</h2><span class="hint" id="shortsHint"></span></div>
+        <div class="row-scroll shorts-row" id="shortsRow"></div>
       </div>
       <div id="shelfContinue" class="shelf" hidden>
         <div class="shelf-head"><h2>Weiter ansehen</h2></div>
@@ -79,6 +88,7 @@
 
     <section id="view-channel" class="view">
       <div id="channelHead" class="channel-head"></div>
+      <div id="channelTabs" class="channel-tabs" hidden></div>
       <div class="grid" id="channelGrid"></div>
       <div id="channelStatus" class="status"></div>
     </section>
@@ -165,6 +175,96 @@
       <div id="twChannelStatus" class="status"></div>
     </section>
 
+    <!-- Wiedergabeseite: links Video, Titel, Kanal, Beschreibung und Kommentare – rechts Warteschlange und Empfehlungen.
+         Bei Twitch: Video und Infos, rechts der Chat (auf Klick). Der Player (#watch) wird in #playerSlot eingehängt. -->
+    <section id="view-watch" class="view watch-view">
+      <div id="watchScroll" class="watch-scroll">
+        <div id="watchLayout" class="watch-layout">
+          <div id="playerArea" class="player-area">
+            <canvas id="ambient" class="ambient" width="48" height="27" hidden></canvas>
+            <div id="playerSlot" class="player-slot"></div>
+          </div>
+          <div id="infoPanel" class="watch-below">
+            <div id="infoBody" class="info-body"></div>
+          </div>
+          <aside id="watchSide" class="watch-side">
+            <div id="queuePanel" class="queue-panel" hidden>
+              <div class="queue-head">
+                <div>
+                  <h2>Warteschlange</h2>
+                  <p id="queueSub"></p>
+                </div>
+                <button id="btnQueueClear" class="pill small ghost" title="Alles nach dem aktuellen Video entfernen">Leeren</button>
+                <button id="btnQueueFold" class="icon-btn" data-icon="chevronDown" title="Einklappen"></button>
+              </div>
+              <ol id="queueList"></ol>
+            </div>
+            <div id="relatedBox" class="related">
+              <div id="relatedChips" class="tw-chips related-chips"></div>
+              <div id="relatedList"></div>
+            </div>
+          </aside>
+        </div>
+      </div>
+      <div id="chatResize" class="chat-resize" title="Breite ändern" hidden></div>
+      <aside id="chatPanel" class="chat-panel" hidden>
+        <div class="queue-head">
+          <button id="btnChatClose" class="icon-btn" data-icon="chatCollapse" title="Chat ausblenden (c)"></button>
+          <div>
+            <h2 id="chatTitle">Stream-Chat</h2>
+            <p id="chatSub"></p>
+          </div>
+        </div>
+        <div id="chatRoom" class="chat-room" hidden></div>
+        <div id="chatList" class="chat-list"></div>
+        <button id="chatJump" class="pill small chat-jump" hidden>Neue Nachrichten ↓</button>
+        <div id="chatCard" class="chat-card" hidden></div>
+        <ul id="chatSuggest" class="chat-suggest" hidden></ul>
+        <div id="chatEmotes" class="chat-emotes" hidden></div>
+        <div id="chatReply" class="chat-reply" hidden>
+          <span id="chatReplyText"></span>
+          <button id="chatReplyClose" type="button" class="icon-btn" data-icon="close" title="Antwort abbrechen"></button>
+        </div>
+        <form id="chatForm" class="chat-form" autocomplete="off">
+          <button id="chatEmoteBtn" type="button" class="icon-btn" data-icon="emote" title="Emotes"></button>
+          <input id="chatInput" type="text" maxlength="500" placeholder="Nachricht senden" spellcheck="true">
+          <span id="chatCooldown" class="chat-cooldown" hidden></span>
+          <button id="chatSend" type="submit" class="icon-btn" title="Senden" data-icon="send"></button>
+        </form>
+        <div id="chatLogin" class="chat-login" hidden>
+          <button id="chatLoginBtn" class="pill small">Zum Schreiben bei Twitch anmelden</button>
+        </div>
+      </aside>
+    </section>
+
+    <section id="view-shorts" class="view">
+      <h1 class="page-title">Shorts</h1>
+      <div class="grid shorts-grid" id="shortsGrid"></div>
+      <div id="shortsStatus" class="status"></div>
+    </section>
+
+    <section id="view-subs" class="view">
+      <div class="page-head"><h1 class="page-title">Abos</h1><span class="hint" id="subsPageHint"></span></div>
+      <div class="sub-chips" id="subsPageChips"></div>
+      <div class="grid" id="subsPageGrid"></div>
+      <div id="subsPageStatus" class="status"></div>
+    </section>
+
+    <section id="view-history" class="view">
+      <div class="page-head">
+        <h1 class="page-title">Verlauf</h1>
+        <button id="btnHistoryClear" class="pill small ghost" hidden>Gesamten Verlauf löschen</button>
+      </div>
+      <div class="grid" id="historyGrid"></div>
+      <div id="historyStatus" class="status"></div>
+    </section>
+
+    <section id="view-playlists" class="view">
+      <h1 class="page-title">Playlists</h1>
+      <div class="grid" id="playlistsGrid"></div>
+      <div id="playlistsStatus" class="status"></div>
+    </section>
+
     <section id="view-settings" class="view">
       <div class="settings" id="settingsForm"></div>
     </section>
@@ -190,12 +290,13 @@
         <ul id="errorReasons" class="error-reasons" hidden></ul>
       </div>
       <div id="centerFlash" class="center-flash"></div>
+      <div id="stats" class="stats" hidden></div>
       <div id="controls" class="controls">
         <div class="ctl-top">
           <button id="btnBack" class="icon-btn" title="Zurück zur Übersicht (Esc)" data-icon="back"></button>
           <div class="ctl-title">
             <h1 id="vTitle"></h1>
-            <p id="vChannel"></p>
+            <p id="fsChannel"></p>
           </div>
           <div id="castChip" class="cast-chip" hidden></div>
         </div>
@@ -223,18 +324,19 @@
               <button id="btnMute" class="icon-btn" title="Stumm (m)" data-icon="volume"></button>
               <input id="volumeSlider" type="range" min="0" max="100" step="1" value="100" aria-label="Lautstärke">
             </div>
+            <button id="btnLive" class="live-btn" title="Live" hidden>LIVE</button>
             <div id="timeLabel" class="time"></div>
             <button id="chapterLabel" class="chapter-label" title="Kapitel" hidden></button>
             <div class="spacer"></div>
             <label class="autoplay-switch" title="Autoplay: nach dem Video ein ähnliches abspielen">
               <input id="autoplayToggle" type="checkbox"><span class="track"><span class="knob"></span></span>
             </label>
-            <button id="btnCaptions" class="icon-btn text" title="Untertitel (u)" hidden>CC</button>
-            <button id="btnSpeed" class="icon-btn text" title="Geschwindigkeit">1×</button>
-            <button id="btnQuality" class="icon-btn text" title="Qualität">HD</button>
+            <button id="btnCaptions" class="icon-btn" title="Untertitel (u)" data-icon="cc" hidden></button>
+            <button id="btnGear" class="icon-btn gear-btn" title="Einstellungen" data-icon="settings"><span id="gearBadge" class="gear-badge" hidden></span></button>
             <button id="btnChat" class="icon-btn" title="Chat (c)" data-icon="chat" hidden></button>
-            <button id="btnInfo" class="icon-btn" title="Infos, Kapitel und Kommentare (i)" data-icon="info"></button>
-            <button id="btnQueue" class="icon-btn" title="Warteschlange (q)" data-icon="queue"></button>
+            <button id="btnMini" class="icon-btn" title="Miniplayer (i)" data-icon="miniplayer"></button>
+            <button id="btnPip" class="icon-btn" title="Bild im Bild" data-icon="pip"></button>
+            <button id="btnTheater" class="icon-btn" title="Kinomodus (t)" data-icon="theater"></button>
             <button id="btnFull" class="icon-btn" title="Vollbild (f)" data-icon="fullscreen"></button>
           </div>
         </div>
@@ -251,59 +353,10 @@
       </div>
       <div id="menu" class="menu" hidden></div>
     </div>
-    <aside id="chatPanel" class="chat-panel" hidden>
-      <div class="queue-head">
-        <div>
-          <h2 id="chatTitle">Stream-Chat</h2>
-          <p id="chatSub"></p>
-        </div>
-        <button id="btnChatClose" class="icon-btn" data-icon="close" title="Chat schließen (c)"></button>
-      </div>
-      <div id="chatRoom" class="chat-room" hidden></div>
-      <div id="chatList" class="chat-list"></div>
-      <button id="chatJump" class="pill small chat-jump" hidden>Neue Nachrichten ↓</button>
-      <div id="chatCard" class="chat-card" hidden></div>
-      <ul id="chatSuggest" class="chat-suggest" hidden></ul>
-      <div id="chatEmotes" class="chat-emotes" hidden></div>
-      <div id="chatReply" class="chat-reply" hidden>
-        <span id="chatReplyText"></span>
-        <button id="chatReplyClose" type="button" class="icon-btn" data-icon="close" title="Antwort abbrechen"></button>
-      </div>
-      <form id="chatForm" class="chat-form" autocomplete="off">
-        <button id="chatEmoteBtn" type="button" class="icon-btn" data-icon="emote" title="Emotes"></button>
-        <input id="chatInput" type="text" maxlength="500" placeholder="Nachricht senden" spellcheck="true">
-        <span id="chatCooldown" class="chat-cooldown" hidden></span>
-        <button id="chatSend" type="submit" class="icon-btn" title="Senden" data-icon="send"></button>
-      </form>
-      <div id="chatLogin" class="chat-login" hidden>
-        <button id="chatLoginBtn" class="pill small">Zum Schreiben bei Twitch anmelden</button>
-      </div>
-    </aside>
-    <aside id="queuePanel" class="queue-panel" hidden>
-      <div class="queue-head">
-        <div>
-          <h2>Warteschlange</h2>
-          <p id="queueSub"></p>
-        </div>
-        <button id="btnQueueClear" class="pill small" title="Alles nach dem aktuellen Video entfernen">Leeren</button>
-        <button id="btnQueueClose" class="icon-btn" data-icon="close" title="Schließen"></button>
-      </div>
-      <ol id="queueList"></ol>
-      <div id="relatedBox" class="related" hidden>
-        <h3>Ähnliche Videos</h3>
-        <div id="relatedList"></div>
-      </div>
-    </aside>
-    <aside id="infoPanel" class="info-panel" hidden>
-      <div class="queue-head">
-        <div>
-          <h2>Infos</h2>
-          <p id="infoSub"></p>
-        </div>
-        <button id="btnInfoClose" class="icon-btn" data-icon="close" title="Schließen (i)"></button>
-      </div>
-      <div id="infoBody" class="info-body"></div>
-    </aside>
+    <div id="miniInfo" class="mini-info">
+      <b id="miniTitle"></b>
+      <span id="miniChannel"></span>
+    </div>
   </div>
 
   <div id="toasts"></div>

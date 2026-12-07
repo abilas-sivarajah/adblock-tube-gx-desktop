@@ -16,6 +16,12 @@ export function speedLabel(v) {
   return v === 1 ? 'Normal' : String(v).replace('.', ',') + '×';
 }
 
+/** Qualität wie im YouTube-Menü: mit Bildrate ab 50 und HDR – „1080p60“, „2160p HDR“, „720p“. */
+export function variantLabel({ height, frameRate = 0, hdr = false } = {}) {
+  if (!height) return 'Auto';
+  return `${height}p${frameRate >= 49 ? Math.round(frameRate) : ''}${hdr ? ' HDR' : ''}`;
+}
+
 export function qualityLabel(h) {
   if (!h) return 'Auto';
   if (h >= 2160) return '4K';

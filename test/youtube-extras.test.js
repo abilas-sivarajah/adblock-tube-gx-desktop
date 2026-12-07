@@ -4,13 +4,20 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   captionTracks,
+  channelTabs,
+  sortChip,
+  storeChannelList,
   chaptersFromDescription,
   chaptersOf,
   detailsFrom,
   evalPlayerScript,
   searchFilters,
+  searchOptions,
   storyboardOf,
   StreamAborted,
+  isMix,
+  mixFromNext,
+  PLAYLIST_ID,
   timedTextToVtt,
   toPlaylist,
 } from '../src/main/youtube.js';
@@ -76,7 +83,7 @@ test('Kapitel aus der Zeitleiste der /next-Antwort, Details zusammengestellt', (
 
 // ------------------------------------------------------------------ Playlists, Suchfilter
 
-test('Playlist aus einem Suchergebnis (LockupView) – Mixe nicht', () => {
+test('Playlist aus einem Suchergebnis (LockupView) – auch Mixe', () => {
   const node = {
     type: 'LockupView',
     content_type: 'PLAYLIST',
@@ -85,13 +92,40 @@ test('Playlist aus einem Suchergebnis (LockupView) – Mixe nicht', () => {
     content_image: { primary_thumbnail: { image: [{ url: 'https://i.ytimg.com/p.jpg', width: 480 }], overlays: [{ badges: [{ text: '75 Videos' }] }] } },
   };
   assert.deepEqual(toPlaylist(node), { kind: 'playlist', id: node.content_id, title: 'Lofi', channelName: 'the bootleg boy', channelId: null, thumbnail: 'https://i.ytimg.com/p.jpg', countText: '75 Videos' });
-  assert.equal(toPlaylist({ ...node, content_id: 'RDdQw4w9WgXcQ' }), null);
+  const mix = toPlaylist({ ...node, content_id: 'RDdQw4w9WgXcQ', content_image: { primary_thumbnail: { image: [] } } });
+  assert.equal(mix.mix, true);
+  assert.equal(mix.countText, 'Mix');
   assert.equal(toPlaylist({ ...node, content_type: 'VIDEO' }), null);
 });
 
+test('Mix (RD…): Videos aus der „Als Nächstes“-Antwort', () => {
+  assert.ok(PLAYLIST_ID.test('RDdQw4w9WgXcQ') && isMix('RDdQw4w9WgXcQ') && !isMix('PLabcdefghijkl'));
+  const video = (id) => ({ type: 'PlaylistPanelVideo', video_id: id, title: { text: 'Lied ' + id }, author: { name: 'Band' }, duration: { seconds: 200 }, thumbnail: [{ url: 'https://i.ytimg.com/' + id + '.jpg', width: 320 }] });
+  const memo = new Map([
+    ['PlaylistPanel', [{ title: { text: 'Mix – Rick Astley' }, owner_name: { text: 'YouTube' } }]],
+    ['PlaylistPanelVideo', [video('dQw4w9WgXcQ'), video('yPYZpwSpKmA'), video('dQw4w9WgXcQ')]],
+  ]);
+  const m = mixFromNext('RDdQw4w9WgXcQ', { contents_memo: memo });
+  assert.equal(m.title, 'Mix – Rick Astley');
+  assert.equal(m.mix, true);
+  assert.deepEqual(m.items.map((v) => v.id), ['dQw4w9WgXcQ', 'yPYZpwSpKmA'], 'ohne doppelte');
+  assert.equal(m.countText, '2 Videos');
+  assert.equal(mixFromNext('RDx', { contents_memo: new Map() }).items.length, 0);
+});
+
 test('Suchfilter: Unbekanntes wird zu "egal"', () => {
-  assert.deepEqual(searchFilters({ type: 'playlist', upload_date: 'week', duration: 'bogus', prioritize: 'popularity' }), { type: 'playlist', upload_date: 'week', duration: 'all', prioritize: 'popularity' });
-  assert.deepEqual(searchFilters(null), { type: 'all', upload_date: 'all', duration: 'all', prioritize: 'relevance' });
+  assert.deepEqual(searchFilters({ type: 'playlist', upload_date: 'week', duration: 'bogus', prioritize: 'popularity' }), { type: 'playlist', upload_date: 'week', duration: 'all', prioritize: 'popularity', features: [] });
+  assert.deepEqual(searchFilters(null), { type: 'all', upload_date: 'all', duration: 'all', prioritize: 'relevance', features: [] });
+  // Merkmale: Unbekanntes und Doppeltes fällt weg, feste Reihenfolge
+  assert.deepEqual(searchFilters({ features: ['subtitles', 'live', 'bogus', 'live', '4k'] }).features, ['live', '4k', 'subtitles']);
+  assert.deepEqual(searchFilters({ features: 'live' }).features, []);
+});
+
+test('searchOptions: nur gesetzte Filter, Merkmale nur für Videos', () => {
+  assert.deepEqual(searchOptions({}), { type: 'all' });
+  assert.deepEqual(searchOptions({ type: 'video', upload_date: 'today', features: ['hd', 'live'] }), { type: 'video', upload_date: 'today', features: ['live', 'hd'] });
+  assert.deepEqual(searchOptions({ type: 'channel', features: ['live'] }), { type: 'channel' });
+  assert.deepEqual(searchOptions({ type: 'playlist', prioritize: 'popularity', features: ['4k'] }), { type: 'playlist', prioritize: 'popularity' });
 });
 
 // ------------------------------------------------------------------ Untertitel, Vorschaubilder
@@ -247,4 +281,36 @@ test('DeArrow im Fenster: Abfragen gebündelt, "nichts" gemerkt, Fehler nicht', 
   loader.get('bbbbbbbbbbb', () => assert.fail('"nichts" ist gemerkt'));
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(batches.length, 2);
+});
+
+// ------------------------------------------------------------------ Kanal: Reiter und Sortierung
+
+test('Kanal-Reiter: nur die vorhandenen, in der Reihenfolge von youtube.com', () => {
+  assert.deepEqual(channelTabs({ has_videos: true, has_shorts: true, has_live_streams: true, has_playlists: true }), ['videos', 'shorts', 'live', 'playlists']);
+  assert.deepEqual(channelTabs({ has_videos: false, has_shorts: true, has_playlists: true }), ['shorts', 'playlists']);
+  assert.deepEqual(channelTabs(null), []);
+});
+
+test('Sortierung: Chip nach Namen (de/en), sonst nach Position', () => {
+  assert.equal(sortChip(['Neueste', 'Beliebt', 'Älteste'], 'popular'), 'Beliebt');
+  assert.equal(sortChip(['Latest', 'Popular', 'Oldest'], 'oldest'), 'Oldest');
+  assert.equal(sortChip(['Récentes', 'Populaires', 'Anciennes'], 'oldest'), 'Anciennes');
+  assert.equal(sortChip([], 'popular'), null);
+  assert.equal(sortChip(['Neueste'], 'bogus'), null);
+});
+
+test('Kanal-Liste: Shorts-Reiter markiert alles als Short, Videos ohne Shorts, Playlists als Kacheln', () => {
+  const info = { id: 'UCuAXFkgsw1L7xaCfnd5JJOw', name: 'Rick Astley' };
+  const short = { type: 'ShortsLockupView', on_tap_endpoint: { payload: { videoId: 'E_MGy41IYVw' } }, overlay_metadata: { primary_text: { text: 'Kurz' }, secondary_text: { text: '1.234 Aufrufe' } } };
+  const lockup = (id, type = 'VIDEO') => ({ type: 'LockupView', content_type: type, content_id: id, metadata: { title: { text: 'T ' + id } } });
+  const shorts = storeChannelList({ videos: [short, lockup('dQw4w9WgXcQ')] }, info, 'shorts');
+  assert.deepEqual(shorts.items.map((v) => [v.id, v.isShort, v.channelName, v.channelId]), [['E_MGy41IYVw', true, 'Rick Astley', info.id], ['dQw4w9WgXcQ', true, 'Rick Astley', info.id]]);
+  assert.equal(shorts.next, null);
+  const videos = storeChannelList({ videos: [short, lockup('dQw4w9WgXcQ')] }, info, 'videos');
+  assert.deepEqual(videos.items.map((v) => [v.id, v.kind]), [['dQw4w9WgXcQ', 'video']]);
+  const lists = storeChannelList({ playlists: [lockup('PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI', 'PLAYLIST'), lockup('PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI', 'PLAYLIST')], has_continuation: true }, info, 'playlists');
+  assert.equal(lists.items.length, 1);
+  assert.equal(lists.items[0].kind, 'playlist');
+  assert.equal(lists.items[0].channelId, info.id);
+  assert.match(lists.next, /^c\d+$/);
 });

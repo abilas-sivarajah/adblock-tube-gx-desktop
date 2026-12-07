@@ -509,6 +509,31 @@ export async function channel(login) {
   };
 }
 
+/** "Über …" unter dem Stream: Beschreibung und Kanal-Panels (Bild, Titel, Text, Link) wie auf twitch.tv. */
+export async function channelAbout(login) {
+  if (!validLogin(login)) throw new TwitchError('Ungültiger Kanal');
+  const data = await gql(
+    `query($login: String!) { user(login: $login) { id description panels { id type ... on DefaultPanel { title description imageURL linkURL altText } } } }`,
+    { login: login.toLowerCase() },
+  );
+  const u = data.user;
+  if (!u) throw new TwitchError('Kanal nicht gefunden');
+  const https = (url) => (typeof url === 'string' && /^https?:\/\//i.test(url) ? url.replace(/^http:/i, 'https:') : null);
+  const panels = (Array.isArray(u.panels) ? u.panels : [])
+    .filter((p) => p?.type === 'DEFAULT')
+    .map((p) => ({
+      id: String(p.id ?? ''),
+      title: String(p.title ?? '').slice(0, 200),
+      text: String(p.description ?? '').slice(0, 3000),
+      image: https(p.imageURL),
+      link: https(p.linkURL),
+      alt: String(p.altText ?? '').slice(0, 200),
+    }))
+    .filter((p) => p.title || p.text || p.image)
+    .slice(0, 30);
+  return { description: String(u.description ?? '').slice(0, 1000), panels };
+}
+
 /** VODs eines Kanals, nach Art gefiltert ([type]: all | archive | highlight | upload), mit Weiterblättern. */
 export async function channelVideos(login, { type = 'all', cursor = null } = {}) {
   if (!validLogin(login)) throw new TwitchError('Ungültiger Kanal');
@@ -631,8 +656,31 @@ const FORBIDDEN = {
   GEOBLOCK: 'Dieser Stream ist in deinem Land nicht verfügbar.',
 };
 
-/** Usher-Adresse (HLS-Master-Playlist) bauen. */
-export function usherUrl({ login = null, vod = null, token }) {
+/**
+ * Adressmuster der Playlist-Proxys des Twitch-Werbeblockers (Einstellung twitchProxyUrl, leer = luminous.dev).
+ * Gleiche Zerlegung wie parseProxyUrls im Werbeblocker.
+ */
+export function proxyPatterns(text) {
+  const hosts = String(text ?? '')
+    .split(/[\s,;]+/)
+    .filter((s) => /^https:\/\/[^/\s]+/i.test(s))
+    .map((s) => {
+      try {
+        const u = new URL(s.split('{channel}').join('x'));
+        return `${u.protocol}//${u.hostname}/*`;
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+  return hosts.length ? [...new Set(hosts)] : ['https://*.luminous.dev/*'];
+}
+
+/**
+ * Usher-Adresse (HLS-Master-Playlist) bauen. [enhanced]: auch HEVC und AV1 anfragen (Enhanced Broadcasting,
+ * bis 1440p) – Shaka nimmt davon nur, was der PC abspielen kann; sonst nur H.264.
+ */
+export function usherUrl({ login = null, vod = null, token, enhanced = false }) {
   const u = new URL(vod ? `https://usher.ttvnw.net/vod/${vod}.m3u8` : `https://usher.ttvnw.net/api/channel/hls/${login}.m3u8`);
   const p = u.searchParams;
   p.set('allow_source', 'true');
@@ -644,8 +692,9 @@ export function usherUrl({ login = null, vod = null, token }) {
   p.set('player_backend', 'mediaplayer');
   p.set('playlist_include_framerate', 'true');
   p.set('reassignments_supported', 'true');
-  // Nur H.264: läuft überall, und das schwarze Ersatz-Stück des Werbeblockers ist H.264
-  p.set('supported_codecs', 'avc1');
+  // Standard nur H.264: läuft überall, und das schwarze Ersatz-Stück des Werbeblockers ist H.264 (bei
+  // HEVC/AV1 verdeckt er die Werbung stattdessen)
+  p.set('supported_codecs', enhanced ? 'av1,h265,h264' : 'h264');
   p.set('sig', token.signature);
   p.set('token', token.value);
   return u.toString();
@@ -671,11 +720,24 @@ export function clipSource(clip, maxHeight = 1080) {
 }
 
 /**
+ * Stumme Vorschau im Titelbild der Startseite: anonym (zählt nicht als Zuschauer des Kontos) und als Player
+ * "autoplay" wie bei twitch.tv – 360p, in der Regel ohne Werbung.
+ */
+export async function previewUrl(login) {
+  if (!validLogin(login)) throw new TwitchError('Ungültiger Kanal');
+  const name = login.toLowerCase();
+  const data = await gql(TOKEN_QUERY, { isLive: true, login: name, isVod: false, vodID: '', playerType: 'autoplay', platform: 'android' }, { auth: false, clientId: WEB_CLIENT });
+  const tok = data.streamPlaybackAccessToken;
+  if (!tok?.value || !tok.signature || tok.authorization?.isForbidden) throw new TwitchError('Keine Vorschau');
+  return usherUrl({ login: name, token: tok });
+}
+
+/**
  * Wiedergabe-Adresse für 'twitch:<login>' bzw. 'twitch-vod:<id>'. Angemeldet zuerst mit dem Konto
  * (Abo-Streams, Abonnenten ohne Werbung), sonst anonym. Clips ('twitch-clip:<slug>') sind eine
  * MP4-Datei (bis [maxHeight]).
  */
-export async function playback(id, { maxHeight = 1080 } = {}) {
+export async function playback(id, { maxHeight = 1080, enhanced = false } = {}) {
   const t = parseId(id);
   if (!t) throw new TwitchError('Ungültiger Twitch-Stream');
   if (t.clip) return clipPlayback(t.clip, maxHeight);
@@ -698,7 +760,7 @@ export async function playback(id, { maxHeight = 1080 } = {}) {
         'Client-ID': account?.clientId ?? WEB_CLIENT,
         Authorization: account?.token ? `OAuth ${account.token}` : '',
       };
-      return { url: usherUrl({ login: t.login, vod: t.vod, token: tok }), isLive: !t.vod, login: t.login, vod: t.vod, account: auth, viewer };
+      return { url: usherUrl({ login: t.login, vod: t.vod, token: tok, enhanced }), isLive: !t.vod, login: t.login, vod: t.vod, account: auth, viewer };
     } catch (err) {
       lastError = err;
       if (err.code && FORBIDDEN[err.code] && !auth) break;
