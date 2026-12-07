@@ -58,7 +58,9 @@ export class Player {
     this.sabr = null; // SABR-Adapter des aktuellen Videos (nur bei kind 'sabr')
     this.stallTimer = null;
     this.videoId = null;
-    this.mutedBySponsor = null; // { wasMuted } solange ein SponsorBlock-Abschnitt stumm geschaltet ist
+    this.mutedBySponsor = false; // ein SponsorBlock-Abschnitt ist gerade stumm geschaltet
+    this.forcedMute = new Set(); // Gründe, aus denen das Video stumm bleibt ('ad', 'sponsor')
+    this.wantMuted = false; // stumm, wie der Nutzer es will – gilt wieder, sobald kein Grund mehr besteht
     this.lastSkip = null; // zuletzt übersprungener Abschnitt (für "Rückgängig")
     this.adRanges = []; // serverseitig eingefügte Werbung (ms im Video), aus den emsg-Daten erkannt
     this.captions = new Map(); // geladene Untertitel: Schlüssel → <track>-Element
@@ -233,7 +235,7 @@ export class Player {
       durationMs: this.durationMs,
       bufferedMs: this.bufferedMs,
       volume: Math.round(this.video.volume * 100),
-      muted: this.video.muted,
+      muted: this.userMuted,
       speed: this.video.playbackRate,
       save,
     });
@@ -349,8 +351,8 @@ export class Player {
 
   /** Neues Video: Stummschaltung zurück, Untertitel und erkannte Werbung vergessen. */
   #resetVideoState() {
-    if (this.mutedBySponsor) this.video.muted = this.mutedBySponsor.wasMuted;
-    this.mutedBySponsor = null;
+    this.forceMute('sponsor', false);
+    this.mutedBySponsor = false;
     this.lastSkip = null;
     this.adRanges = [];
     this.mp4VideoTrack = null;
@@ -397,12 +399,12 @@ export class Player {
     // Abschnitte zum Stummschalten (z. B. eingesprochene Werbung in Musikvideos)
     const mute = this.segments.find((s) => s.action === 'mute' && pos >= this.#media(s.startMs) && pos < this.#media(s.endMs));
     if (mute && !this.mutedBySponsor) {
-      this.mutedBySponsor = { wasMuted: this.video.muted };
-      this.video.muted = true;
+      this.mutedBySponsor = true;
+      this.forceMute('sponsor', true);
       this.onSkip({ ...mute, muted: true });
     } else if (!mute && this.mutedBySponsor) {
-      this.video.muted = this.mutedBySponsor.wasMuted;
-      this.mutedBySponsor = null;
+      this.mutedBySponsor = false;
+      this.forceMute('sponsor', false);
     }
     const seg = this.segments.find((s) => s.action !== 'mute' && pos >= this.#media(s.startMs) && pos < this.#media(s.endMs) - 500 && !this.skipped.has(s.uuid));
     if (!seg) return;
@@ -539,15 +541,37 @@ export class Player {
 
   setVolume(value) {
     this.video.volume = Math.min(100, Math.max(0, value)) / 100;
-    if (value > 0) this.video.muted = false;
+    if (value > 0) this.setMuted(false);
   }
 
   volumeBy(delta) {
     this.setVolume(Math.round(this.video.volume * 100) + delta);
   }
 
+  /** Stumm, wie der Nutzer es will. Während Werbung oder eines SponsorBlock-Abschnitts gilt das erst danach. */
   setMuted(muted) {
-    this.video.muted = muted;
+    if (this.forcedMute.size) this.wantMuted = Boolean(muted);
+    else this.video.muted = Boolean(muted);
+  }
+
+  get userMuted() {
+    return this.forcedMute.size ? this.wantMuted : this.video.muted;
+  }
+
+  /**
+   * Stumm aus einem Grund (verdeckte Werbung, SponsorBlock): Das Video bleibt stumm, bis kein Grund mehr
+   * besteht – auch wenn der Nutzer währenddessen die Lautstärke ändert (früher war dann der Werbeton zu hören).
+   */
+  forceMute(reason, on) {
+    if (on === this.forcedMute.has(reason)) return;
+    if (on) {
+      if (!this.forcedMute.size) this.wantMuted = this.video.muted;
+      this.forcedMute.add(reason);
+      this.video.muted = true;
+    } else {
+      this.forcedMute.delete(reason);
+      if (!this.forcedMute.size) this.video.muted = this.wantMuted;
+    }
   }
 
   setSpeed(value) {

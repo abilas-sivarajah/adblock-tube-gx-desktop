@@ -1178,7 +1178,7 @@ function bindWatch() {
   $('btnQueueClear').addEventListener('click', () => gx.clearUpcoming());
   $('autoplayToggle').addEventListener('change', (e) => gx.setSettings({ autoplay: e.target.checked }));
 
-  $('btnMute').addEventListener('click', () => player.setMuted(!video.muted));
+  $('btnMute').addEventListener('click', () => player.setMuted(!player.userMuted));
   $('volumeSlider').addEventListener('input', (e) => player.setVolume(Number(e.target.value)));
   video.addEventListener('volumechange', renderVolume);
   video.addEventListener('ratechange', renderSpeedButton);
@@ -1418,7 +1418,7 @@ function renderChapters() {
 }
 
 function renderVolume() {
-  const v = video.muted ? 0 : Math.round(video.volume * 100);
+  const v = player.userMuted ? 0 : Math.round(video.volume * 100);
   setIcon($('btnMute'), v === 0 ? 'volumeOff' : v < 50 ? 'volumeLow' : 'volume');
   if (document.activeElement !== $('volumeSlider')) $('volumeSlider').value = String(v);
 }
@@ -1453,7 +1453,7 @@ function flash(name) {
 let volumeToast = null;
 function showVolumeHint() {
   clearTimeout(volumeToast);
-  volumeToast = setTimeout(() => toast(`Lautstärke: ${video.muted ? 'stumm' : Math.round(video.volume * 100) + ' %'}`), 150);
+  volumeToast = setTimeout(() => toast(`Lautstärke: ${player.userMuted ? 'stumm' : Math.round(video.volume * 100) + ' %'}${player.forcedMute.has('ad') ? ' (nach der Werbung)' : ''}`), 150);
 }
 
 function toggleQueue(force) {
@@ -1953,7 +1953,7 @@ function bindKeys() {
     else if (k === 'j' || k === 'J') player.seekBy(-10000);
     else if (k === 'ArrowUp') { player.volumeBy(5); showVolumeHint(); }
     else if (k === 'ArrowDown') { player.volumeBy(-5); showVolumeHint(); }
-    else if (k === 'm' || k === 'M') player.setMuted(!video.muted);
+    else if (k === 'm' || k === 'M') player.setMuted(!player.userMuted);
     else if (k === 'f' || k === 'F') gx.setFullscreen(!state.fullscreen);
     else if (k === 'q' || k === 'Q') toggleQueue();
     else if (k === 'i' || k === 'I') toggleInfo();
@@ -3280,7 +3280,6 @@ function onTwitchAccount() {
 }
 
 // Werbeblocker: meldet Werbepausen über einen BroadcastChannel
-let adMuted = null;
 let adChannel = null;
 
 function notifyAdBlock(msg) {
@@ -3316,18 +3315,13 @@ function showAdOverlay(text, mute, small = false) {
   $('adText').textContent = text;
   o.classList.toggle('small', small);
   o.hidden = false;
-  if (mute && adMuted === null) {
-    adMuted = video.muted;
-    video.muted = true;
-  }
+  // stumm, bis die Werbung vorbei ist – auch wenn währenddessen die Lautstärke geändert wird
+  if (mute) player.forceMute('ad', true);
 }
 
 function hideAdOverlay() {
   $('adOverlay').hidden = true;
-  if (adMuted !== null) {
-    video.muted = adMuted;
-    adMuted = null;
-  }
+  player.forceMute('ad', false);
 }
 
 // ------------------------------------------------------------------ Hinweise
