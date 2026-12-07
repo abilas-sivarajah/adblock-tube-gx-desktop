@@ -6,6 +6,10 @@
 import { attachSabr } from './sabr.js';
 import { videoTrackId, videoTrafFirst } from './mp4-fix.js';
 import { parseEmsgSegmentMetadata } from './vendor/googlevideo.js';
+import { audioRenditions, firstSegment, isPackedAdts, markPackedAudio, unmarkSegmentUrl } from './packed-audio.js';
+
+// Ist die Tonspur (Playlist-Adresse) "packed audio"? Einmal je Tonspur anhand des ersten Stücks geprüft
+const packedAudio = new Map();
 
 const REPORT_EVERY_MS = 1000;
 
@@ -85,6 +89,7 @@ export class Player {
     this.shaka.getNetworkingEngine().registerRequestFilter((type, request) => this.#filterRequest(request));
     this.shaka.getNetworkingEngine().registerResponseFilter((type, response) => this.#filterResponse(type, response));
     this.shaka.getNetworkingEngine().registerResponseFilter((type, response) => this.#fixMuxedMp4(type, response));
+    this.shaka.getNetworkingEngine().registerResponseFilter((type, response) => this.#fixLiveAudio(type, response));
     this.shaka.getNetworkingEngine().registerResponseFilter((type, response, context) => this.#detectStitchedAd(type, response, context));
     this.shaka.addEventListener('error', (e) => this.#onShakaError(e.detail));
     this.shaka.addEventListener('adaptation', () => this.onTracks());
@@ -151,8 +156,13 @@ export class Player {
 
   /** YouTube möchte den Bereich als URL-Parameter (&range=) statt als Header – so gibt es auch keine CORS-Vorabfrage. */
   #filterRequest(request) {
-    const uri = request.uris[0] ?? '';
+    let uri = request.uris[0] ?? '';
     if (!uri.includes('.googlevideo.com/')) return;
+    // Ton von Livestreams: Endung wieder zurück (siehe #fixLiveAudio)
+    if (uri.includes('.ts.aac')) {
+      request.uris = request.uris.map(unmarkSegmentUrl);
+      uri = request.uris[0];
+    }
     const range = request.headers.Range ?? request.headers.range;
     if (!range) return;
     // Nur geschlossene Bereiche umschreiben; offene ("ab Byte N") bleiben als Header
@@ -163,6 +173,37 @@ export class Player {
     request.uris[0] = url.toString();
     delete request.headers.Range;
     delete request.headers.range;
+  }
+
+  /**
+   * YouTube-Livestreams: Die Tonspur ist "packed audio" (ID3 + AAC) unter …/seg.ts – Shaka hielte sie für MPEG-TS, legt
+   * den Ton dann Stunden neben das Bild (das Video steht) und verwirft zufällige Stücke als MP3. In ihrer Playlist
+   * heißen die Stücke deshalb …/seg.ts.aac (rohes AAC), siehe packed-audio.js.
+   */
+  async #fixLiveAudio(type, response) {
+    if (this.kind !== 'hls' || type !== shaka.net.NetworkingEngine.RequestType.MANIFEST) return;
+    const uri = response.originalUri || response.uri || '';
+    if (!/googlevideo\.com\//.test(uri)) return;
+    const text = new TextDecoder().decode(response.data);
+    if (text.includes('#EXT-X-STREAM-INF')) {
+      this.liveAudio = audioRenditions(text, uri);
+      return;
+    }
+    if (!this.liveAudio?.has(uri) && !this.liveAudio?.has(response.uri)) return;
+    let packed = packedAudio.get(uri);
+    if (packed === undefined) {
+      const first = firstSegment(text, uri);
+      packed = first
+        ? fetch(first, { cache: 'no-store' })
+            .then((r) => (r.ok ? r.arrayBuffer() : null))
+            .then((b) => (b ? isPackedAdts(new Uint8Array(b)) : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+      packedAudio.set(uri, packed);
+      // Nicht prüfbar (Netz): beim nächsten Abruf der Playlist nochmal versuchen
+      packed.then((ok) => ok === null && packedAudio.delete(uri));
+    }
+    if ((await packed) === true) response.data = new TextEncoder().encode(markPackedAudio(text)).buffer;
   }
 
   /** Twitch: die Variante "nur Ton" weglassen – sonst schaltet die Automatik bei schlechter Leitung aufs schwarze Bild. */
@@ -214,6 +255,28 @@ export class Player {
     return Math.round(d * 1000);
   }
 
+  /** Live: Bereich (ms), in dem gespult werden kann (YouTube: die letzte Stunde) – sonst null. */
+  get liveWindow() {
+    if (!this.isLive) return null;
+    const r = this.shaka.seekRange();
+    if (!r || !Number.isFinite(r.start) || !Number.isFinite(r.end) || r.end <= r.start) return null;
+    return { start: Math.round(r.start * 1000), end: Math.round(r.end * 1000) };
+  }
+
+  /** Live: wie weit hinter dem Live-Rand (ms), 0 am Rand. */
+  get behindLiveMs() {
+    const w = this.liveWindow;
+    return w ? Math.max(0, w.end - this.positionMs) : 0;
+  }
+
+  /** Zum Live-Rand springen und weiterspielen. */
+  goLive() {
+    const w = this.liveWindow;
+    if (!w) return;
+    this.video.currentTime = w.end / 1000;
+    this.video.play().catch(() => {});
+  }
+
   get bufferedMs() {
     const b = this.video.buffered;
     const t = this.video.currentTime;
@@ -260,6 +323,7 @@ export class Player {
     const seq = ++this.loadSeq;
     clearTimeout(this.stallTimer);
     this.httpErrors = [];
+    this.liveAudio = null;
     this.token = token;
     this.kind = stream.kind;
     this.#resetVideoState();
@@ -294,6 +358,8 @@ export class Player {
         await this.shaka.load(stream.url, null, 'application/x-mpegurl');
       }
       if (seq !== this.loadSeq) return;
+      // Beendeter Stream (Aufzeichnung direkt danach): wie ein Video, mit Dauer
+      if (stream.kind === 'hls' && !this.shaka.isLive()) this.isLive = false;
       if (stream.kind === 'dash' || stream.kind === 'sabr') this.#selectOriginalAudio(stream);
       this.video.playbackRate = this.isLive ? 1 : speed;
       await this.video.play().catch(() => {});

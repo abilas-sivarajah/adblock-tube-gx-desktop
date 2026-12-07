@@ -1,5 +1,5 @@
 // Prüft die YouTube-Oberfläche im echten Programm: Info-Leiste (Beschreibung, Kapitel, Kommentare),
-// Untertitel, Vorschaubilder auf der Zeitleiste, Suchfilter, Playlists, "Entdecken" und SponsorBlock.
+// Untertitel, Vorschaubilder auf der Zeitleiste, Suchfilter, Playlists, "Entdecken", SponsorBlock und Livestreams (zurückspulen).
 // Das Fenster bleibt unsichtbar und ohne Ton (stiehlt keinen Fokus); Bilder landen in test-e2e/out/.
 import { _electron as electron } from 'playwright-core';
 import fs from 'node:fs';
@@ -201,6 +201,44 @@ try {
   const replaced = await win.locator('#searchGrid .card-title[title^="Original:"]').count();
   check(replaced > 0, `DeArrow ersetzt Titel in der Suche (${replaced})`);
   await win.screenshot({ path: path.join(out, 'yt-8-dearrow.png') });
+
+  // ------------------------------------------------------------ Livestream: zurückspulen und aufholen
+  // Ein Stream, der gerade läuft (Lofi Girl sendet rund um die Uhr) – über den Reiter "Live" des Kanals
+  const LIVE = process.env.UI_LIVE || (await win.evaluate(() => window.gx.channel('UCSJ4gkVC6NrvII8umztf0Ow', 'live').then((r) => r.items.find((v) => v.isLive)?.id ?? null)));
+  log('Livestream', LIVE);
+  check(Boolean(LIVE), 'Kanal-Reiter "Live" liefert einen laufenden Stream');
+  if (LIVE) {
+    await win.evaluate((id) => window.gx.play({ id, title: '', channelName: '', channelId: null, thumbnail: null, durationSec: -1, isLive: true }, null), LIVE);
+    await win.waitForFunction(() => document.querySelector('#video').currentTime > 1 && !document.querySelector('#btnLive').hidden, null, { timeout: 90000 });
+    // Läuft wirklich (Ton und Bild am selben Ort – sonst bleibt das Bild bei readyState 1 stehen)
+    const t0 = await win.evaluate(() => document.querySelector('#video').currentTime);
+    await win.waitForFunction((t) => document.querySelector('#video').currentTime > t + 2 && document.querySelector('#video').readyState >= 3, t0, { timeout: 30000 }).catch(() => {});
+    check(await win.evaluate((t) => document.querySelector('#video').currentTime > t + 2, t0), 'Livestream läuft (Ton und Bild zusammen)');
+    await win.waitForSelector('#seek.live:not([hidden])', { state: 'attached', timeout: 20000 }).catch(() => {});
+    check(await win.evaluate(() => !document.querySelector('#seek').hidden && document.querySelector('#seek').classList.contains('live')), 'Zeitleiste für den Livestream (zurückspulen)');
+    check(await win.evaluate(() => !document.querySelector('#btnLive').classList.contains('behind')), 'Knopf LIVE rot am Live-Rand');
+    // Großer Player (nach der Suche läuft er klein unten rechts), dann auf die Mitte der Zeitleiste: eine halbe Stunde zurück
+    await win.evaluate(() => document.getElementById('watch').classList.contains('mini') && document.getElementById('miniExpand').click());
+    await win.waitForFunction(() => document.querySelector('#seek').getBoundingClientRect().width > 100, null, { timeout: 10000 }).catch(() => {});
+    await win.evaluate(() => {
+      const seek = document.querySelector('#seek');
+      const r = seek.getBoundingClientRect();
+      const at = { clientX: r.left + r.width * 0.5, clientY: r.top + 5, bubbles: true };
+      seek.dispatchEvent(new MouseEvent('mousedown', at));
+      window.dispatchEvent(new MouseEvent('mouseup', at));
+    });
+    await win.waitForFunction(() => document.querySelector('#btnLive').classList.contains('behind') && /^-\d/.test(document.querySelector('#timeLabel').textContent), null, { timeout: 15000 }).catch(() => {});
+    const behind = await win.textContent('#timeLabel');
+    check(await win.evaluate(() => document.querySelector('#btnLive').classList.contains('behind')), `Zurückgespult: ${behind}`);
+    // Spielt auch eine halbe Stunde zurück weiter (früher: Stillstand bzw. Fehler 3018)
+    const t1 = await win.evaluate(() => document.querySelector('#video').currentTime);
+    await win.waitForFunction((t) => document.querySelector('#video').currentTime > t + 3, t1, { timeout: 30000 }).catch(() => {});
+    check(await win.evaluate((t) => document.querySelector('#video').currentTime > t + 3, t1), 'Zurückgespult läuft weiter');
+    await win.screenshot({ path: path.join(out, 'yt-9-live-dvr.png') });
+    await win.evaluate(() => document.querySelector('#btnLive').click());
+    await win.waitForFunction(() => !document.querySelector('#btnLive').classList.contains('behind'), null, { timeout: 15000 }).catch(() => {});
+    check(await win.evaluate(() => !document.querySelector('#btnLive').classList.contains('behind')), 'Knopf LIVE holt auf');
+  }
 } catch (err) {
   console.error('FEHLER:', err);
   checks.push([false, String(err?.message ?? err)]);

@@ -260,8 +260,13 @@ video { position: absolute; inset: 0; width: 100%; height: 100%; background: #00
 .ctl-bar { display: flex; align-items: center; gap: 4px; height: 48px; }
 .ctl-bar .spacer { flex: 1; }
 .time { font-size: 14px; padding: 0 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.time .live { color: #fff; font-weight: 700; }
-.time .live::before { content: '●'; color: var(--red); margin-right: 6px; }
+/* Live-Knopf: rot am Live-Rand, grau wenn zurückgespult – ein Klick holt auf */
+.live-btn { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; padding: 4px 8px; border-radius: 4px; color: #fff; font-size: 13px; font-weight: 700; letter-spacing: .3px; cursor: default; }
+.live-btn::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+.live-btn.behind { color: var(--text-2); cursor: pointer; }
+.live-btn.behind::before { background: #909090; }
+.live-btn.behind:hover { color: #fff; background: rgba(255,255,255,.12); }
+.live-btn + .time { margin-left: 4px; }
 .volume { display: flex; align-items: center; }
 .volume input { width: 0; opacity: 0; transition: width .2s, opacity .2s; accent-color: #fff; }
 .volume:hover input, .volume input:focus { width: 90px; opacity: 1; margin-right: 6px; }

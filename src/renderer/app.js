@@ -1347,7 +1347,14 @@ function bindWatch() {
   });
 
   bindSeek();
+  bindLiveButton();
   setInterval(renderTime, 250);
+}
+
+function bindLiveButton() {
+  $('btnLive').addEventListener('click', () => {
+    if (player.behindLiveMs > BEHIND_LIVE_MS) player.goLive();
+  });
 }
 
 function bindSeek() {
@@ -1357,17 +1364,16 @@ function bindSeek() {
     const r = seek.getBoundingClientRect();
     return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
   };
-  const total = () => player.durationMs;
   let dragging = false;
   seek.addEventListener('mousemove', (e) => {
-    if (!total()) return;
+    if (!timeline()) return;
     showSeekTip(fraction(e));
   });
   seek.addEventListener('mouseleave', () => {
     if (!dragging) tip.hidden = true;
   });
   seek.addEventListener('mousedown', (e) => {
-    if (!total()) return;
+    if (!timeline()) return;
     e.preventDefault();
     dragging = true;
     seek.classList.add('dragging');
@@ -1381,7 +1387,8 @@ function bindSeek() {
       dragging = false;
       seek.classList.remove('dragging');
       tip.hidden = true;
-      player.seek(fraction(ev) * total());
+      const t = timeline();
+      if (t) player.seek(t.start + fraction(ev) * t.length);
       window.removeEventListener('mousemove', move);
       window.removeEventListener('mouseup', up);
     };
@@ -1391,13 +1398,39 @@ function bindSeek() {
   });
 }
 
+/**
+ * Zeitleiste: bei Videos 0 … Dauer, bei Live-Streams das Fenster, in dem man zurückspulen kann (ab einer Minute –
+ * Twitch hat nur Sekunden); sonst null.
+ */
+function timeline() {
+  if (player.isLive) {
+    const w = player.liveWindow;
+    return w && w.end - w.start >= 60_000 ? { start: w.start, length: w.end - w.start, live: true } : null;
+  }
+  const d = player.durationMs;
+  return d ? { start: 0, length: d, live: false } : null;
+}
+
+// Ab so viel Rückstand gilt ein Live-Stream als "zurückgespult" (Knopf LIVE wird grau und holt auf)
+const BEHIND_LIVE_MS = 15_000;
+
 /** Tooltip über der Zeitleiste: Vorschaubild (Storyboard von YouTube bzw. Twitch-VOD), Kapitel und Zeit. */
 function showSeekTip(f) {
   const tip = $('seekTooltip');
-  const total = player.durationMs;
-  if (!total) return;
-  const ms = f * total;
+  const t = timeline();
+  if (!t) return;
   tip.hidden = false;
+  if (t.live) {
+    // Live: Abstand zum Live-Rand
+    const behind = (1 - f) * t.length;
+    $('seekTime').textContent = behind < 1000 ? 'Live' : '-' + durationMs(behind);
+    $('seekChapter').hidden = true;
+    $('seekPreview').hidden = true;
+    placeSeekTip(f);
+    return;
+  }
+  const total = t.length;
+  const ms = f * total;
   $('seekTime').textContent = durationMs(ms);
   const chapters = currentChapters();
   const ci = chapterAt(chapters, ms);
@@ -1412,6 +1445,11 @@ function showSeekTip(f) {
     preview.style.backgroundImage = `url(${JSON.stringify(frame.url)})`;
     preview.style.backgroundPosition = `-${frame.x}px -${frame.y}px`;
   }
+  placeSeekTip(f);
+}
+
+function placeSeekTip(f) {
+  const tip = $('seekTooltip');
   // Am Rand nicht abschneiden
   const width = $('seek').getBoundingClientRect().width;
   const half = (tip.offsetWidth || 0) / 2;
@@ -1432,18 +1470,26 @@ function renderTime() {
     if (ci >= 0) $('chapterLabel').textContent = `· ${chapters[ci].title} ›`;
     for (const li of document.querySelectorAll('#infoBody .chapter')) li.classList.toggle('current', Number(li.dataset.index) === ci);
   }
+  const live = $('btnLive');
+  live.hidden = !player.isLive;
   if (player.isLive) {
+    // Knopf "● LIVE": rot am Live-Rand, grau und klickbar, wenn zurückgespult (holt auf)
+    const behind = player.behindLiveMs;
+    const back = behind > BEHIND_LIVE_MS;
+    live.classList.toggle('behind', back);
+    live.title = back ? 'Zum Live-Rand springen' : 'Live';
     const since = isTwitch(state.video) ? state.details?.twitch?.startedAt : null;
-    label.replaceChildren(el('span', 'live', 'LIVE'));
-    if (since) label.append(document.createTextNode(` · ${duration((Date.now() - since) / 1000)}`));
+    label.textContent = [back ? '-' + durationMs(behind) : '', since ? duration((Date.now() - since) / 1000) : ''].filter(Boolean).join(' · ');
   } else {
     const d = player.durationMs || Math.max(0, (state.video.durationSec ?? 0) * 1000);
     label.textContent = d ? `${durationMs(player.positionMs)} / ${durationMs(d)}` : durationMs(player.positionMs);
   }
-  const d = player.durationMs;
-  const played = d ? (player.positionMs / d) * 100 : 0;
-  const buffered = d ? (player.bufferedMs / d) * 100 : 0;
-  $('seek').hidden = player.isLive || !d;
+  const t = timeline();
+  const pct = (ms) => (t ? Math.min(100, Math.max(0, ((ms - t.start) / t.length) * 100)) : 0);
+  const played = pct(player.positionMs);
+  const buffered = pct(player.bufferedMs);
+  $('seek').hidden = !t;
+  $('seek').classList.toggle('live', Boolean(t?.live));
   if (!$('seek').classList.contains('dragging')) {
     $('seekPlayed').style.width = played + '%';
     $('seekThumb').style.left = played + '%';
@@ -1932,7 +1978,9 @@ async function loadComments(sort = 'TOP_COMMENTS') {
   } catch (err) {
     if (state.comments !== c) return;
     const msg = cleanError(err);
-    c.error = /disabled|deaktiviert|turned off|ausgeschaltet/i.test(msg) ? 'Die Kommentare sind deaktiviert.' : 'Kommentare konnten nicht geladen werden: ' + msg;
+    // Livestreams haben statt Kommentaren den Chat – YouTube liefert dann eine leere Kommentarseite
+    const off = /disabled|deaktiviert|turned off|ausgeschaltet|did not have any content/i.test(msg);
+    c.error = off ? (state.video?.isLive || player.isLive ? 'Bei Livestreams gibt es keine Kommentare.' : 'Die Kommentare sind deaktiviert.') : 'Kommentare konnten nicht geladen werden: ' + msg;
   } finally {
     if (state.comments === c) {
       c.loading = false;
