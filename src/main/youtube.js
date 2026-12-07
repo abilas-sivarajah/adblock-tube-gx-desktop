@@ -464,7 +464,7 @@ async function guarded(fn) {
 
 // Erlaubte Suchfilter (der erste Wert ist jeweils "egal")
 const SEARCH_FILTERS = {
-  type: ['all', 'video', 'channel', 'playlist'],
+  type: ['all', 'video', 'shorts', 'channel', 'playlist'],
   upload_date: ['all', 'today', 'week', 'month', 'year'],
   duration: ['all', 'under_three_mins', 'three_to_twenty_mins', 'over_twenty_mins'],
   prioritize: ['relevance', 'popularity'],
@@ -611,7 +611,8 @@ export function detailsFrom(id, info) {
     description,
     chapters: chapters.length ? chapters : chaptersFromDescription(description),
     isLive: Boolean(p?.view_count?.is_live),
-    related: unique((info?.watch_next_feed ?? []).map(toVideo)),
+    // Regale (z. B. Shorts) aufklappen: Autoplay und die Seitenleiste lassen Shorts aus, die Startseite zeigt sie
+    related: unique((info?.watch_next_feed ?? []).flatMap((n) => (/Shelf/.test(n?.type ?? '') ? [...(n.items ?? n.contents ?? [])] : [n])).map(toVideo)),
   };
 }
 
@@ -1646,12 +1647,55 @@ export async function startDeviceLogin() {
 
 // ------------------------------------------------------------------ Kanäle und Abos
 
-/** Kopf und Videos eines Kanals (anonym – klappt auch, wenn die Player-Anfragen gesperrt sind). */
-export async function channel(id) {
+// Reiter der Kanalseite und ihre Sortierung (Neueste ist jeweils der Standard)
+export const CHANNEL_TABS = ['videos', 'shorts', 'live', 'playlists'];
+export const CHANNEL_SORTS = ['newest', 'popular', 'oldest'];
+const SORT_NAMES = { newest: /neueste|latest|newest/i, popular: /beliebt|popular/i, oldest: /älteste|oldest/i };
+
+/** Sortier-Chip eines Reiters: nach dem Namen (de/en), sonst nach der Position (Neueste, Beliebt, Älteste). */
+export function sortChip(filters, sort) {
+  if (!Array.isArray(filters) || !filters.length || !SORT_NAMES[sort]) return null;
+  return filters.find((f) => SORT_NAMES[sort].test(f)) ?? filters[CHANNEL_SORTS.indexOf(sort)] ?? null;
+}
+
+/** Reiter, die der Kanal hat (in der Reihenfolge von youtube.com). */
+export function channelTabs(ch) {
+  return [ch?.has_videos && 'videos', ch?.has_shorts && 'shorts', ch?.has_live_streams && 'live', ch?.has_playlists && 'playlists'].filter(Boolean);
+}
+
+// Kanalseite merken: Reiter und Sortierung wechseln ohne den Kopf neu zu laden
+const channelPages = new Map(); // id → { at, ch }
+const CHANNEL_TTL_MS = 10 * 60 * 1000;
+
+async function channelPage(yt, id) {
+  const hit = channelPages.get(id);
+  if (hit && Date.now() - hit.at < CHANNEL_TTL_MS) return hit.ch;
+  const ch = await yt.getChannel(id);
+  channelPages.set(id, { at: Date.now(), ch });
+  for (const key of channelPages.keys()) if (channelPages.size > 10) channelPages.delete(key);
+  return ch;
+}
+
+async function channelTab(ch, tab, sort) {
+  const open = { videos: () => ch.getVideos(), shorts: () => ch.getShorts(), live: () => ch.getLiveStreams(), playlists: () => ch.getPlaylists() };
+  let list = await open[tab]();
+  // Playlists haben nur "Zuletzt hinzugefügt" – Sortieren gibt es für Videos, Shorts und Live
+  if (tab !== 'playlists' && sort !== 'newest') {
+    const chip = sortChip(list.filters, sort);
+    if (chip) list = await list.applyFilter(chip);
+  }
+  return list;
+}
+
+/**
+ * Kopf und ein Reiter eines Kanals (anonym – klappt auch, wenn die Player-Anfragen gesperrt sind).
+ * [tab]: videos | shorts | live | playlists (ohne: der erste, den der Kanal hat); [sort]: newest | popular | oldest.
+ */
+export async function channel(id, tab = null, sort = 'newest') {
   if (!CHANNEL_ID.test(id)) throw new Error('Ungültige Kanal-ID');
   return guarded(async () => {
     const yt = await client();
-    const ch = await yt.getChannel(id);
+    const ch = await channelPage(yt, id);
     const head = ch.header?.content ?? ch.header; // PageHeaderView (neu) oder ältere Kopf-Varianten
     const name = ch.metadata?.title || text(head?.title) || text(ch.header?.author?.name) || '';
     const parts = (head?.metadata?.metadata_rows ?? []).flatMap((r) => (r.metadata_parts ?? []).map((p) => text(p.text))).filter(Boolean);
@@ -1660,9 +1704,12 @@ export async function channel(id) {
     const videosText = parts.find((p) => /video/i.test(p)) || '';
     const avatar = bestThumb(head?.image?.avatar?.image ?? head?.image?.image ?? ch.metadata?.avatar ?? ch.metadata?.thumbnail ?? ch.header?.author?.thumbnails);
     const banner = fittingThumb(head?.banner?.image ?? ch.header?.banner, 1060);
+    const tabs = channelTabs(ch);
+    const current = tabs.includes(tab) ? tab : (tabs[0] ?? null);
+    const s = CHANNEL_SORTS.includes(sort) && current !== 'playlists' ? sort : 'newest';
     let list = { items: [], next: null };
-    if (ch.has_videos) list = storeChannelVideos(await ch.getVideos(), { id, name });
-    return { id, name, handle, subscribersText, videosText, avatar, banner, description: String(ch.metadata?.description ?? '').slice(0, 400), ...list };
+    if (current) list = storeChannelList(await channelTab(ch, current, s), { id, name }, current);
+    return { id, name, handle, subscribersText, videosText, avatar, banner, description: String(ch.metadata?.description ?? '').slice(0, 400), tabs, tab: current, sort: s, ...list };
   });
 }
 
@@ -1673,27 +1720,36 @@ function fittingThumb(list, width) {
   return pick ? (pick.url.startsWith('//') ? 'https:' + pick.url : pick.url) : null;
 }
 
-/** Weitere Videos eines Kanals. */
+/** Weitere Einträge des Kanal-Reiters. */
 export async function channelMore(token) {
   const prev = continuations.get(token);
   if (!prev) return { items: [], next: null };
   continuations.delete(token);
-  return guarded(async () => storeChannelVideos(await prev.list.getContinuation(), prev.channel));
+  return guarded(async () => storeChannelList(await prev.list.getContinuation(), prev.channel, prev.tab));
 }
 
 const continuations = new Map();
 let continuationCounter = 0;
 
-function storeChannelVideos(list, channelInfo) {
+export function storeChannelList(list, channelInfo, tab = 'videos') {
   let next = null;
   if (list.has_continuation) {
     next = 'c' + ++continuationCounter;
-    continuations.set(next, { list, channel: channelInfo });
+    continuations.set(next, { list, channel: channelInfo, tab });
     for (const key of continuations.keys()) if (continuations.size > 20) continuations.delete(key);
   }
-  // Auf der Kanalseite fehlt der Kanalname an den Videos – er ist ja klar
-  const items = unique((list.videos ?? []).map(toVideo)).map((v) => ({ ...v, kind: 'video', channelId: v.channelId ?? channelInfo.id, channelName: channelInfo.name || v.channelName }));
-  return { items, next };
+  // Auf der Kanalseite fehlt der Kanalname an den Einträgen – er ist ja klar
+  const own = (x) => ({ ...x, channelId: x.channelId ?? channelInfo.id, channelName: channelInfo.name || x.channelName });
+  if (tab === 'playlists') {
+    const seen = new Set();
+    const items = (list.playlists ?? []).map(toPlaylist).filter((p) => p && !seen.has(p.id) && seen.add(p.id)).map(own);
+    return { items, next };
+  }
+  let videos = unique((list.videos ?? []).map(toVideo));
+  // Im Shorts-Reiter ist alles ein Short, in "Videos" und "Live" keins (Kacheln sagen es nicht immer selbst)
+  if (tab === 'shorts') videos = videos.map((v) => ({ ...v, isShort: true }));
+  else videos = videos.filter((v) => !v.isShort);
+  return { items: videos.map((v) => own({ ...v, kind: 'video' })), next };
 }
 
 /** Mit Google-Konto bei YouTube abonnieren bzw. das Abo beenden (Web-Client, sonst wie der Fernseher). */
@@ -1844,13 +1900,13 @@ export function _setRssOff(until) {
   accountFeedCache = { at: 0, videos: null };
 }
 
-/** Neueste Videos aller Abos (ohne Shorts), neueste zuerst. */
-export async function subscriptionFeed(channels, limit = 48) {
+/** Neueste Videos aller Abos (ohne Shorts – mit [shorts] nur die Shorts), neueste zuerst. */
+export async function subscriptionFeed(channels, limit = 48, { shorts = false } = {}) {
   // Früher nur die ersten 100 Abos – von allen weiteren Kanälen kam nie ein neues Video
   const list = (channels ?? []).filter((c) => CHANNEL_ID.test(c?.id ?? '')).slice(0, 500);
   const finish = (videos) =>
     unique(videos)
-      .filter((v) => !v.isShort)
+      .filter((v) => Boolean(v.isShort) === shorts)
       .sort((a, b) => b.publishedAt - a.publishedAt)
       .slice(0, limit);
   // RSS gerade abgeschaltet und im Fenster bei Google angemeldet: der Abo-Feed von YouTube selbst

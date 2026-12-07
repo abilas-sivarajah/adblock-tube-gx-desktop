@@ -420,7 +420,7 @@ function showSuggestions(entries) {
 
 // Suchfilter wie auf youtube.com (der erste Wert ist jeweils "egal")
 const SEARCH_FILTER_OPTIONS = {
-  type: [['all', 'Alles'], ['video', 'Videos'], ['channel', 'Kanäle'], ['playlist', 'Playlists']],
+  type: [['all', 'Alles'], ['video', 'Videos'], ['shorts', 'Shorts'], ['channel', 'Kanäle'], ['playlist', 'Playlists']],
   upload_date: [['all', 'Jederzeit'], ['today', 'Heute'], ['week', 'Diese Woche'], ['month', 'Diesen Monat'], ['year', 'Dieses Jahr']],
   duration: [['all', 'Jede Länge'], ['under_three_mins', 'Unter 3 Minuten'], ['three_to_twenty_mins', '3–20 Minuten'], ['over_twenty_mins', 'Über 20 Minuten']],
   prioritize: [['relevance', 'Nach Relevanz'], ['popularity', 'Nach Beliebtheit']],
@@ -433,6 +433,7 @@ function renderSearchFilters() {
   const f = state.searchFilters;
   const chips = el('div', 'tw-chips search-type');
   for (const [value, label] of SEARCH_FILTER_OPTIONS.type) {
+    if (value === 'shorts' && !showShorts() && f.type !== 'shorts') continue;
     const b = el('button', 'tw-chip' + (f.type === value ? ' active' : ''), label);
     b.addEventListener('click', () => setSearchFilter('type', value));
     chips.append(b);
@@ -516,11 +517,38 @@ async function loadMoreSearch() {
 
 function appendResults(items) {
   const grid = $('searchGrid');
+  // Typ "Shorts": alles als hohe Kacheln im Raster
+  if (state.searchFilters.type === 'shorts') {
+    grid.classList.add('shorts-grid');
+    grid.append(...items.filter((i) => i.kind === 'video').map((v) => videoCard({ ...v, isShort: true })));
+    return;
+  }
+  grid.classList.remove('shorts-grid');
+  // Shorts einer Seite als eine Reihe dort, wo der erste stand (wie auf youtube.com) – oder gar nicht
+  const shorts = showShorts() ? items.filter((i) => i.kind === 'video' && i.isShort) : [];
+  let shelfDone = false;
   for (const item of items) {
     if (item.kind === 'channel') grid.append(channelCard(item));
     else if (item.kind === 'playlist') grid.append(playlistCard(item));
     else if (item.kind === 'video' && !item.isShort) grid.append(videoCard(item));
+    else if (item.kind === 'video' && shorts.length && !shelfDone) {
+      shelfDone = true;
+      grid.append(shortsShelf(shorts));
+    }
   }
+}
+
+const showShorts = () => state.settings?.showShorts !== false;
+
+/** Eine Reihe Shorts (Suche): über die ganze Breite, seitlich scrollbar. */
+function shortsShelf(list) {
+  const shelf = el('div', 'shorts-shelf');
+  const head = el('div', 'shelf-head');
+  head.append(el('h2', null, 'Shorts'));
+  const row = el('div', 'row-scroll shorts-row');
+  row.append(...list.map((v) => videoCard(v)));
+  shelf.append(head, row);
+  return shelf;
 }
 
 function cleanError(err) {
@@ -569,8 +597,9 @@ function renderPlatform() {
 
 async function renderHome() {
   renderHero();
-  renderSubsShelf();
   const lib = await gx.library();
+  // Erst die Abos (lädt die Feeds), dann ihre Shorts – die kommen dann aus dem Zwischenspeicher
+  renderSubsShelf().then(() => renderShortsShelf(lib.shorts ?? []));
   lib.history = lib.history.filter((h) => !isTwitch(h.video));
   const cont = lib.history.filter((h) => h.durationMs > 0 && h.positionMs > 5000 && h.positionMs < h.durationMs - 15000).slice(0, 20);
   $('shelfContinue').hidden = cont.length === 0;
@@ -615,31 +644,87 @@ async function renderExplore() {
 const isSubscribed = (id) => state.subs.some((s) => s.id === id);
 let channelSeq = 0;
 
-/** Kanalseite öffnen (Kopf mit Abonnieren, darunter die Videos). */
+const CHANNEL_TAB_LABELS = { videos: 'Videos', shorts: 'Shorts', live: 'Live', playlists: 'Playlists' };
+const CHANNEL_SORT_LABELS = [['newest', 'Neueste'], ['popular', 'Beliebt'], ['oldest', 'Älteste']];
+const CHANNEL_EMPTY = { videos: 'Keine Videos', shorts: 'Keine Shorts', live: 'Keine Livestreams', playlists: 'Keine Playlists' };
+
+/** Kanalseite öffnen (Kopf mit Abonnieren, Reiter Videos/Shorts/Live/Playlists, darunter die Einträge). */
 async function openChannel(id, name = '') {
   if (!id) return;
   closeMenu();
   if (state.view !== 'channel') state.prevView = state.view;
   showView('channel');
-  const seq = ++channelSeq;
-  state.channel = { id, data: { id, name }, next: null, loading: true };
+  state.channel = { id, data: { id, name }, tab: null, sort: 'newest', next: null, loading: true };
   renderChannelHead();
+  await loadChannel(null, 'newest', true);
+}
+
+/** Reiter bzw. Sortierung laden ([withHead]: auch den Kopf neu zeichnen – beim Öffnen). */
+async function loadChannel(tab, sort, withHead = false) {
+  const c = state.channel;
+  if (!c) return;
+  const seq = ++channelSeq;
+  c.tab = tab;
+  c.sort = sort;
+  c.next = null;
+  c.loading = true;
+  renderChannelTabs();
   $('channelGrid').replaceChildren();
   $('channelStatus').textContent = 'Lädt …';
-  $('view-channel').scrollTop = 0;
+  if (withHead) $('view-channel').scrollTop = 0;
   try {
-    const data = await gx.channel(id);
+    const data = await gx.channel(c.id, tab, sort);
     if (seq !== channelSeq) return;
-    state.channel.data = data;
-    state.channel.next = data.next;
-    renderChannelHead();
-    $('channelGrid').append(...data.items.filter((v) => !v.isShort).map((v) => videoCard(v)));
-    $('channelStatus').textContent = data.items.length ? '' : 'Keine Videos';
+    c.data = data;
+    c.tab = data.tab;
+    c.sort = data.sort;
+    c.next = data.next;
+    if (withHead) renderChannelHead();
+    renderChannelTabs();
+    appendChannelItems(data.items);
+    $('channelStatus').textContent = data.items.length ? '' : CHANNEL_EMPTY[data.tab] || 'Keine Videos';
   } catch (err) {
     if (seq === channelSeq) $('channelStatus').textContent = 'Kanal konnte nicht geladen werden: ' + cleanError(err);
   } finally {
-    if (seq === channelSeq) state.channel.loading = false;
+    if (seq === channelSeq) c.loading = false;
   }
+}
+
+function appendChannelItems(items) {
+  const tab = state.channel?.tab;
+  const grid = $('channelGrid');
+  grid.classList.toggle('shorts-grid', tab === 'shorts');
+  if (tab === 'playlists') grid.append(...items.map((p) => playlistCard(p)));
+  else grid.append(...items.map((v) => videoCard(v)));
+}
+
+/** Reiter (nur die, die der Kanal hat – Shorts nicht, wenn abgeschaltet) und Sortierung. */
+function renderChannelTabs() {
+  const c = state.channel;
+  const box = $('channelTabs');
+  const tabs = (c?.data?.tabs ?? []).filter((t) => t !== 'shorts' || showShorts() || c.tab === 'shorts');
+  box.hidden = tabs.length < 2 && !(c?.tab && c.tab !== 'playlists');
+  if (box.hidden) return box.replaceChildren();
+  const bar = el('div', 'channel-tab-bar');
+  bar.setAttribute('role', 'tablist');
+  for (const t of tabs) {
+    const b = el('button', 'channel-tab' + (c.tab === t ? ' active' : ''), CHANNEL_TAB_LABELS[t] || t);
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-selected', String(c.tab === t));
+    b.addEventListener('click', () => c.tab !== t && loadChannel(t, 'newest'));
+    bar.append(b);
+  }
+  const parts = [bar];
+  if (c.tab && c.tab !== 'playlists') {
+    const sorts = el('div', 'tw-chips channel-sort');
+    for (const [value, label] of CHANNEL_SORT_LABELS) {
+      const b = el('button', 'tw-chip' + (c.sort === value ? ' active' : ''), label);
+      b.addEventListener('click', () => c.sort !== value && loadChannel(c.tab, value));
+      sorts.append(b);
+    }
+    parts.push(sorts);
+  }
+  box.replaceChildren(...parts);
 }
 
 async function loadMoreChannel() {
@@ -650,7 +735,7 @@ async function loadMoreChannel() {
   try {
     const res = await gx.channelMore(c.next);
     if (seq !== channelSeq) return;
-    $('channelGrid').append(...res.items.filter((v) => !v.isShort).map((v) => videoCard(v)));
+    appendChannelItems(res.items);
     c.next = res.next;
   } catch {
     c.next = null;
@@ -760,6 +845,31 @@ async function renderSubsShelf() {
   }
 }
 
+let shortsFeedAt = 0;
+let shortsFeedFor = '';
+let subsShorts = [];
+
+/** Startseite: Shorts – neue von den Abos, dazu welche, die bei ähnlichen Videos auftauchten. */
+async function renderShortsShelf(recommended) {
+  const shelf = $('shelfShorts');
+  if (!showShorts()) {
+    shelf.hidden = true;
+    return;
+  }
+  const subsKey = state.subs.map((s) => s.id).sort().join(',');
+  if (state.subs.length && (Date.now() - shortsFeedAt > 5 * 60 * 1000 || subsKey !== shortsFeedFor)) {
+    subsShorts = await gx.subscriptionShorts().catch(() => subsShorts);
+    shortsFeedAt = Date.now();
+    shortsFeedFor = subsKey;
+  }
+  if (state.view !== 'home' || !showShorts()) return;
+  const seen = new Set();
+  const list = [...(state.subs.length ? subsShorts : []), ...recommended].filter((v) => v?.id && !seen.has(v.id) && seen.add(v.id)).slice(0, 24);
+  shelf.hidden = list.length === 0;
+  $('shortsHint').textContent = subsShorts.length && state.subs.length ? 'Neu von deinen Abos und ähnlich zu dem, was du geschaut hast' : 'Ähnlich zu dem, was du geschaut hast';
+  $('shortsRow').replaceChildren(...list.map((v) => videoCard({ ...v, isShort: true })));
+}
+
 function renderHero() {
   const hero = $('castHero');
   const info = state.info;
@@ -831,7 +941,7 @@ function renderCastPopover() {
 // ------------------------------------------------------------------ Karten
 
 function videoCard(v, { progress = null, historyId = null, queue = null } = {}) {
-  const card = el('div', 'card');
+  const card = el('div', v.isShort ? 'card short' : 'card');
   const thumb = el('div', 'thumb');
   const img = el('img');
   img.loading = 'lazy';
@@ -876,7 +986,7 @@ function videoCard(v, { progress = null, historyId = null, queue = null } = {}) 
     const items = [
       { icon: 'playNext', label: 'Als Nächstes abspielen', run: () => gx.add(toRef(v), true) },
       { icon: 'addQueue', label: 'Zur Warteschlange hinzufügen', run: () => gx.add(toRef(v), false) },
-      { icon: 'open', label: 'Auf youtube.com öffnen', run: () => gx.openExternal(`https://www.youtube.com/watch?v=${v.id}`) },
+      { icon: 'open', label: 'Auf youtube.com öffnen', run: () => gx.openExternal(v.isShort ? `https://www.youtube.com/shorts/${v.id}` : `https://www.youtube.com/watch?v=${v.id}`) },
     ];
     if (v.channelId) items.splice(2, 0, { icon: 'account', label: `Zum Kanal${v.channelName ? ` „${v.channelName}“` : ''}`, run: () => openChannel(v.channelId, v.channelName) });
     if (historyId) items.push({ icon: 'delete', label: 'Aus dem Verlauf entfernen', run: async () => { await gx.removeHistory(historyId); renderHome(); } });
@@ -2142,6 +2252,7 @@ async function renderSettings() {
     f.append(cats);
     f.append(el('p', 'set-note', 'Dazu zeigt GX Tube das Highlight eines Videos (★ auf der Zeitleiste), schaltet als „stumm“ markierte Abschnitte stumm und nimmt Kapitel aus SponsorBlock, wenn YouTube keine hat.'));
   }
+  f.append(toggleRow('Shorts anzeigen', 'Eine Shorts-Reihe auf der Startseite, in der Suche und als Reiter im Kanal', 'showShorts'));
   f.append(toggleRow('Untertitel automatisch', 'Untertitel gleich einschalten, wenn es welche gibt – sonst über „CC“ im Player oder die Taste „u“', 'captions'));
   if (s.captions) {
     const capRow = el('div', 'set-row');

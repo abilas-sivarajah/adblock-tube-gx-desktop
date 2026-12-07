@@ -55,11 +55,18 @@ test('Verlauf und Weiterschauen', () => {
   assert.equal(again.history.length, 1);
 });
 
-test('Empfehlungen ohne Gesehenes und ohne Shorts', () => {
-  const s = new Store(tmp());
+test('Empfehlungen ohne Gesehenes, Shorts getrennt (für die Shorts-Reihe)', () => {
+  const dir = tmp();
+  const s = new Store(dir);
   s.recordWatch(video('seen_______'));
   s.addRecommendations([video('seen_______'), { ...video('short______'), isShort: true }, video('new________')]);
   assert.deepEqual(s.recommendations.map((v) => v.id), ['new________']);
+  assert.deepEqual(s.shortRecommendations.map((v) => v.id), ['short______']);
+  // Neue zuerst, nichts doppelt; bleibt gespeichert
+  s.addRecommendations([{ ...video('short2_____'), isShort: true }, { ...video('short______'), isShort: true }]);
+  assert.deepEqual(s.shortRecommendations.map((v) => v.id), ['short2_____', 'short______']);
+  s.saveLibraryNow();
+  assert.deepEqual(new Store(dir).shortRecommendations.map((v) => v.id), ['short2_____', 'short______']);
 });
 
 test('Abos: abonnieren, beenden, aus dem Konto dazunehmen, bleiben gespeichert', () => {

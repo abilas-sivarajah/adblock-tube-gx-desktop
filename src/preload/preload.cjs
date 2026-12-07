@@ -32,7 +32,7 @@ contextBridge.exposeInMainWorld('gx', {
   report: (state) => ipcRenderer.send('player:report', state),
   ended: (token) => ipcRenderer.send('player:ended', token),
   failed: (info) => ipcRenderer.send('player:failed', info),
-  channel: (id) => ipcRenderer.invoke('yt:channel', id),
+  channel: (id, tab, sort) => ipcRenderer.invoke('yt:channel', id, tab, sort),
   channelMore: (token) => ipcRenderer.invoke('yt:channelMore', token),
   playlist: (id) => ipcRenderer.invoke('yt:playlist', id),
   playlistMore: (token) => ipcRenderer.invoke('yt:playlistMore', token),
@@ -46,6 +46,7 @@ contextBridge.exposeInMainWorld('gx', {
   subscriptions: () => ipcRenderer.invoke('subs:list'),
   setSubscribed: (channel, on) => ipcRenderer.invoke('subs:set', channel, on),
   subscriptionFeed: () => ipcRenderer.invoke('subs:feed'),
+  subscriptionShorts: () => ipcRenderer.invoke('subs:shorts'),
   mintPoToken: (binding) => ipcRenderer.invoke('potoken:mint', binding),
   sabrReload: (id, client, reloadContext) => ipcRenderer.invoke('yt:sabrReload', id, client, reloadContext),
 

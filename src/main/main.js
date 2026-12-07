@@ -414,7 +414,7 @@ async function loadVideo({ video, startMs, exclude = [], fallback = false, notes
       .then((d) => {
         if (token !== loadToken) return;
         session.setRelated(video.id, d.related);
-        store.addRecommendations(d.related.slice(0, 12));
+        store.addRecommendations(d.related);
         const enriched = { ...video, title: d.title || video.title, channelName: d.channelName || video.channelName, channelId: d.channelId || video.channelId || null, durationSec: d.durationSec > 0 ? d.durationSec : video.durationSec, isLive: d.isLive };
         updateCurrentVideo(enriched);
         current.details = { ...d, related: d.related.slice(0, 20) };
@@ -1101,7 +1101,7 @@ function setupIpc() {
     broadcastState();
     return s;
   });
-  ipcMain.handle('library:get', () => ({ history: store.history.slice(0, 60), recommendations: store.recommendations.slice(0, 60), searchHistory: store.searchHistory, twitchSearchHistory: store.twitchSearchHistory }));
+  ipcMain.handle('library:get', () => ({ history: store.history.slice(0, 60), recommendations: store.recommendations.slice(0, 60), shorts: store.shortRecommendations.slice(0, 30), searchHistory: store.searchHistory, twitchSearchHistory: store.twitchSearchHistory }));
   ipcMain.handle('library:removeHistory', (_e, id) => {
     store.removeHistory(typeof id === 'string' ? id : null);
     return true;
@@ -1217,7 +1217,7 @@ function setupIpc() {
   });
   ipcMain.handle('window:isFullscreen', () => Boolean(win?.isFullScreen()));
   ipcMain.on('clients:kick', (_e, id) => server?.kick(Number(id)));
-  ipcMain.handle('yt:channel', (_e, id) => YT.channel(String(id)));
+  ipcMain.handle('yt:channel', (_e, id, tab, sort) => YT.channel(String(id), tab == null ? null : String(tab), String(sort ?? 'newest')));
   ipcMain.handle('yt:playlist', (_e, id) => YT.playlist(String(id)));
   ipcMain.handle('yt:playlistMore', (_e, token) => YT.playlistMore(String(token)));
   ipcMain.handle('yt:comments', (_e, id, sort) => YT.comments(String(id), sort === 'NEWEST_FIRST' ? 'NEWEST_FIRST' : 'TOP_COMMENTS'));
@@ -1234,6 +1234,7 @@ function setupIpc() {
   ipcMain.handle('subs:list', () => store.subscriptions);
   ipcMain.handle('subs:set', (_e, channel, on) => setSubscribed(channel, on === true));
   ipcMain.handle('subs:feed', () => YT.subscriptionFeed(store.subscriptions));
+  ipcMain.handle('subs:shorts', () => YT.subscriptionFeed(store.subscriptions, 30, { shorts: true }));
   ipcMain.handle('potoken:mint', (_e, binding) => YT.mintPoToken(String(binding)));
   ipcMain.handle('yt:sabrReload', (_e, id, client, reloadContext) =>
     YT.sabrReload(String(id), String(client), reloadContext && typeof reloadContext === 'object' ? reloadContext : null),

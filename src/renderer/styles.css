@@ -619,6 +619,19 @@ body.tw-side-collapsed .tw-side-head.fav { justify-content: center; }
 .search-filters .tw-chip.feature.active { background: var(--chip); border-color: var(--text-2); color: var(--text); }
 .search-filters .tw-chip.feature.active::before { content: '✓ '; }
 
+/* Shorts: hohe Kacheln (Vorschaubild mittig zugeschnitten), Reihen über die ganze Breite */
+.card.short .thumb { aspect-ratio: 9 / 16; }
+.card.short .card-title { font-size: 15px; line-height: 20px; max-height: 40px; }
+.row-scroll.shorts-row { grid-auto-columns: 200px; }
+.grid.shorts-grid { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 24px 12px; }
+.shorts-shelf { grid-column: 1 / -1; min-width: 0; }
+.channel-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin: -12px 0 24px; border-bottom: 1px solid var(--chip); }
+.channel-tab-bar { display: flex; gap: 8px; }
+.channel-tab { padding: 10px 12px; border-bottom: 2px solid transparent; color: var(--text-2); font-size: 15px; font-weight: 600; }
+.channel-tab:hover { color: var(--text); }
+.channel-tab.active { color: var(--text); border-bottom-color: var(--text); }
+.channel-tabs .channel-sort { margin: 0 0 6px auto; }
+.channel-tabs .tw-chip.active { background: var(--text); color: #0f0f0f; }
 .card.playlist .thumb::after { content: ''; position: absolute; left: 6%; right: 6%; top: -6px; height: 6px; border-radius: 6px 6px 0 0; background: #444; }
 .card.playlist .thumb { overflow: visible; margin-top: 6px; }
 .card.playlist .thumb img { border-radius: var(--radius); }

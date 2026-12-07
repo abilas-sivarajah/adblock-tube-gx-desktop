@@ -16,6 +16,7 @@ export const DEFAULT_SETTINGS = {
   captionLang: 'de',
   dearrow: false, // DeArrow: Titel und Vorschaubilder ohne Clickbait (Community)
   returnDislike: false, // Return YouTube Dislike: Dislike-Zahl im Info-Bereich
+  showShorts: true, // Shorts-Reihen auf der Startseite, in der Suche und im Kanal
   volume: 100,
   speed: 1,
   fullscreenOnCast: false,
@@ -46,6 +47,7 @@ const MAX_TEXT = { twitchProxyUrl: 500 };
 
 const MAX_HISTORY = 500;
 const MAX_RECOMMENDATIONS = 200;
+const MAX_SHORT_RECOMMENDATIONS = 60;
 
 function readJson(file, fallback) {
   let text;
@@ -88,6 +90,7 @@ export class Store {
     const lib = readJson(this.libraryFile, {});
     this.history = Array.isArray(lib.history) ? lib.history : [];
     this.recommendations = Array.isArray(lib.recommendations) ? lib.recommendations : [];
+    this.shortRecommendations = Array.isArray(lib.shortRecommendations) ? lib.shortRecommendations : [];
     this.searchHistory = Array.isArray(lib.searchHistory) ? lib.searchHistory : [];
     // Twitch hat einen eigenen Suchverlauf
     this.twitchSearchHistory = Array.isArray(lib.twitchSearchHistory) ? lib.twitchSearchHistory : [];
@@ -148,7 +151,7 @@ export class Store {
   saveLibraryNow() {
     clearTimeout(this.libraryTimer);
     try {
-      writeJson(this.libraryFile, { history: this.history, recommendations: this.recommendations, searchHistory: this.searchHistory, twitchSearchHistory: this.twitchSearchHistory, subscriptions: this.subscriptions, twitchFollows: this.twitchFollows, twitchFavorites: this.twitchFavorites });
+      writeJson(this.libraryFile, { history: this.history, recommendations: this.recommendations, shortRecommendations: this.shortRecommendations, searchHistory: this.searchHistory, twitchSearchHistory: this.twitchSearchHistory, subscriptions: this.subscriptions, twitchFollows: this.twitchFollows, twitchFavorites: this.twitchFavorites });
     } catch (err) {
       // Läuft aus einem Timer: eine Ausnahme hier brächte Electrons Absturz-Dialog. Beim nächsten Mal klappt es
       console.warn('[speicher] Bibliothek nicht gespeichert', err?.message ?? err);
@@ -193,11 +196,16 @@ export class Store {
     this.saveLibrarySoon();
   }
 
+  /** Ähnliche Videos merken – Shorts getrennt (für die Shorts-Reihe der Startseite). */
   addRecommendations(list) {
     const watched = new Set(this.history.slice(0, 100).map((h) => h.video.id));
-    const fresh = (list ?? []).filter((v) => v && !v.isShort && !watched.has(v.id));
-    const ids = new Set(fresh.map((v) => v.id));
-    this.recommendations = [...fresh, ...this.recommendations.filter((v) => !ids.has(v.id))].slice(0, MAX_RECOMMENDATIONS);
+    const merge = (old, add, max) => {
+      const ids = new Set(add.map((v) => v.id));
+      return [...add, ...old.filter((v) => !ids.has(v.id))].slice(0, max);
+    };
+    const fresh = (list ?? []).filter((v) => v && !watched.has(v.id));
+    this.recommendations = merge(this.recommendations, fresh.filter((v) => !v.isShort).slice(0, 12), MAX_RECOMMENDATIONS);
+    this.shortRecommendations = merge(this.shortRecommendations, fresh.filter((v) => v.isShort).slice(0, 10), MAX_SHORT_RECOMMENDATIONS);
     this.saveLibrarySoon();
   }
 

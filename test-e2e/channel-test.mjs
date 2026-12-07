@@ -1,6 +1,6 @@
 // Kanäle und Abos durchspielen (braucht Internet):
-// Suche → Kanalseite → mehr Videos laden → abonnieren → Startseite "Neu von deinen Abos"
-// → Video abspielen → Kanalname im Player öffnet den Kanal → Abo beenden
+// Suche (Filter "Kanäle") → Kanalseite → mehr Videos laden → Reiter Shorts/Playlists und Sortierung → abonnieren
+// → Startseite "Neu von deinen Abos" und Shorts → Video abspielen → Kanalname im Player öffnet den Kanal → Abo beenden
 import { _electron as electron } from 'playwright-core';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -25,11 +25,10 @@ await win.waitForSelector('#castHero h1');
 await win.fill('#searchInput', 'Rick Astley');
 await win.press('#searchInput', 'Enter');
 await win.waitForSelector('#searchGrid .card', { timeout: 30_000 });
-if (await win.locator('#searchGrid .card.channel').count()) {
-  await win.locator('#searchGrid .card.channel .card-title').first().click();
-} else {
-  await win.locator('#searchGrid .card-channel').first().click();
-}
+// Ganz oben stehen oft Mixe und Re-Uploads – nur Kanäle suchen
+await win.locator('#searchFilters .tw-chip', { hasText: 'Kanäle' }).click();
+await win.waitForSelector('#searchGrid .card.channel', { timeout: 30_000 });
+await win.locator('#searchGrid .card.channel .card-title').first().click();
 await win.waitForSelector('#view-channel.active #channelGrid .card', { timeout: 30_000 });
 const name = await win.locator('#channelHead h1').textContent();
 const meta = await win.locator('#channelHead .channel-meta').textContent().catch(() => '');
@@ -49,6 +48,29 @@ await win.waitForFunction((n) => document.querySelectorAll('#channelGrid .card')
 console.log('[mehr]', await win.locator('#channelGrid .card').count(), 'Videos');
 await win.evaluate(() => (document.getElementById('view-channel').scrollTop = 0));
 
+// Reiter: Shorts (hohe Kacheln), Sortierung "Beliebt", Playlists (ohne Sortierung), zurück zu Videos
+const tabs = await win.locator('#channelTabs .channel-tab').allTextContents();
+console.log('[reiter]', tabs.join(' | '));
+assert.ok(tabs.includes('Videos'));
+const firstVideo = await win.locator('#channelGrid .card .card-title').first().textContent();
+await win.locator('#channelTabs .tw-chip', { hasText: 'Beliebt' }).click();
+await win.waitForFunction((t) => document.querySelector('#channelTabs .tw-chip.active')?.textContent === 'Beliebt' && document.querySelector('#channelGrid .card .card-title') && document.querySelector('#channelGrid .card .card-title').textContent !== t, firstVideo, { timeout: 30_000 });
+console.log('[beliebt]', await win.locator('#channelGrid .card .card-title').first().textContent());
+if (tabs.includes('Shorts')) {
+  await win.locator('#channelTabs .channel-tab', { hasText: 'Shorts' }).click();
+  await win.waitForSelector('#channelGrid.shorts-grid .card.short', { timeout: 30_000 });
+  console.log('[shorts]', await win.locator('#channelGrid .card.short').count());
+  await shot(win, 'channel-shorts.png');
+}
+if (tabs.includes('Playlists')) {
+  await win.locator('#channelTabs .channel-tab', { hasText: 'Playlists' }).click();
+  await win.waitForFunction(() => document.querySelector('#channelGrid .card.playlist') || /Keine/.test(document.getElementById('channelStatus').textContent), null, { timeout: 30_000 });
+  assert.equal(await win.locator('#channelTabs .channel-sort').count(), 0, 'Playlists ohne Sortierung');
+  console.log('[playlists]', await win.locator('#channelGrid .card.playlist').count());
+}
+await win.locator('#channelTabs .channel-tab', { hasText: 'Videos' }).click();
+await win.waitForSelector('#channelGrid:not(.shorts-grid) .card:not(.playlist)', { timeout: 30_000 });
+
 // Abonnieren
 const sub = win.locator('#channelHead .sub-btn');
 assert.equal(await sub.textContent(), 'Abonnieren');
@@ -61,6 +83,8 @@ await win.click('#btnHome');
 await win.waitForSelector('#shelfSubs:not([hidden]) #subsGrid .card', { timeout: 30_000 });
 await win.waitForFunction(() => [...document.querySelectorAll('#subsGrid img')].slice(0, 3).every((i) => i.complete && i.naturalWidth > 0), null, { timeout: 15_000 }).catch(() => {});
 console.log('[startseite]', await win.locator('#subChips .sub-chip').count(), 'Kanal,', await win.locator('#subsGrid .card').count(), 'neue Videos');
+await win.waitForFunction(() => !document.getElementById('shelfShorts').hidden, null, { timeout: 20_000 }).catch(() => {});
+console.log('[startseite] Shorts:', await win.locator('#shortsRow .card.short').count());
 await shot(win, 'home-subs.png');
 
 // Video abspielen → Kanalname im Player führt zum Kanal
