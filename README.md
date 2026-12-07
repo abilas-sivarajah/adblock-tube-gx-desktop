@@ -84,8 +84,10 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
 - **Clips abspielen:** direkt im Player als Datei, in der eingestellten höchsten Qualität (bis 1080p);
   „Ganzen Stream ansehen“ in den Infos (`I`) springt an die Stelle im VOD.
 - **VODs:** Beim Fahren über die Zeitleiste zeigt ein Vorschaubild, was an der Stelle läuft (wie bei YouTube).
-- **Während des Streams:** Titel, Kategorie und Zuschauer frischen sich jede Minute auf; der Info-Bereich (**i**)
-  zeigt, seit wann der Stream läuft, Kategorie, Tags und den Kanal mit Folgen und Stern.
+- **Während des Streams:** Titel, Kategorie und Zuschauer frischen sich jede Minute auf. Unter dem Stream stehen
+  wie auf twitch.tv Kategorie, Tags, Laufzeit, der Kanal mit Folgen und Stern und die **„Über“-Panels** des Kanals;
+  der **Kinomodus** (`T`) blendet die Kopfzeile aus.
+- **Live-Vorschau:** Das Titelbild der Startseite zeigt den Stream stumm als Vorschau (abschaltbar).
 - **Benachrichtigung, wenn ein Favorit live geht** (Kanäle mit Stern, abschaltbar unter Einstellungen → Twitch) –
   ein Klick spielt den Stream ab. Auf Wunsch auch für alle gefolgten Kanäle.
 - **Raids:** Startet der Streamer einen Raid, steht das im Chat, und beim Start geht es automatisch beim
@@ -99,10 +101,16 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   Twitch die Werbestücke noch minutenlang in der Playlist stehen lässt (nach Start-Werbung üblich).
   Beim Wechsel zwischen den Sitzungen bleiben die Zeitstempel durchgehend, so springt der Player auch bei
   einem Qualitätswechsel nicht zurück (früher wiederholten sich danach Stücke von ~2 s mehrmals hintereinander).
+- **Werbefreier Proxy (Notlösung):** Zeigt Twitch in *allen* eigenen Sitzungen Werbung, fragt GX Tube als letzte
+  Möglichkeit einen Playlist-Proxy in einem Land ohne Twitch-Werbung (Standard: luminous.dev, eigene Adressen
+  möglich). Über ihn laufen **nur die Playlists** – das Video, dein Konto, Cookies und Geräte-IDs nie; er sieht aber,
+  welchen Kanal du schaust. Einstellbar unter Einstellungen → Twitch: **Als Notlösung** (Standard), **Immer** oder **Aus**.
+- **Höhere Qualität (bis 1440p, HEVC/AV1):** Schalter unter Einstellungen → Twitch (standardmäßig aus). Streams mit
+  Enhanced Broadcasting kommen dann in besserer Qualität, wenn der PC HEVC oder AV1 abspielen kann.
 - **Alle Kanäle spielen:** Etwa jeder dritte große Kanal kommt bei Twitch inzwischen als fMP4 (Bild und Ton
   in einer Datei) statt als MPEG-TS. GX Tube spielt beide Formate – auch durch die Werbepausen hindurch.
 - **Chat** rechts neben Live-Streams, wie in der Twitch-App: startet ausgeblendet, mit **c**, dem
-  Chat-Knopf oder vom Handy ein-/ausblenden. Mitlesen geht ohne Konto, **schreiben** mit Twitch-Anmeldung.
+  Chat-Knopf oder vom Handy ein-/ausblenden; die Breite lässt sich mit der Maus verstellen. Mitlesen geht ohne Konto, **schreiben** mit Twitch-Anmeldung.
   Abzeichen als Bilder, Emotes von Twitch, 7TV, BTTV und FFZ mit **Emote-Auswahl** (Smiley-Knopf, mit Suche),
   **Antworten** auf Nachrichten, **@-Erwähnungen** mit Namensvorschlägen, `:kek` schlägt Emotes vor, **Tab**
   vervollständigt. **`/`-Befehle** mit Vorschlägen und Erklärung (`/me`, `/color`, `/w`, `/block` …, für
@@ -132,15 +140,17 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
 | **Automatisch finden** | Der PC meldet sich im WLAN; kein Code, kein Konto nötig |
 | **Keine Werbung** | Keine Videowerbung, keine Banner. Schneidet YouTube Werbung serverseitig in einen SABR-Stream, erkennt der Player sie an den Metadaten der Videostücke und springt darüber |
 | **SponsorBlock** | Gesponserte Abschnitte werden übersprungen (grün auf dem Fortschrittsbalken) – mit **„Rückgängig“** im Hinweis. Als „stumm“ markierte Abschnitte werden stumm geschaltet (gelb), das **Highlight** steht als ◆ auf der Zeitleiste und in den Infos, Hinweis „ganzes Video ist gesponsert“, Kapitel aus SponsorBlock, wenn YouTube keine hat. Kategorien einstellbar |
-| **Auch ohne Handy** | Suche mit Vorschlägen und **Filtern** (Videos, Kanäle, Playlists, Datum, Länge, Beliebtheit), **Playlists** (Alle abspielen / Zufällig), „Weiter ansehen“, Empfehlungen aus deinem Verlauf, **Entdecken** (Gaming-Trends, Live), Mini-Player beim Stöbern |
-| **Player** | Bis 4K, Qualität und Geschwindigkeit wählbar, Live-Streams, Autoplay, Vollbild, Medientasten der Tastatur. **Kapitel** (Striche auf der Zeitleiste, Name neben der Zeit), **Vorschaubilder** beim Überfahren der Zeitleiste, **Untertitel** (CC, auf Wunsch automatisch in deiner Sprache). Immer der **Originalton** – Synchronfassungen und KI-Übersetzungen von YouTube werden aussortiert |
-| **Infos & Kommentare** | Info-Leiste neben dem Video (`I`): Titel, Aufrufe, Datum, Likes, Kanal mit Abonnieren, Kapitel, Beschreibung mit klickbaren Links und Zeitstempeln, Kommentare (Top oder neueste, mit Antworten) |
+| **Auch ohne Handy** | Aufgebaut wie youtube.com: **Seitenleiste** (Startseite, Shorts, Abos, Verlauf, Playlists, abonnierte Kanäle – einklappbar), Zurück/Vorwärts wie im Browser (Maustasten, `Alt`+Pfeile). Suche mit Vorschlägen und **Filtern** (Videos, Kanäle, Playlists, Datum, Länge, Beliebtheit, dazu **Live, 4K, HD, HDR, Untertitel, Creative Commons**), **Playlists** und **Mixe** (Alle abspielen / Zufällig), „Weiter ansehen“, Verlauf nach Tagen, Empfehlungen aus deinem Verlauf, **Entdecken** (Gaming-Trends, Live), Vorschau beim Überfahren der Karten |
+| **Wiedergabeseite** | Wie auf youtube.com: Video oben, darunter Titel, Kanal mit Abonnieren, Daumen, Teilen, aufklappbare Beschreibung mit Kapiteln und Kommentare (laden beim Hinscrollen); rechts Warteschlange und Empfehlungen mit Filtern (Alle, Von <Kanal>, Ähnlich, Angesehen). **Kinomodus**, **Ambient Mode** (die Farben des Videos leuchten in den Hintergrund), verschiebbarer **Miniplayer** beim Stöbern, Bild im Bild. In schmalen Fenstern einspaltig |
+| **Shorts** | Eigene Seite, Shorts-Reihen auf der Startseite (neue Shorts deiner Abos und ähnliche) und in der Suche – abschaltbar unter Einstellungen („Shorts anzeigen“) |
+| **Player** | Bis 4K, Qualität mit Bildrate und HDR (z. B. 1080p60, 2160p HDR), Geschwindigkeit, Autoplay, Vollbild, Medientasten der Tastatur. **Zahnrad-Menü** wie auf youtube.com (Ambient Mode, Endlosschleife, Untertitel, Geschwindigkeit, Tonspur, Qualität mit HD-/4K-Abzeichen, „Statistiken für Interessierte“). **Kapitel** (Striche auf der Zeitleiste, Name neben der Zeit), **Vorschaubilder** beim Überfahren der Zeitleiste, **Untertitel** (CC, auf Wunsch automatisch in deiner Sprache). **Tonspur:** standardmäßig der Originalton, Synchronfassungen lassen sich wählen. **Livestreams:** bis zu einer Stunde zurückspulen, der Knopf **„● LIVE“** holt wieder auf |
+| **Infos & Kommentare** | Unter dem Video: Titel, Aufrufe, Datum, Likes, Kanal mit Abonnieren, Kapitel, Beschreibung mit klickbaren Links und Zeitstempeln, Kommentare (Top oder neueste, mit Antworten) |
 | **Community (optional)** | **DeArrow**: Titel und Vorschaubilder ohne Clickbait. **Return YouTube Dislike**: Dislike-Zahl in den Infos. Beide standardmäßig aus |
 | **Im Hintergrund** | Fenster schließen legt GX Tube in den Infobereich – das Handy findet den PC trotzdem. Optional mit dem Computer starten. |
 | **Updates** | Installierte Windows- und AppImage-Versionen aktualisieren sich selbst |
 | **Google-Konto** | Optional, falls YouTube ohne Anmeldung sperrt (siehe oben) |
-| **Kanäle & Abos** | Kanalname anklicken (an jedem Video und im Player) öffnet die Kanalseite. **Abonnieren** speichert den Kanal auf dem PC – mit Google angemeldet auch bei YouTube; auf der Startseite stehen dann die neuesten Videos deiner Abos |
-| **Twitch** | Live-Streams, VODs mit Chat-Wiedergabe, Clips, Kategorien, Chat mit Befehlen und Emote-Auswahl, Folgen, Anmeldung per Code – werbefrei (siehe oben) |
+| **Kanäle & Abos** | Kanalname anklicken (an jedem Video und im Player) öffnet die Kanalseite mit den Reitern **Videos, Shorts, Live, Playlists** (nur die vorhandenen) und Sortierung **Neueste / Beliebt / Älteste**. **Abonnieren** speichert den Kanal auf dem PC – mit Google angemeldet auch bei YouTube; auf der Startseite stehen dann die neuesten Videos deiner Abos |
+| **Twitch** | Live-Streams, VODs mit Chat-Wiedergabe, Clips, Kategorien, Chat mit Befehlen und Emote-Auswahl, Raids, Folgen, Anmeldung per Code – werbefrei, mit Proxy als Notlösung (siehe oben) |
 
 ### ⌨️ Tastatur (im Player)
 
@@ -152,13 +162,17 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
 | `↑` `↓` | Lautstärke |
 | `M` | Stumm |
 | `F` / Doppelklick | Vollbild |
+| `T` | Kinomodus |
+| `I` | Miniplayer |
 | `C` | Twitch-Chat bzw. Chat-Wiedergabe ein/aus (bei YouTube: Untertitel) |
 | `U` | Untertitel ein/aus |
-| `I` | Infos, Kapitel und Kommentare |
-| `Q` | Warteschlange |
+| `,` `.` | Einzelbild zurück / vor (pausiert) |
+| `<` `>` | Langsamer / schneller |
+| `Pos1` / `Ende` | Zum Anfang / zum Ende (bei Livestreams: aufholen) |
 | `Shift+N` / `Shift+P` | Nächstes / vorheriges Video |
 | `0`–`9` | An 0 %–90 % springen |
-| `Esc` | Vollbild verlassen / Mini-Player |
+| `Esc` | Menü schließen / Vollbild verlassen / Miniplayer |
+| `Alt+←` `Alt+→` | Zurück / vorwärts (auch Maustasten) |
 | `/` | Suchen |
 
 ## ⚠️ Grenzen
@@ -205,14 +219,14 @@ BLOCK_CLIENT=IOS npm run debug:play -- dQw4w9WgXcQ 60   # simuliert eine YouTube
 | SABR | Wie der YouTube-Webplayer: Stücke per POST im UMP-Format holen ([googlevideo](https://github.com/LuanRT/googlevideo), Shaka-Anbindung nach dessen Beispiel) – der Ausweg, wenn YouTube direkte Adressen nur noch für 360p herausgibt |
 | PO-Token | Wie im Browser: YouTubes BotGuard läuft in einem unsichtbaren Fenster ([BgUtils](https://github.com/LuanRT/BgUtils)), damit bekommt Mobile Web gültige „Proof of Origin“-Tokens |
 | Google-Konto | Per Code: OAuth-Geräteanmeldung von YouTube auf dem Fernseher (google.com/device), Tokens mit Electron `safeStorage` verschlüsselt, geladen wird über die TV-Clients. Im Fenster: eigenes Chromium-Profil (`persist:gx-google`), Anfragen mit Konto laufen über dieses Profil (erneuerte Cookies bleiben gespeichert), geladen über TV und Mobile Web (PO-Token an die DataSync-ID gebunden) |
-| Player | Shaka Player: Video- und Tonspur getrennt als DASH, Live-Streams als HLS |
+| Player | Shaka Player: Video- und Tonspur getrennt als DASH, Live-Streams als HLS. Die getrennte Tonspur von YouTube-Livestreams ist „packed audio“ (ID3 + AAC): `renderer/packed-audio.js` reicht sie Shaka als rohes AAC weiter, sonst läuft der Ton neben dem Bild |
 | Fernsteuerung | WebSocket (Port 8765) + UDP-Suche (Port 8766), siehe **[PROTOCOL.md](PROTOCOL.md)** |
 | Werbung im Video | SponsorBlock-API (Abfrage über Hash-Präfix, die Video-ID bleibt privat): Überspringen, Stummschalten, Highlight, „ganzes Video“, Kapitel |
 | Player-Skript | Die Entschlüsselung der Stream-Adressen (Code aus YouTubes Player-Skript) läuft in einem abgeschotteten `vm`-Kontext ohne Node-Zugriff, ohne `eval` und mit Zeitlimit |
 | Details | Nur die `/next`-Abfrage (Titel, Beschreibung, Kapitel, ähnliche Videos) – keine zusätzliche Player-Anfrage pro Video. Die Stream-Suche bricht ab, sobald ein anderes Video gewählt wird |
 | Abos | RSS-Feeds der Kanäle; fallen sie aus, höchstens 25 Kanalseiten pro Aktualisierung – mit Google angemeldet stattdessen der Abo-Feed des Kontos (eine Anfrage) |
 | Community | DeArrow (Titel über Hash-Präfix; Vorschaubilder vom DeArrow-Server) und Return YouTube Dislike – nur wenn eingeschaltet |
-| Twitch | GraphQL-Abfragen wie twitch.tv (ohne Konto mit der Kennung der Fernseher-App, dort verlangt Twitch beim Weiterblättern keine Integritätsprüfung), HLS über `usher.ttvnw.net`. Werbeblocker: `third_party/adblock-gx/twitch_worker.js` aus Adblock GX (Techniken nach [TTV-AB](https://github.com/GosuDRM/TTV-AB), MIT) hängt sich im Fenster vor Shaka in `fetch` ein und schreibt die Playlisten um. fMP4-Kanäle (Bild und Ton in einer Datei): `renderer/mp4-fix.js` holt in jedem Stück die Bildspur nach vorn – Shaka liest sonst den Zeitstempel der Tonspur mit der Zeitbasis der Bildspur, setzt die Stücke an falsche Stellen und das Bild friert ein. Chat über IRC-WebSocket. Anmeldung: OAuth-Geräteanmeldung (twitch.tv/activate) |
+| Twitch | GraphQL-Abfragen wie twitch.tv (ohne Konto mit der Kennung der Fernseher-App, dort verlangt Twitch beim Weiterblättern keine Integritätsprüfung), HLS über `usher.ttvnw.net`. Werbeblocker: `third_party/adblock-gx/twitch_worker.js` aus Adblock GX (Techniken nach [TTV-AB](https://github.com/GosuDRM/TTV-AB), MIT) hängt sich im Fenster vor Shaka in `fetch` ein und schreibt die Playlisten um. fMP4-Kanäle (Bild und Ton in einer Datei): `renderer/mp4-fix.js` holt in jedem Stück die Bildspur nach vorn – Shaka liest sonst den Zeitstempel der Tonspur mit der Zeitbasis der Bildspur, setzt die Stücke an falsche Stellen und das Bild friert ein. Chat über IRC-WebSocket, Raids über PubSub. Werbefreier Proxy nur als Notlösung: nur Playlists mit Twitch-Adressen, ohne Anmeldung, Cookies und Geräte-IDs, nur über `https`. Anmeldung: OAuth-Geräteanmeldung (twitch.tv/activate) |
 
 ```
 src/
@@ -226,13 +240,16 @@ src/
 │   ├── account.js           # optionale Google-Anmeldung
 │   ├── twitch.js            # Twitch-Abfragen, Wiedergabe-Adressen, Anmeldung per Code
 │   ├── twitch-account.js    # Twitch-Konto (Token verschlüsselt, Anmeldefenster)
+│   ├── twitch-extras.js     # Chat-Extras: Abzeichen, Profilkarten, Chat-Wiedergabe, /-Befehle (Helix)
+│   ├── twitch-raid.js       # Raids über PubSub (mitgehen wie auf twitch.tv)
 │   ├── sponsorblock.js      # Überspringen, Stummschalten, Highlight, Kapitel
 │   ├── community.js         # DeArrow, Return YouTube Dislike (optional)
 │   ├── store.js             # Einstellungen, Verlauf (JSON im Benutzerordner)
 │   └── updater.js           # automatische Updates (GitHub-Releases)
 ├── preload/preload.cjs      # sichere Brücke zum Fenster
 └── renderer/                # Fenster: Startseite, Suche, Player (sabr.js: SABR für Shaka), Einstellungen
-                             #   twitch-ui.js: Twitch-Seiten, twitch-chat.js: Chat, mp4-fix.js: Twitch als fMP4
+                             #   twitch-ui.js: Twitch-Seiten, twitch-chat.js: Chat, mp4-fix.js: Twitch als fMP4,
+                             #   packed-audio.js: Ton von YouTube-Livestreams, live-preview.js: stumme Live-Vorschau
 third_party/adblock-gx/      # Twitch-Werbeblocker aus Adblock GX (scripts/vendor.mjs baut daraus vendor/twitch-adblock.js)
 test/                        # Unit-Tests (node --test)
 test-e2e/smoke.mjs           # startet die echte App und steuert sie wie das Handy
