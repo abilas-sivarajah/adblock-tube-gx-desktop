@@ -93,18 +93,27 @@ async function boot() {
   $('volumeSlider').value = String(settings.volume);
   state.fullscreen = await gx.isFullscreen();
 
+  document.body.classList.toggle('fullscreen', state.fullscreen);
   bindTopbar();
   bindWatch();
   bindKeys();
+  bindNav();
+  bindGuide();
+  bindPages();
   bindEvents();
   bindChat();
   bindAdBlock();
   syncAdBlock(settings);
+  applyTheater();
+  applyChatWidth();
 
   renderCastButton();
   renderPlatform();
-  if (state.platform === 'twitch') showView('home');
+  if (state.platform === 'twitch') showView('home', { record: false });
   else renderHome();
+  // Verlauf der Ansichten beginnt mit der Startseite (Maustasten Zurück/Vorwärts)
+  nav.stack = [{ view: state.view }];
+  nav.index = 0;
   renderVolume();
   state.update = await gx.updateStatus();
   renderUpdate();
@@ -116,7 +125,6 @@ async function boot() {
     if (e.target === $('signInDialog')) closeSignInDialog();
   });
   $('btnUpdate').addEventListener('click', () => gx.installUpdate());
-  renderSpeedButton();
   renderFullscreenButton();
   $('autoplayToggle').checked = session.autoplay;
 
@@ -162,6 +170,8 @@ function bindEvents() {
     player.stop();
     stopChat();
     hideAdOverlay();
+    toggleStats(false);
+    document.body.classList.remove('tw-watching');
     setWatch('hidden');
     if (state.view === 'home') renderHome();
   });
@@ -185,13 +195,16 @@ function bindEvents() {
   gx.onSettings((s) => {
     state.settings = s;
     syncAdBlock(s);
+    renderGuide();
     if (state.view === 'settings') renderSettings();
   });
   gx.onToast(toast);
   gx.onTwitchRaid(onTwitchRaid);
   gx.onFullscreen((on) => {
     state.fullscreen = on;
+    document.body.classList.toggle('fullscreen', on);
     renderFullscreenButton();
+    updateAmbient();
   });
   gx.onShowWatch(() => setWatch('full'));
   gx.onUpdateStatus((u) => {
@@ -206,11 +219,14 @@ function bindEvents() {
   gx.onSubs((list) => {
     state.subs = list;
     renderSubButtons();
+    renderGuide();
     if (state.view === 'home') renderSubsShelf();
+    if (state.view === 'subs') renderSubsPage();
   });
 }
 
 function onLoading({ token, video: v }) {
+  const changed = state.video?.id !== v.id;
   state.token = token;
   state.video = v;
   state.details = null;
@@ -227,7 +243,18 @@ function onLoading({ token, video: v }) {
   state.votes = null;
   state.captionTracks = [];
   player.prepare(token);
+  // Twitch: Seite wie twitch.tv (Chat rechts, Seitenleiste bleibt) – YouTube: zwei Spalten
+  document.body.classList.toggle('tw-watching', isTwitch(v));
+  $('view-watch').classList.toggle('tw', isTwitch(v));
+  relatedFilter = 'all';
+  twAbout = null;
+  resetAmbient();
+  if (changed) {
+    $('watchScroll').scrollTop = 0;
+    descOpen = false;
+  }
   if (state.watch === 'hidden') setWatch('full');
+  else renderMiniInfo();
   $('coverImg').src = v.thumbnail || (isTwitch(v) ? '' : `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`);
   hideAdOverlay();
   renderTwitchControls();
@@ -255,7 +282,11 @@ function onSource({ token, stream, startMs, maxQuality }) {
     syncAdBlock(state.settings);
   }
   state.captionTracks = stream?.kind === 'twitch' || stream?.isLive ? [] : (stream?.captions ?? []).map((t, i) => ({ ...t, key: `${t.lang}:${t.auto ? 'auto' : 'manuell'}:${i}` }));
-  player.load({ token, stream, startMs, maxQuality }).then(() => autoCaptions(token));
+  player.load({ token, stream, startMs, maxQuality }).then(() => {
+    autoCaptions(token);
+    // Kommentare erst, wenn das Video läuft (es geht vor)
+    if (token === state.token) maybeLoadComments();
+  });
   renderQualityButton();
   renderCaptionsButton();
   renderChapters();
@@ -475,7 +506,6 @@ function setSearchFilter(key, value) {
 
 async function runSearch(q) {
   if (state.platform === 'twitch') return Twitch.search(q);
-  if (state.watch === 'full') setWatch('mini');
   showView('search');
   state.search = { query: q, next: null, loading: true };
   renderSearchFilters();
@@ -557,16 +587,26 @@ function cleanError(err) {
 
 // ------------------------------------------------------------------ Seiten
 
-function showView(name) {
+function showView(name, { record = true } = {}) {
   // "Startseite" ist die von YouTube oder Twitch – je nach Umschalter
   if (name === 'home' && state.platform === 'twitch') name = 'twhome';
+  if (name === 'watch' && !state.video) name = state.platform === 'twitch' ? 'twhome' : 'home';
+  if (record) navRecord(name);
   state.view = name;
   for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === 'view-' + name);
+  document.body.classList.toggle('on-watch', name === 'watch');
   if (name === 'home') renderHome();
   // Twitch-Seiten füllt twitch-ui.js (und markiert oben "Startseite | Folge ich | Durchsuchen")
   if (name.startsWith('tw')) Twitch.onShow(name);
   if (name === 'settings') renderSettings();
-  if (state.watch === 'full') setWatch('mini');
+  if (name === 'shorts') renderShortsPage();
+  if (name === 'subs') renderSubsPage();
+  if (name === 'history') renderHistoryPage();
+  if (name === 'playlists') renderPlaylistsPage();
+  // Andere Seite: das Video läuft unten rechts im Miniplayer weiter (wie auf youtube.com)
+  if (name !== 'watch' && state.watch === 'full') applyWatch('mini');
+  closeGuideOverlay();
+  renderGuide();
 }
 
 /** YouTube ↔ Twitch: Startseite und Suche wechseln mit. */
@@ -584,6 +624,7 @@ async function setPlatform(platform) {
 function renderPlatform() {
   const tw = state.platform === 'twitch';
   document.body.classList.toggle('platform-twitch', tw);
+  renderGuide();
   for (const b of $('platformSwitch').querySelectorAll('button')) {
     const on = b.dataset.platform === state.platform;
     b.classList.toggle('active', on);
@@ -808,6 +849,18 @@ function renderSubButtons() {
   for (const btn of document.querySelectorAll('[data-sub]')) fillSubscribeButton(btn);
 }
 
+function subChip(s) {
+  const chip = el('div', 'sub-chip');
+  chip.title = s.name;
+  const img = el('img');
+  img.loading = 'lazy';
+  if (s.thumbnail) img.src = s.thumbnail;
+  img.alt = '';
+  chip.append(img, el('span', null, s.name || 'Kanal'));
+  chip.addEventListener('click', () => openChannel(s.id, s.name));
+  return chip;
+}
+
 let subsFeedAt = 0;
 let subsFeedFor = ''; // für welche Abos der Feed geladen wurde
 
@@ -816,19 +869,7 @@ async function renderSubsShelf() {
   const shelf = $('shelfSubs');
   shelf.hidden = state.subs.length === 0;
   if (!state.subs.length) return;
-  $('subChips').replaceChildren(
-    ...state.subs.slice(0, 30).map((s) => {
-      const chip = el('div', 'sub-chip');
-      chip.title = s.name;
-      const img = el('img');
-      img.loading = 'lazy';
-      if (s.thumbnail) img.src = s.thumbnail;
-      img.alt = '';
-      chip.append(img, el('span', null, s.name || 'Kanal'));
-      chip.addEventListener('click', () => openChannel(s.id, s.name));
-      return chip;
-    }),
-  );
+  $('subChips').replaceChildren(...state.subs.slice(0, 30).map((s) => subChip(s)));
   const grid = $('subsGrid');
   // Nicht bei jedem Wechsel auf die Startseite neu laden – außer die Abos haben sich geändert
   const subsKey = state.subs.map((s) => s.id).sort().join(',');
@@ -870,25 +911,48 @@ async function renderShortsShelf(recommended) {
   $('shortsRow').replaceChildren(...list.map((v) => videoCard({ ...v, isShort: true })));
 }
 
+let heroOpen = false;
+
+/** Streamen vom Handy: schmale Leiste oben auf der Startseite – "So geht's" klappt die Anleitung auf, × blendet sie aus. */
 function renderHero() {
   const hero = $('castHero');
   const info = state.info;
   if (!info) return;
+  hero.hidden = state.settings?.castBanner === false;
+  hero.classList.toggle('open', heroOpen && !state.clients.length);
   hero.replaceChildren();
   const art = el('div', 'cast-art');
   art.append(icon(state.clients.length ? 'castConnected' : 'cast'));
-  const text = el('div');
+  const text = el('div', 'hero-text');
+  const actions = el('div', 'hero-actions');
   if (state.clients.length) {
-    text.append(el('h1', null, 'Verbunden mit GX Tube'), el('p', null, 'Wähle auf dem Handy ein Video aus – es wird hier abgespielt. Steuern kannst du es auf dem Handy oder hier am PC.'));
+    text.append(el('h1', null, 'Verbunden mit GX Tube'), el('p', null, 'Wähle auf dem Handy ein Video aus – es läuft hier. Steuern geht am Handy oder hier am PC.'));
     const devices = el('div', 'devices');
     for (const c of state.clients) {
       const chip = el('span', 'chip');
       chip.append(icon('phone'), el('span', null, c.name));
       devices.append(chip);
     }
-    text.append(devices);
+    actions.append(devices);
   } else {
-    text.append(el('h1', null, `„${info.name}“ ist bereit`), el('p', null, 'Streame Videos von deinem Handy auf diesen PC – wie „Auf dem Fernseher abspielen“ in der YouTube-App.'));
+    text.append(el('h1', null, `„${info.name}“ ist bereit`), el('p', null, 'Streame Videos von deinem Handy auf diesen PC – wie „Auf dem Fernseher abspielen“.'));
+    const how = el('button', 'pill small ghost', heroOpen ? 'Weniger' : 'So geht’s');
+    how.addEventListener('click', () => {
+      heroOpen = !heroOpen;
+      renderHero();
+    });
+    actions.append(how);
+  }
+  const close = el('button', 'icon-btn hero-close');
+  close.title = 'Ausblenden (Einstellungen → Hinweis auf der Startseite)';
+  close.append(icon('close'));
+  close.addEventListener('click', async () => {
+    state.settings = await gx.setSettings({ castBanner: false });
+    renderHero();
+    toast('Hinweis ausgeblendet – wieder einschalten: Einstellungen → Streamen vom Handy');
+  });
+  actions.append(close);
+  if (!state.clients.length && heroOpen) {
     const ol = el('ol');
     ol.append(
       el('li', null, 'Handy ins selbe WLAN wie diesen PC bringen.'),
@@ -901,9 +965,9 @@ function renderHero() {
       p.append(el('span', 'addr', `${info.addresses[0]}${info.port === 8765 ? '' : ':' + info.port}`));
       text.append(p);
     }
-    if (!info.port) text.append(el('p', null, '⚠️ Der Empfänger konnte nicht starten (Port belegt?). Starte GX Tube neu.'));
   }
-  hero.append(art, text);
+  if (!info.port) text.append(el('p', 'hero-warn', '⚠️ Der Empfänger konnte nicht starten (Port belegt?). Starte GX Tube neu.'));
+  hero.append(art, text, actions);
 }
 
 function renderCastButton() {
@@ -957,14 +1021,31 @@ function videoCard(v, { progress = null, historyId = null, queue = null } = {}) 
     bar.append(fill);
     thumb.append(bar);
   }
+  if (!v.isLive && !v.isShort && !isTwitch(v)) bindHoverPreview(thumb, img, v);
   const body = el('div', 'card-body');
+  // Rundes Kanalbild neben dem Titel (wie auf youtube.com) – führt zum Kanal
+  if (v.channelAvatar && !v.isShort) {
+    const av = el('img', 'card-avatar');
+    av.src = v.channelAvatar;
+    av.alt = '';
+    av.loading = 'lazy';
+    if (v.channelId) {
+      av.title = v.channelName || 'Zum Kanal';
+      av.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openChannel(v.channelId, v.channelName);
+      });
+    }
+    body.append(av);
+  }
   const text = el('div', 'card-text');
   const title = el('div', 'card-title', v.title || 'Video');
+  title.title = v.title || '';
   text.append(title);
   applyBranding(v, title, img);
-  // Kanalname führt zur Kanalseite
-  const meta = el('div', 'card-meta');
+  // Kanalname (mit Haken) führt zur Kanalseite, darunter Aufrufe und Alter
   if (v.channelName) {
+    const meta = el('div', 'card-meta');
     const ch = el('span', v.channelId ? 'card-channel' : null, v.channelName);
     if (v.channelId) {
       ch.title = 'Zum Kanal';
@@ -974,10 +1055,11 @@ function videoCard(v, { progress = null, historyId = null, queue = null } = {}) 
       });
     }
     meta.append(ch);
+    if (v.verified) meta.append(verifiedMark());
+    text.append(meta);
   }
   const rest = [v.viewsText, v.publishedText || (v.publishedAt ? relativeTime(v.publishedAt) : '')].filter(Boolean).join(' • ');
-  if (rest) meta.append(document.createTextNode((v.channelName ? ' • ' : '') + rest));
-  if (meta.childNodes.length) text.append(meta);
+  if (rest) text.append(el('div', 'card-meta', rest));
   const more = el('button', 'icon-btn card-menu');
   more.title = 'Mehr';
   more.append(icon('more'));
@@ -989,7 +1071,7 @@ function videoCard(v, { progress = null, historyId = null, queue = null } = {}) 
       { icon: 'open', label: 'Auf youtube.com öffnen', run: () => gx.openExternal(v.isShort ? `https://www.youtube.com/shorts/${v.id}` : `https://www.youtube.com/watch?v=${v.id}`) },
     ];
     if (v.channelId) items.splice(2, 0, { icon: 'account', label: `Zum Kanal${v.channelName ? ` „${v.channelName}“` : ''}`, run: () => openChannel(v.channelId, v.channelName) });
-    if (historyId) items.push({ icon: 'delete', label: 'Aus dem Verlauf entfernen', run: async () => { await gx.removeHistory(historyId); renderHome(); } });
+    if (historyId) items.push({ icon: 'delete', label: 'Aus dem Verlauf entfernen', run: async () => { await gx.removeHistory(historyId); if (state.view === 'history') renderHistoryPage(); else renderHome(); } });
     openMenu(more, items);
   });
   body.append(text, more);
@@ -1001,6 +1083,41 @@ function videoCard(v, { progress = null, historyId = null, queue = null } = {}) 
     setWatch('full');
   });
   return card;
+}
+
+/**
+ * Vorschau beim Überfahren: nach einem Moment wechselt das Bild durch drei Standbilder aus dem Video
+ * (YouTube erzeugt sie bei 25, 50 und 75 %) – ohne den Stream zu laden.
+ */
+function bindHoverPreview(thumb, img, v) {
+  let wait = null;
+  let cycle = null;
+  let original = null;
+  const stop = () => {
+    clearTimeout(wait);
+    clearInterval(cycle);
+    if (original != null) img.src = original;
+    original = null;
+    thumb.classList.remove('previewing');
+  };
+  thumb.addEventListener('mouseenter', () => {
+    wait = setTimeout(() => {
+      original = img.src;
+      let frame = 0;
+      const next = () => {
+        frame = (frame % 3) + 1;
+        const pre = new Image();
+        pre.onload = () => {
+          if (original != null) img.src = pre.src;
+        };
+        pre.src = `https://i.ytimg.com/vi/${v.id}/mq${frame}.jpg`;
+      };
+      thumb.classList.add('previewing');
+      next();
+      cycle = setInterval(next, 1000);
+    }, 600);
+  });
+  thumb.addEventListener('mouseleave', stop);
 }
 
 /** Kachel einer Playlist (Suche): öffnet die Playlist-Seite. */
@@ -1060,6 +1177,10 @@ async function openPlaylist(id, title = '') {
   showView('playlist');
   const seq = ++playlistSeq;
   state.playlist = { id, data: { id, title }, items: [], next: null, loading: true };
+  gx.library().then((lib) => {
+    savedPlaylistIds = new Set((lib.savedPlaylists ?? []).map((p) => p.id));
+    if (state.playlist?.id === id) renderPlaylistHead();
+  });
   renderPlaylistHead();
   $('playlistGrid').replaceChildren();
   $('playlistStatus').textContent = 'Lädt …';
@@ -1148,7 +1269,12 @@ function renderPlaylistHead() {
   const mix = el('button', 'pill ghost');
   mix.append(icon('shuffle'), el('span', null, 'Zufällig'));
   mix.addEventListener('click', () => playPlaylist(true));
-  actions.append(all, mix);
+  const saved = savedPlaylistIds.has(d.id);
+  const save = el('button', 'pill ghost');
+  save.title = saved ? 'Aus „Playlists“ in der Seitenleiste entfernen' : 'Unter „Playlists“ in der Seitenleiste merken';
+  save.append(icon(saved ? 'bookmark' : 'bookmarkOutline'), el('span', null, saved ? 'Gespeichert' : 'Speichern'));
+  save.addEventListener('click', () => togglePlaylistSaved(d));
+  actions.append(all, mix, save);
   text.append(actions);
   const info = el('div', 'channel-info');
   info.append(art, text);
@@ -1171,22 +1297,43 @@ function toRef(v) {
   return { id: v.id, title: v.title ?? '', channelName: v.channelName ?? '', channelId: v.channelId ?? null, thumbnail: v.thumbnail ?? null, durationSec: v.durationSec ?? -1, isLive: Boolean(v.isLive) };
 }
 
-function openMenu(anchor, items, { title = null, above = false } = {}) {
+/**
+ * Aufklappmenü am Knopf [anchor]. Einträge: { label, run, icon?, checked? } oder { note, small? }; dazu für das
+ * Zahnrad-Menü: { value, page } (Zeile mit Wert und Pfeil zur Unterseite), { toggle, on } (Schalter) und
+ * keepOpen (Menü bleibt offen). [back]: Unterseite mit Zurück-Pfeil in der Titelzeile.
+ */
+function openMenu(anchor, items, { title = null, above = false, back = null, cls = '' } = {}) {
   const menu = $('menu');
+  menu.className = cls ? `menu ${cls}` : 'menu';
   menu.replaceChildren();
-  if (title) menu.append(el('div', 'menu-title', title));
+  if (back) {
+    const b = el('button', 'menu-back');
+    b.append(icon('chevronLeft'), el('span', null, title ?? 'Zurück'));
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      back();
+    });
+    menu.append(b);
+  } else if (title) menu.append(el('div', 'menu-title', title));
   for (const item of items) {
     if (item.note) {
       menu.append(el('div', item.small ? 'menu-note small' : 'menu-note', item.note));
       continue;
     }
-    const b = el('button');
+    const b = el('button', item.page ? 'menu-row' : item.toggle ? 'menu-row switch' : null);
     if (item.icon) b.append(icon(item.icon));
     else b.append(el('span', 'check', item.checked ? '✓' : ''));
-    b.append(el('span', null, item.label));
+    b.append(el('span', 'menu-label', item.label));
+    if (item.value != null) b.append(el('span', 'menu-value', item.value));
+    if (item.page) b.append(el('span', 'menu-arrow', '›'));
+    if (item.toggle) {
+      b.setAttribute('role', 'switch');
+      b.setAttribute('aria-checked', String(Boolean(item.on)));
+      b.append(el('span', 'menu-switch' + (item.on ? ' on' : '')));
+    }
     b.addEventListener('click', (e) => {
       e.stopPropagation();
-      closeMenu();
+      if (!item.keepOpen) closeMenu();
       item.run();
     });
     menu.append(b);
@@ -1211,20 +1358,46 @@ function closeMenu() {
 
 // ------------------------------------------------------------------ Player-Ansicht
 
+/**
+ * Player groß (auf der Wiedergabeseite), klein (Miniplayer unten rechts) oder aus. Groß öffnet die Seite "watch";
+ * klein/aus auf der Wiedergabeseite geht dorthin zurück, wo man vorher war.
+ */
 function setWatch(mode) {
   if (mode !== 'hidden' && !state.video) mode = 'hidden';
+  applyWatch(mode);
+  if (mode === 'full') {
+    if (state.view !== 'watch') showView('watch');
+  } else if (state.view === 'watch') {
+    const prev = nav.stack[nav.index - 1];
+    if (prev && prev.view !== 'watch') navGo(-1);
+    else showView('home');
+  }
+}
+
+/** Nur den Player umhängen: in die Seite (#playerSlot) oder als Miniplayer frei ins Fenster. */
+function applyWatch(mode) {
   state.watch = mode;
   document.body.classList.toggle('watching', mode === 'full');
   const w = $('watch');
   w.classList.toggle('hidden', mode === 'hidden');
   w.classList.toggle('full', mode === 'full');
   w.classList.toggle('mini', mode === 'mini');
+  // Umhängen in einem Zug: das Video läuft dabei einfach weiter
+  if (mode === 'full') {
+    if (w.parentElement !== $('playerSlot')) $('playerSlot').append(w);
+    w.style.right = w.style.bottom = '';
+  } else if (w.parentElement !== document.body) {
+    document.body.insertBefore(w, $('toasts'));
+  }
+  if (mode === 'mini') placeMini();
   if (mode !== 'full' && state.fullscreen) gx.setFullscreen(false);
   if (mode === 'full') {
-    w.focus();
+    w.focus({ preventScroll: true });
     showControls();
   }
   closeMenu();
+  renderMiniInfo();
+  updateAmbient();
 }
 
 let hideTimer = null;
@@ -1242,7 +1415,7 @@ function bindWatch() {
   stage.addEventListener('mousemove', () => state.watch === 'full' && showControls());
   stage.addEventListener('click', (e) => {
     if (state.watch === 'mini') {
-      if (!e.target.closest('button')) setWatch('full');
+      if (!e.target.closest('button') && !miniDragged) setWatch('full');
       return;
     }
     if (e.target === video || e.target.classList.contains('controls') || e.target.classList.contains('ctl-top') || e.target.classList.contains('ctl-bottom')) {
@@ -1261,16 +1434,23 @@ function bindWatch() {
   $('btnPrev').addEventListener('click', () => gx.previous(player.positionMs));
   $('miniPrev').addEventListener('click', () => gx.previous(player.positionMs));
   $('btnBack').addEventListener('click', () => setWatch('mini'));
-  // Kanalname im Player: Video läuft im Mini-Player weiter, die Kanalseite geht auf
-  $('vChannel').addEventListener('click', (e) => {
-    const id = currentChannelId();
-    if (!id || state.watch !== 'full') return;
+  // Kanalname oben im Vollbild: Video läuft im Mini-Player weiter, die Kanalseite geht auf
+  $('fsChannel').addEventListener('click', (e) => {
+    if (!currentChannelId() || state.watch !== 'full') return;
     e.stopPropagation();
-    if (state.fullscreen) gx.setFullscreen(false);
-    if (isTwitch(state.video)) Twitch.openChannel(id, state.video?.channelName);
-    else openChannel(id, state.video?.channelName);
+    openCurrentChannel();
   });
   $('miniExpand').addEventListener('click', () => setWatch('full'));
+  $('btnMini').addEventListener('click', () => setWatch('mini'));
+  $('btnTheater').addEventListener('click', () => setTheater(!state.settings?.theater));
+  $('btnPip').hidden = !document.pictureInPictureEnabled;
+  $('btnPip').addEventListener('click', () => togglePip());
+  $('btnGear').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!$('menu').hidden && $('menu').classList.contains('gear')) closeMenu();
+    else openGear();
+  });
+  bindMiniDrag();
   $('miniClose').addEventListener('click', () => gx.stop());
   $('btnFull').addEventListener('click', () => gx.setFullscreen(!state.fullscreen));
   $('btnRetry').addEventListener('click', () => gx.retry());
@@ -1283,20 +1463,23 @@ function bindWatch() {
   });
   $('btnChat').addEventListener('click', () => toggleChat());
   $('btnChatClose').addEventListener('click', () => toggleChat(false));
-  $('btnQueue').addEventListener('click', () => toggleQueue());
-  $('btnQueueClose').addEventListener('click', () => toggleQueue(false));
-  $('btnInfo').addEventListener('click', () => toggleInfo());
-  $('btnInfoClose').addEventListener('click', () => toggleInfo(false));
+  $('btnQueueFold').addEventListener('click', () => {
+    queueFolded = !queueFolded;
+    renderQueue();
+  });
   $('btnCaptions').addEventListener('click', (e) => {
     e.stopPropagation();
-    openCaptionsMenu();
+    toggleCaptions();
   });
-  $('chapterLabel').addEventListener('click', () => toggleInfo(true, 'chapters'));
-  // Kommentare nachladen, sobald man in der Info-Leiste nach unten scrollt
-  $('infoBody').addEventListener('scroll', (e) => {
+  $('chapterLabel').addEventListener('click', () => showChapters());
+  // Kommentare nachladen, sobald man auf der Wiedergabeseite nach unten scrollt
+  $('watchScroll').addEventListener('scroll', (e) => {
     const b = e.currentTarget;
-    if (b.scrollTop + b.clientHeight > b.scrollHeight - 600) loadMoreComments();
+    // Erste Kommentare, sobald man in ihre Nähe scrollt – weitere kurz vor dem Ende
+    maybeLoadComments();
+    if (b.scrollTop + b.clientHeight > b.scrollHeight - 800) loadMoreComments();
   });
+  bindChatResize();
   $('seekHighlight').addEventListener('click', (e) => {
     e.stopPropagation();
     const h = state.sponsor?.highlight;
@@ -1308,47 +1491,44 @@ function bindWatch() {
   $('btnMute').addEventListener('click', () => player.setMuted(!player.userMuted));
   $('volumeSlider').addEventListener('input', (e) => player.setVolume(Number(e.target.value)));
   video.addEventListener('volumechange', renderVolume);
-  video.addEventListener('ratechange', renderSpeedButton);
   video.addEventListener('resize', renderQualityButton);
-
-  $('btnSpeed').addEventListener('click', (e) => {
-    e.stopPropagation();
-    const speeds = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3];
-    openMenu($('btnSpeed'), speeds.map((s) => ({ label: speedLabel(s), checked: video.playbackRate === s, run: () => player.setSpeed(s) })), { title: 'Wiedergabegeschwindigkeit', above: true });
-  });
-  $('btnQuality').addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (isTwitch(state.video)) return openTwitchQualityMenu();
-    const items = [{ label: `Automatisch (bis ${qualityLabel(state.settings.maxQuality)})`, checked: player.fixedHeight === 0, run: () => player.setQuality(0) }];
-    for (const v of player.variants()) items.push({ label: variantLabel(v), checked: player.fixedHeight === v.height, run: () => player.setQuality(v.height) });
-    const s = state.stream;
-    // Tonspur: Original ist Standard, Synchronfassungen (auch automatisch übersetzte) wählbar
-    const audios = player.audioTracks();
-    if (audios.length) {
-      items.push({ note: 'Tonspur', small: true });
-      const original = s?.audioTracks?.find((t) => t.original);
-      for (const t of audios) {
-        const isOriginal = original ? t.label === original.label : t.roles?.includes('main');
-        const name = t.label || t.language || 'Tonspur';
-        items.push({ label: isOriginal && !/original/i.test(name) ? `${name} (Original)` : name, checked: t.active, run: () => player.selectAudio(t) });
-      }
-    }
-    if (s?.degraded) {
-      // Höhere Qualität hat YouTube gerade gesperrt – nicht so tun, als gäbe es sie
-      items.push({ note: `Höhere Qualität sperrt YouTube gerade${s.kind === 'progressive' ? ` – läuft als ${qualityLabel(s.maxHeight)}-Datei` : ''}.` });
-      if (!state.account?.loggedIn) items.push({ label: 'Mit Google anmelden für bessere Qualität', icon: 'account', run: () => signIn() });
-    }
-    if (s?.client) {
-      // Über welchen Weg das Video kam und was die anderen geliefert haben – hilft bei der Fehlersuche
-      const way = `Geladen über ${s.client}${s.kind === 'sabr' ? '' : s.kind === 'progressive' ? ' (Datei)' : ''}${state.video?.id ? ` · ${state.video.id}` : ''}`;
-      items.push({ note: [way, ...(s.attempts ?? []).filter((a) => !a.startsWith(s.client + ':'))].join('\n'), small: true });
-    }
-    openMenu($('btnQuality'), items, { title: 'Qualität', above: true });
-  });
+  for (const ev of ['loadeddata', 'seeked']) video.addEventListener(ev, () => (ambientFresh = true));
+  video.addEventListener('enterpictureinpicture', () => $('btnPip').classList.add('active'));
+  video.addEventListener('leavepictureinpicture', () => $('btnPip').classList.remove('active'));
 
   bindSeek();
   bindLiveButton();
   setInterval(renderTime, 250);
+}
+
+/** Qualität (YouTube): Automatisch bis zur Höchstqualität, jede Stufe mit Bildrate/HDR, Hinweise zur Herkunft. */
+function qualityItems() {
+  const items = [{ label: `Automatisch (bis ${qualityLabel(state.settings.maxQuality)})`, checked: player.fixedHeight === 0, run: () => player.setQuality(0) }];
+  for (const v of player.variants()) items.push({ label: variantLabel(v), checked: player.fixedHeight === v.height, run: () => player.setQuality(v.height) });
+  const s = state.stream;
+  if (s?.degraded) {
+    // Höhere Qualität hat YouTube gerade gesperrt – nicht so tun, als gäbe es sie
+    items.push({ note: `Höhere Qualität sperrt YouTube gerade${s.kind === 'progressive' ? ` – läuft als ${qualityLabel(s.maxHeight)}-Datei` : ''}.` });
+    if (!state.account?.loggedIn) items.push({ label: 'Mit Google anmelden für bessere Qualität', icon: 'account', run: () => signIn() });
+  }
+  if (s?.client) {
+    // Über welchen Weg das Video kam und was die anderen geliefert haben – hilft bei der Fehlersuche
+    const way = `Geladen über ${s.client}${s.kind === 'sabr' ? '' : s.kind === 'progressive' ? ' (Datei)' : ''}${state.video?.id ? ` · ${state.video.id}` : ''}`;
+    items.push({ note: [way, ...(s.attempts ?? []).filter((a) => !a.startsWith(s.client + ':'))].join('\n'), small: true });
+  }
+  return items;
+}
+
+/** Tonspuren: Original ist Standard, Synchronfassungen (auch automatisch übersetzte) wählbar. */
+function audioItems() {
+  const original = state.stream?.audioTracks?.find((t) => t.original);
+  return player.audioTracks().map((t) => ({ label: audioName(t, original), checked: t.active, run: () => player.selectAudio(t) }));
+}
+
+function audioName(t, original = state.stream?.audioTracks?.find((x) => x.original)) {
+  const isOriginal = original ? t.label === original.label : t.roles?.includes('main');
+  const name = t.label || t.language || 'Tonspur';
+  return isOriginal && !/original/i.test(name) ? `${name} (Original)` : name;
 }
 
 function bindLiveButton() {
@@ -1496,6 +1676,7 @@ function renderTime() {
   }
   $('seekBuffered').style.width = buffered + '%';
   $('miniProgress').style.width = played + '%';
+  for (const u of document.querySelectorAll('.tw-uptime[data-since]')) u.textContent = duration((Date.now() - Number(u.dataset.since)) / 1000);
 }
 
 function renderStatus(status) {
@@ -1540,11 +1721,12 @@ function renderTitle() {
     });
   }
   const t = isTwitch(v) ? state.details?.twitch : null;
-  $('vChannel').textContent = t ? [v.channelName || t.channelName, t.game?.displayName, t.isLive && t.viewers ? `${count(t.viewers)} Zuschauer` : null].filter(Boolean).join(' · ') : v?.channelName || '';
-  $('vChannel').classList.toggle('link', Boolean(currentChannelId()));
-  $('vChannel').title = currentChannelId() ? 'Zum Kanal' : '';
+  $('fsChannel').textContent = t ? [v.channelName || t.channelName, t.game?.displayName, t.isLive && t.viewers ? `${count(t.viewers)} Zuschauer` : null].filter(Boolean).join(' · ') : v?.channelName || '';
+  $('fsChannel').classList.toggle('link', Boolean(currentChannelId()));
+  $('fsChannel').title = currentChannelId() ? 'Zum Kanal' : '';
   document.title = v?.title ? `${v.title} – GX Tube` : 'GX Tube';
   renderCastChip();
+  renderMiniInfo();
   updateMediaSession();
 }
 
@@ -1606,16 +1788,13 @@ function renderVolume() {
   if (document.activeElement !== $('volumeSlider')) $('volumeSlider').value = String(v);
 }
 
-function renderSpeedButton() {
-  $('btnSpeed').textContent = video.playbackRate === 1 ? '1×' : String(video.playbackRate).replace('.', ',') + '×';
-}
-
+/** Abzeichen am Zahnrad wie auf youtube.com: HD ab 720p, 4K ab 2160p (was wirklich zu sehen ist). */
 function renderQualityButton() {
-  // Was wirklich zu sehen ist: Beim Hochschalten läuft erst noch der Puffer in der alten Qualität,
-  // und die Datei mit Ton hat gar keine Spurauswahl
-  const h = video.videoHeight || player.currentHeight() || 0;
-  $('btnQuality').textContent = h ? qualityLabel(h) : 'HD';
-  $('btnQuality').hidden = player.isLive && !h;
+  const h = Math.min(video.videoHeight, video.videoWidth) || player.currentHeight() || 0;
+  const badge = h >= 2160 ? '4K' : h >= 1440 ? 'QHD' : h >= 720 ? 'HD' : '';
+  $('gearBadge').hidden = !badge;
+  $('gearBadge').textContent = badge;
+  $('btnGear').title = h ? `Einstellungen · ${qualityLabel(h)}` : 'Einstellungen';
 }
 
 function renderFullscreenButton() {
@@ -1625,7 +1804,20 @@ function renderFullscreenButton() {
 let flashTimer = null;
 function flash(name) {
   const f = $('centerFlash');
+  f.classList.remove('text');
   f.replaceChildren(icon(name));
+  f.classList.remove('show');
+  void f.offsetWidth;
+  f.classList.add('show');
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => f.classList.remove('show'), 700);
+}
+
+/** Kurz in der Mitte: Text statt Symbol (Geschwindigkeit). */
+function flashText(text) {
+  const f = $('centerFlash');
+  f.classList.add('text');
+  f.replaceChildren(el('span', null, text));
   f.classList.remove('show');
   void f.offsetWidth;
   f.classList.add('show');
@@ -1639,22 +1831,19 @@ function showVolumeHint() {
   volumeToast = setTimeout(() => toast(`Lautstärke: ${player.userMuted ? 'stumm' : Math.round(video.volume * 100) + ' %'}${player.forcedMute.has('ad') ? ' (nach der Werbung)' : ''}`), 150);
 }
 
-function toggleQueue(force) {
-  const panel = $('queuePanel');
-  panel.hidden = force === undefined ? !panel.hidden : !force;
-  if (!panel.hidden) {
-    $('chatPanel').hidden = true;
-    $('infoPanel').hidden = true;
-    renderQueue();
-    renderRelated();
-  }
-}
+let queueFolded = false;
 
+/** Warteschlange rechts über den Empfehlungen – nur, wenn mehr als ein Video drin ist (wie eine Playlist). */
 function renderQueue() {
   const { items, index } = state.queue;
+  const panel = $('queuePanel');
+  panel.hidden = items.length <= 1 || isTwitch(state.video);
   $('queueSub').textContent = items.length ? `${index + 1} / ${items.length}` : 'Leer';
-  $('btnQueueClear').hidden = items.length <= 1;
-  if ($('queuePanel').hidden) return;
+  $('btnQueueClear').hidden = items.length - index <= 1;
+  panel.classList.toggle('folded', queueFolded);
+  setIcon($('btnQueueFold'), queueFolded ? 'chevronDown' : 'chevronUp');
+  $('btnQueueFold').title = queueFolded ? 'Ausklappen' : 'Einklappen';
+  if (panel.hidden) return;
   const ol = $('queueList');
   ol.replaceChildren();
   items.forEach((v, i) => {
@@ -1679,34 +1868,105 @@ function renderQueue() {
   ol.querySelector('.current')?.scrollIntoView({ block: 'nearest' });
 }
 
+// Empfehlungen rechts: Filter-Chips wie auf youtube.com ("Alle", "Von <Kanal>", "Ähnlich", "Angesehen")
+let relatedFilter = 'all';
+let watchedIds = new Set();
+let watchedAt = 0;
+
+async function refreshWatched() {
+  if (Date.now() - watchedAt < 60_000) return;
+  watchedAt = Date.now();
+  const lib = await gx.library().catch(() => null);
+  if (lib) watchedIds = new Set(lib.history.map((h) => h.video.id));
+}
+
 function renderRelated() {
   const box = $('relatedBox');
-  const list = state.details?.related ?? [];
-  box.hidden = list.length === 0;
-  if ($('queuePanel').hidden || !list.length) return;
+  const v = state.video;
+  const all = (state.details?.id === v?.id ? state.details?.related ?? [] : []).filter((x) => !x.isShort);
+  box.hidden = !v || isTwitch(v);
+  if (box.hidden) return;
+  const channelId = currentChannelId();
+  const channelName = state.details?.channelName || v.channelName;
+  const fromChannel = all.filter((x) => channelId && x.channelId === channelId);
+  const watched = all.filter((x) => watchedIds.has(x.id));
+  const filters = [['all', 'Alle', all]];
+  if (fromChannel.length) filters.push(['channel', `Von ${channelName}`, fromChannel]);
+  if (fromChannel.length && fromChannel.length < all.length) filters.push(['similar', 'Ähnlich', all.filter((x) => !fromChannel.includes(x))]);
+  if (watched.length) filters.push(['watched', 'Angesehen', watched]);
+  if (!filters.some(([k]) => k === relatedFilter)) relatedFilter = 'all';
+  $('relatedChips').hidden = filters.length < 2;
+  $('relatedChips').replaceChildren(
+    ...filters.map(([key, label]) => {
+      const b = el('button', 'tw-chip' + (key === relatedFilter ? ' active' : ''), label);
+      b.addEventListener('click', () => {
+        relatedFilter = key;
+        renderRelated();
+      });
+      return b;
+    }),
+  );
+  const list = filters.find(([k]) => k === relatedFilter)[2];
   const wrap = $('relatedList');
-  wrap.replaceChildren();
-  for (const v of list.filter((x) => !x.isShort).slice(0, 15)) {
-    const row = el('div', 'q-item');
-    const img = el('img');
-    img.src = v.thumbnail;
-    img.alt = '';
-    img.loading = 'lazy';
-    const text = el('div', 'q-text');
-    const title = el('div', 'q-title', v.title);
-    text.append(title, el('div', 'q-meta', [v.channelName, v.durationSec > 0 ? duration(v.durationSec) : ''].filter(Boolean).join(' • ')));
-    applyBranding(v, title, img);
-    const add = el('button', 'icon-btn q-remove');
-    add.title = 'Zur Warteschlange hinzufügen';
-    add.append(icon('addQueue'));
-    add.addEventListener('click', (e) => {
-      e.stopPropagation();
-      gx.add(toRef(v), false);
-    });
-    row.append(el('span', 'q-num', ''), img, text, add);
-    row.addEventListener('click', () => gx.play(toRef(v), null));
-    wrap.append(row);
+  if (!list.length) {
+    wrap.replaceChildren(el('p', 'info-note related-empty', state.details?.id === v.id ? 'Keine Empfehlungen' : 'Lädt …'));
+    return;
   }
+  wrap.replaceChildren(...list.map((x) => relatedItem(x)));
+  refreshWatched().then(() => {
+    if (state.video === v && watchedIds.size && !$('relatedChips').querySelector('button:last-child')?.textContent.includes('Angesehen') && all.some((x) => watchedIds.has(x.id))) renderRelated();
+  });
+}
+
+/** Empfehlung rechts: Bild mit Dauer, Titel, Kanal (mit Haken), Aufrufe und Alter. */
+function relatedItem(v) {
+  const row = el('div', 'rel-item');
+  const thumb = el('div', 'rel-thumb');
+  const img = el('img');
+  img.src = v.thumbnail || `https://i.ytimg.com/vi/${v.id}/mqdefault.jpg`;
+  img.alt = '';
+  img.loading = 'lazy';
+  thumb.append(img);
+  if (v.isLive) thumb.append(el('span', 'duration live', 'LIVE'));
+  else if (v.durationSec > 0) thumb.append(el('span', 'duration', duration(v.durationSec)));
+  const text = el('div', 'rel-text');
+  const title = el('div', 'rel-title', v.title || 'Video');
+  title.title = v.title || '';
+  const channel = el('div', 'rel-meta');
+  const name = el('span', v.channelId ? 'card-channel' : null, v.channelName || '');
+  if (v.channelId) {
+    name.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openChannel(v.channelId, v.channelName);
+    });
+  }
+  channel.append(name);
+  if (v.verified) channel.append(verifiedMark());
+  text.append(title, channel);
+  const rest = [v.viewsText, v.publishedText || (v.publishedAt ? relativeTime(v.publishedAt) : '')].filter(Boolean).join(' • ');
+  if (rest) text.append(el('div', 'rel-meta', rest));
+  applyBranding(v, title, img);
+  const more = el('button', 'icon-btn card-menu');
+  more.title = 'Mehr';
+  more.append(icon('more'));
+  more.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openMenu(more, [
+      { icon: 'playNext', label: 'Als Nächstes abspielen', run: () => gx.add(toRef(v), true) },
+      { icon: 'addQueue', label: 'Zur Warteschlange hinzufügen', run: () => gx.add(toRef(v), false) },
+      { icon: 'open', label: 'Auf youtube.com öffnen', run: () => gx.openExternal(`https://www.youtube.com/watch?v=${v.id}`) },
+    ]);
+  });
+  row.append(thumb, text, more);
+  row.addEventListener('click', () => gx.play(toRef(v), null));
+  return row;
+}
+
+function verifiedMark() {
+  const m = el('span', 'verified');
+  m.title = 'Bestätigt';
+  m.append(icon('verified'));
+  return m;
 }
 
 function updateMediaSession() {
@@ -1762,10 +2022,10 @@ async function selectCaption(track, { quiet = false } = {}) {
   renderCaptionsButton();
 }
 
-function openCaptionsMenu() {
+function captionItems() {
   const items = [{ label: 'Aus', checked: !player.caption, run: () => selectCaption(null) }];
   for (const t of state.captionTracks) items.push({ label: t.label, checked: player.caption === t.key, run: () => selectCaption(t) });
-  openMenu($('btnCaptions'), items, { title: 'Untertitel', above: true });
+  return items;
 }
 
 function toggleCaptions() {
@@ -1783,21 +2043,26 @@ function autoCaptions(token) {
 
 // ------------------------------------------------------------------ Infos, Kapitel, Kommentare
 
-function toggleInfo(force, focus = null) {
-  const panel = $('infoPanel');
-  panel.hidden = force === undefined ? !panel.hidden : !force;
-  if (panel.hidden) return;
-  $('queuePanel').hidden = true;
-  $('chatPanel').hidden = true;
-  renderInfo();
-  if (focus === 'chapters') $('infoBody').querySelector('.info-chapters')?.scrollIntoView({ block: 'start' });
+/** Kapitel-Label neben der Zeit: zu den Kapiteln unter dem Video. */
+function showChapters() {
+  if (state.fullscreen) gx.setFullscreen(false);
+  if (state.watch !== 'full') setWatch('full');
+  $('infoBody').querySelector('.info-chapters')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+function openCurrentChannel() {
+  const id = currentChannelId();
+  if (!id) return;
+  if (state.fullscreen) gx.setFullscreen(false);
+  if (isTwitch(state.video)) Twitch.openChannel(id, state.video?.channelName || state.details?.twitch?.channelName);
+  else openChannel(id, state.details?.channelName || state.video?.channelName);
 }
 
 function infoContainers() {
   let main = $('infoMain');
   let comments = $('infoComments');
   if (!main || !comments) {
-    main = el('div');
+    main = el('div', 'info-main');
     main.id = 'infoMain';
     comments = el('div', 'info-comments');
     comments.id = 'infoComments';
@@ -1812,15 +2077,18 @@ function iconChip(name, text, cls = 'chip') {
   return c;
 }
 
-/** Info-Leiste: Titel, Hinweise, Likes/Dislikes, Kanal, Kapitel, Beschreibung – darunter die Kommentare. */
+let descOpen = false;
+
+/**
+ * Unter dem Video (wie youtube.com/watch): Titel, Kanalzeile mit Bild, Abonnenten, „Abonnieren“, Daumen-Pill,
+ * Teilen und Mehr – darunter die aufklappbare Beschreibung mit Aufrufen, Datum, Hinweisen und Kapiteln, dann die Kommentare.
+ */
 function renderInfo() {
-  if ($('infoPanel').hidden) return;
   const { main, comments } = infoContainers();
   const v = state.video;
   main.replaceChildren();
   if (!v) {
     comments.replaceChildren();
-    $('infoSub').textContent = '';
     return;
   }
   if (isTwitch(v)) {
@@ -1829,57 +2097,110 @@ function renderInfo() {
     return;
   }
   const d = state.details?.id === v.id ? state.details : null;
-  $('infoSub').textContent = d ? [d.viewsText, d.dateText || d.relativeDate].filter(Boolean).join(' · ') : 'Lädt …';
 
   const original = v.title || d?.title || '';
   const shown = displayTitle(v) || original;
-  main.append(el('h3', 'info-title', shown));
-  if (original && shown !== original) main.append(el('p', 'info-original', `Original: ${original}`));
+  const title = el('h1', 'info-title', shown);
+  if (original && shown !== original) title.title = `Original: ${original}`;
+  main.append(title);
 
+  const row = el('div', 'owner-row');
+  const channelId = currentChannelId();
+  const channelName = d?.channelName || v.channelName || '';
+  const owner = el('div', 'info-channel');
+  const avatar = el('img', 'info-avatar');
+  if (d?.channelAvatar) avatar.src = d.channelAvatar;
+  avatar.alt = '';
+  const text = el('div', 'info-channel-text');
+  const name = el('b', channelId ? 'link' : null);
+  name.id = 'vChannel';
+  name.append(el('span', null, channelName));
+  if (d?.channelVerified) name.append(verifiedMark());
+  if (channelId) {
+    name.title = 'Zum Kanal';
+    name.addEventListener('click', () => openCurrentChannel());
+    avatar.classList.add('link');
+    avatar.addEventListener('click', () => openCurrentChannel());
+  }
+  text.append(name);
+  if (d?.subscribersText) text.append(el('span', null, d.subscribersText));
+  owner.append(avatar, text);
+  if (channelId) owner.append(subscribeButton({ id: channelId, name: channelName, thumbnail: d?.channelAvatar ?? null }));
+  row.append(owner);
+
+  const actions = el('div', 'info-actions');
+  const votes = state.votes?.videoId === v.id ? state.votes : null;
+  if (d?.likeCount != null || votes?.dislikes != null) {
+    const pill = el('div', 'like-pill');
+    const like = iconChip('thumbUp', d?.likeCount != null ? count(d.likeCount) : '', 'like');
+    like.title = 'Mag ich';
+    pill.append(like);
+    if (votes?.dislikes != null) {
+      const dislike = iconChip('thumbDown', count(votes.dislikes), 'dislike');
+      dislike.title = 'Mag ich nicht – Schätzung von Return YouTube Dislike';
+      pill.append(dislike);
+    }
+    actions.append(pill);
+  }
+  const share = el('button', 'pill ghost action-pill');
+  share.append(icon('share'), el('span', null, 'Teilen'));
+  share.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openShareMenu(share);
+  });
+  const more = el('button', 'pill ghost action-pill round');
+  more.title = 'Mehr';
+  more.append(icon('more'));
+  more.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openMenu(more, [
+      { icon: 'miniplayer', label: 'Miniplayer', run: () => setWatch('mini') },
+      { icon: 'theater', label: state.settings?.theater ? 'Standardansicht' : 'Kinomodus', run: () => setTheater(!state.settings?.theater) },
+      { icon: 'stats', label: 'Statistiken für Interessierte', run: () => toggleStats(true) },
+      { icon: 'open', label: 'Auf youtube.com öffnen', run: () => gx.openExternal(`https://www.youtube.com/watch?v=${v.id}`) },
+    ]);
+  });
+  actions.append(share, more);
+  row.append(actions);
+  main.append(row);
+
+  // Beschreibung: Aufrufe und Datum fett, Hinweise (SponsorBlock), Text auf drei Zeilen – Klick klappt auf
+  const box = el('div', 'desc-box' + (descOpen ? ' open' : ''));
+  const meta = el('div', 'desc-meta', [d?.viewsText, d?.dateText || d?.relativeDate].filter(Boolean).join('  ') || (d ? '' : 'Lädt …'));
+  box.append(meta);
   const chips = el('div', 'info-chips');
   if (state.sponsor?.full) chips.append(el('span', 'chip warn', state.sponsor.full.label));
-  if (d?.likeCount != null) chips.append(iconChip('thumbUp', count(d.likeCount)));
-  const votes = state.votes?.videoId === v.id ? state.votes : null;
-  if (votes?.dislikes != null) {
-    const c = iconChip('thumbDown', count(votes.dislikes));
-    c.title = 'Schätzung von Return YouTube Dislike';
-    chips.append(c);
-  }
   const highlight = state.sponsor?.highlight;
   if (highlight) {
     const b = el('button', 'chip action');
     b.append(icon('flag'), el('span', null, `Zum Highlight (${durationMs(highlight.startMs)})`));
-    b.addEventListener('click', () => player.seekToHighlight(highlight.startMs));
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      player.seekToHighlight(highlight.startMs);
+    });
     chips.append(b);
   }
-  if (chips.childElementCount) main.append(chips);
-
-  const channelId = currentChannelId();
-  const channelName = d?.channelName || v.channelName;
-  if (channelName) {
-    const row = el('div', 'info-channel');
-    const avatar = el('img', 'info-avatar');
-    if (d?.channelAvatar) avatar.src = d.channelAvatar;
-    avatar.alt = '';
-    const text = el('div', 'info-channel-text');
-    const name = el('b', channelId ? 'card-channel' : null, channelName);
-    if (channelId) {
-      name.title = 'Zum Kanal';
-      name.addEventListener('click', () => {
-        if (state.fullscreen) gx.setFullscreen(false);
-        openChannel(channelId, channelName);
-      });
-    }
-    text.append(name);
-    if (d?.subscribersText) text.append(el('span', null, d.subscribersText));
-    row.append(avatar, text);
-    if (channelId) row.append(subscribeButton({ id: channelId, name: channelName, thumbnail: d?.channelAvatar ?? null }));
-    main.append(row);
+  if (chips.childElementCount) box.append(chips);
+  if (d?.description) {
+    const desc = el('div', 'info-desc' + (descOpen ? '' : ' collapsed'));
+    appendRichText(desc, d.description);
+    box.append(desc);
+    const toggle = el('button', 'link-btn desc-toggle', descOpen ? 'Weniger anzeigen' : '…mehr');
+    toggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      descOpen = !descOpen;
+      renderInfo();
+    });
+    box.append(toggle);
+    box.addEventListener('click', (e) => {
+      if (descOpen || e.target.closest('a, button, .chapter') || getSelection()?.toString()) return;
+      descOpen = true;
+      renderInfo();
+    });
   }
-
   const chapters = currentChapters();
   if (chapters.length) {
-    const sec = el('div', 'info-section info-chapters');
+    const sec = el('div', 'info-chapters');
     sec.append(el('h4', null, d?.chapters?.length ? 'Kapitel' : 'Kapitel (SponsorBlock)'));
     const ol = el('ol', 'chapter-list');
     const current = chapterAt(chapters, player.positionMs);
@@ -1900,27 +2221,41 @@ function renderInfo() {
       ol.append(li);
     });
     sec.append(ol);
-    main.append(sec);
+    box.append(sec);
   }
+  main.append(box);
 
-  if (d?.description) {
-    const sec = el('div', 'info-section');
-    sec.append(el('h4', null, 'Beschreibung'));
-    const desc = el('div', 'info-desc collapsed');
-    appendRichText(desc, d.description);
-    const more = el('button', 'link-btn', 'Mehr anzeigen');
-    more.addEventListener('click', () => {
-      more.textContent = desc.classList.toggle('collapsed') ? 'Mehr anzeigen' : 'Weniger anzeigen';
-    });
-    sec.append(desc, more);
-    main.append(sec);
-  } else if (!d) {
-    main.append(el('p', 'info-note', 'Lädt …'));
+  // Kommentare: erst, wenn das Video läuft und man in ihre Nähe scrollt (spart Daten, das Video startet schneller)
+  if (state.comments?.videoId !== v.id) comments.replaceChildren();
+  maybeLoadComments();
+}
+
+function maybeLoadComments() {
+  const v = state.video;
+  const box = $('infoComments');
+  if (!v || isTwitch(v) || !box || !state.stream || state.comments?.videoId === v.id || state.view !== 'watch') return;
+  if (box.getBoundingClientRect().top < window.innerHeight + 600) loadComments();
+}
+
+/** Teilen: Link (auch ab der aktuellen Stelle) kopieren oder auf youtube.com öffnen. */
+function openShareMenu(anchor) {
+  const v = state.video;
+  if (!v) return;
+  const t = Math.floor(player.positionMs / 1000);
+  const url = `https://youtu.be/${v.id}`;
+  const items = [{ icon: 'link', label: 'Link kopieren', run: () => copyText(url) }];
+  if (!player.isLive && t > 0) items.push({ icon: 'link', label: `Link ab ${durationMs(t * 1000)} kopieren`, run: () => copyText(`${url}?t=${t}`) });
+  items.push({ icon: 'open', label: 'Auf youtube.com öffnen', run: () => gx.openExternal(`https://www.youtube.com/watch?v=${v.id}${!player.isLive && t > 0 ? `&t=${t}s` : ''}`) });
+  openMenu(anchor, items);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Link kopiert');
+  } catch {
+    toast('Kopieren ging nicht');
   }
-
-  // Kommentare erst, wenn die Info-Leiste offen ist – und einmal pro Video
-  if (state.comments?.videoId !== v.id) loadComments();
-  else renderComments();
 }
 
 /** Text mit klickbaren Links (YouTube-Videos laufen in GX Tube) und Zeitstempeln (springen im Video). */
@@ -1991,7 +2326,7 @@ async function loadComments(sort = 'TOP_COMMENTS') {
 
 async function loadMoreComments() {
   const c = state.comments;
-  if (!c || c.loading || !c.next || $('infoPanel').hidden) return;
+  if (!c || c.loading || !c.next || state.view !== 'watch') return;
   c.loading = true;
   renderComments();
   try {
@@ -2011,7 +2346,7 @@ async function loadMoreComments() {
 
 function renderComments() {
   const box = $('infoComments');
-  if (!box || $('infoPanel').hidden) return;
+  if (!box) return;
   const c = state.comments;
   const v = state.video;
   box.replaceChildren();
@@ -2119,8 +2454,15 @@ function bindKeys() {
       if (e.key === 'Escape') Twitch.closeLoginDialog();
       return;
     }
-    if (e.target.matches('input[type=text], input[type=search], select')) return;
-    if (state.watch !== 'full' || !state.video) {
+    if (e.target.matches('input[type=text], input[type=search], select, textarea, [contenteditable]')) return;
+    // Zurück/Vorwärts wie im Browser
+    if ((e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) || e.key === 'BrowserBack' || e.key === 'BrowserForward') {
+      e.preventDefault();
+      navGo(e.key === 'ArrowLeft' || e.key === 'BrowserBack' ? -1 : 1);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (state.view !== 'watch' || state.watch !== 'full' || !state.video) {
       if (e.key === '/') {
         e.preventDefault();
         $('searchInput').focus();
@@ -2140,15 +2482,24 @@ function bindKeys() {
     else if (k === 'ArrowDown') { player.volumeBy(-5); showVolumeHint(); }
     else if (k === 'm' || k === 'M') player.setMuted(!player.userMuted);
     else if (k === 'f' || k === 'F') gx.setFullscreen(!state.fullscreen);
-    else if (k === 'q' || k === 'Q') toggleQueue();
-    else if (k === 'i' || k === 'I') toggleInfo();
+    else if (k === 't' || k === 'T') setTheater(!state.settings?.theater);
+    else if (k === 'i' || k === 'I') setWatch('mini');
     else if ((k === 'c' || k === 'C') && chatAvailable(state.video)) toggleChat();
     else if ((k === 'c' || k === 'C' || k === 'u' || k === 'U') && state.captionTracks.length) toggleCaptions();
     else if (k === 'N' && e.shiftKey) gx.next();
     else if (k === 'P' && e.shiftKey) gx.previous(player.positionMs);
+    else if (k === ',' || k === '.') stepFrame(k === '.' ? 1 : -1);
+    else if (k === '<' || k === '>') stepSpeed(k === '>' ? 1 : -1);
+    else if (k === 'Home') player.seek(timeline()?.start ?? 0);
+    else if (k === 'End') {
+      if (player.isLive) player.goLive();
+      else if (player.durationMs) player.seek(player.durationMs);
+    } else if (k === '/') $('searchInput').focus();
     else if (k === 'Escape') {
       if (!$('menu').hidden) closeMenu();
       else if (state.fullscreen) gx.setFullscreen(false);
+      else if (!$('stats').hidden) toggleStats(false);
+      else if (state.settings?.theater && isTwitch(state.video)) setTheater(false);
       else setWatch('mini');
     } else if (/^[0-9]$/.test(k) && player.durationMs) player.seek((Number(k) / 10) * player.durationMs);
     else handled = false;
@@ -2157,6 +2508,26 @@ function bindKeys() {
       showControls();
     }
   });
+}
+
+/** Einzelbild vor/zurück (Tasten . und ,) – hält an, wie auf youtube.com. */
+function stepFrame(dir) {
+  if (player.isLive || !state.video) return;
+  player.pause();
+  const fps = player.stats().frameRate || 30;
+  player.seek(player.positionMs + (dir * 1000) / fps);
+}
+
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3];
+
+/** Geschwindigkeit eine Stufe hoch/runter (Tasten > und <). */
+function stepSpeed(dir) {
+  if (player.isLive) return;
+  const cur = video.playbackRate;
+  const next = dir > 0 ? SPEEDS.find((x) => x > cur + 0.001) : [...SPEEDS].reverse().find((x) => x < cur - 0.001);
+  if (!next) return;
+  player.setSpeed(next);
+  flashText(next === 1 ? '1×' : speedLabel(next));
 }
 
 // ------------------------------------------------------------------ Einstellungen
@@ -2178,6 +2549,9 @@ function toggleRow(label, hint, key) {
       renderTitle();
     }
     if (key === 'returnDislike') loadVotes();
+    if (key === 'ambientMode') updateAmbient();
+    if (key === 'castBanner') renderHero();
+    if (key === 'showShorts') renderGuide();
     if (key === 'twitchAdSpoofing') syncAdBlock(state.settings);
   });
   t.append(input, el('span', 'track'));
@@ -2259,6 +2633,7 @@ async function renderSettings() {
   f.append(addrRow);
   f.append(toggleRow('Fenster nach vorne holen', 'Wenn das Handy ein Video schickt', 'focusOnCast'));
   f.append(toggleRow('Vollbild beim Streamen', 'Videos vom Handy direkt im Vollbild zeigen (wie auf dem Fernseher)', 'fullscreenOnCast'));
+  f.append(toggleRow('Hinweis auf der Startseite', 'Der Kasten „… ist bereit“ oben auf der YouTube-Startseite', 'castBanner'));
   f.append(toggleRow('Handy darf den PC ausschalten', 'Neu starten und herunterfahren vom Handy – sofort, offene Programme werden ohne Nachfrage geschlossen', 'remotePower'));
 
   f.append(el('h3', null, 'Wiedergabe'));
@@ -2300,7 +2675,8 @@ async function renderSettings() {
     f.append(cats);
     f.append(el('p', 'set-note', 'Dazu zeigt GX Tube das Highlight eines Videos (★ auf der Zeitleiste), schaltet als „stumm“ markierte Abschnitte stumm und nimmt Kapitel aus SponsorBlock, wenn YouTube keine hat.'));
   }
-  f.append(toggleRow('Shorts anzeigen', 'Eine Shorts-Reihe auf der Startseite, in der Suche und als Reiter im Kanal', 'showShorts'));
+  f.append(toggleRow('Shorts anzeigen', 'Eine Shorts-Reihe auf der Startseite, in der Suche, als Reiter im Kanal und in der Seitenleiste', 'showShorts'));
+  f.append(toggleRow('Ambient Mode', 'Farbschein aus dem Video hinter dem Player (wie auf youtube.com) – auch im Zahnrad-Menü des Players', 'ambientMode'));
   f.append(toggleRow('Untertitel automatisch', 'Untertitel gleich einschalten, wenn es welche gibt – sonst über „CC“ im Player oder die Taste „u“', 'captions'));
   if (s.captions) {
     const capRow = el('div', 'set-row');
@@ -2342,6 +2718,7 @@ async function renderSettings() {
   f.append(adRow);
   f.append(toggleRow('Werbung als gesehen melden', 'Ad-Spoofing: meldet Twitch-Werbung sofort als angesehen, damit der Stream ohne Wechsel weiterläuft. Nutzt dein Konto, wenn du angemeldet bist – aus, wenn du das nicht willst; dann übernehmen allein die Ersatz-Sitzungen', 'twitchAdSpoofing'));
   f.append(proxyRows(s));
+  f.append(toggleRow('Live-Vorschau auf der Startseite', 'Das große Titelbild der Twitch-Startseite spielt den Stream stumm in niedriger Qualität ab – nur, solange sonst nichts läuft', 'twitchPreview'));
   f.append(toggleRow('Höhere Qualität (bis 1440p, HEVC/AV1)', 'Enhanced Broadcasting: Streams, die es anbieten, in besserer Qualität – braucht einen PC, der HEVC oder AV1 abspielen kann (sonst bleibt es bei H.264). Werbung wird dann verdeckt statt durch ein schwarzes Bild ersetzt. Gilt ab dem nächsten Stream', 'twitchEnhanced'));
 
   f.append(el('h3', null, 'Programm'));
@@ -2626,74 +3003,163 @@ function renderTwitchControls() {
   const tw = isTwitch(v);
   $('btnChat').hidden = !chatAvailable(v);
   document.querySelector('.autoplay-switch').hidden = tw;
-  $('btnSpeed').hidden = tw && v.isLive;
 }
 
-/** Info-Bereich bei Twitch: Titel, Kategorie, seit wann live bzw. Aufrufe, Kanal mit Folgen und Stern. */
+let twAbout = null; // "Über …" des Kanals: { login, data }
+
+/**
+ * Unter dem Stream wie auf twitch.tv: Kanalbild (rot umrandet, wenn live), Name, Titel, Kategorie und Tags –
+ * rechts Folgen/Stern, Zuschauer und Laufzeit. Darunter "Über …" mit Followern, Beschreibung und Kanal-Panels.
+ */
 function renderTwitchInfo(v, main) {
   const t = state.details?.twitch ?? null;
   const clip = v.id.startsWith('twitch-clip:');
-  const kind = clip ? 'Clip' : v.isLive ? 'Live' : 'Video';
-  $('infoSub').textContent = ['Twitch', kind, t?.isLive && t.viewers ? `${count(t.viewers)} Zuschauer` : t?.views ? `${count(t.views)} Aufrufe` : null].filter(Boolean).join(' · ');
-  main.append(el('h3', 'info-title', t?.title || v.title || ''));
-  const chips = el('div', 'info-chips');
-  if (t?.isLive && t.startedAt) chips.append(el('span', 'chip', `Live seit ${new Date(t.startedAt).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })} Uhr`));
-  if (!t?.isLive && t?.publishedAt) chips.append(el('span', 'chip', relativeTime(t.publishedAt)));
-  if (t?.curator) chips.append(el('span', 'chip', `Geclippt von ${t.curator}`));
+  const login = currentChannelId();
+  const name = v.channelName || t?.channelName || login || '';
+  const head = el('div', 'tw-info');
+  const avatar = el('div', 'tw-info-avatar' + (t?.isLive ? ' live' : ''));
+  const img = el('img');
+  if (t?.avatar) img.src = t.avatar;
+  img.alt = '';
+  avatar.append(img);
+  if (t?.isLive) avatar.append(el('span', 'tw-live', 'LIVE'));
+  const text = el('div', 'tw-info-text');
+  const h = el('h1', 'tw-info-name' + (login ? ' link' : ''), name);
+  h.id = 'vChannel';
+  if (login) {
+    h.title = 'Zum Kanal';
+    h.addEventListener('click', () => openCurrentChannel());
+    avatar.classList.add('link');
+    avatar.addEventListener('click', () => openCurrentChannel());
+  }
+  text.append(h, el('p', 'info-title tw-info-title', t?.title || v.title || ''));
+  const meta = el('div', 'tw-info-meta');
   if (t?.game?.displayName) {
-    const b = el('button', 'chip action', t.game.displayName);
-    b.title = 'Kategorie öffnen';
-    b.addEventListener('click', () => {
+    const g = el('button', 'tw-game', t.game.displayName);
+    g.title = 'Kategorie öffnen';
+    g.addEventListener('click', () => {
       if (state.fullscreen) gx.setFullscreen(false);
       Twitch.openCategory(t.game.name);
     });
-    chips.append(b);
+    meta.append(g);
   }
-  for (const tag of t?.tags ?? []) chips.append(el('span', 'chip', tag));
-  if (chips.childElementCount) main.append(chips);
+  for (const tag of t?.tags ?? []) meta.append(el('span', 'tw-tag', tag));
+  if (meta.childElementCount) text.append(meta);
+  const side = el('div', 'tw-info-side');
+  const actions = el('div', 'tw-info-actions');
+  if (login && name) {
+    const ch = { login, userId: t?.channelUserId ?? null, name, avatar: t?.avatar ?? null };
+    actions.append(Twitch.followButton(ch), Twitch.favoriteButton(ch));
+  }
+  side.append(actions);
+  const stats = el('div', 'tw-info-stats');
+  if (t?.isLive && t.viewers != null) {
+    const viewers = el('span', 'tw-viewers');
+    viewers.title = 'Zuschauer';
+    viewers.append(icon('person'), el('span', null, count(t.viewers)));
+    stats.append(viewers);
+  }
+  if (t?.isLive && t.startedAt) {
+    const up = el('span', 'tw-uptime', duration((Date.now() - t.startedAt) / 1000));
+    up.dataset.since = String(t.startedAt);
+    up.title = `Live seit ${new Date(t.startedAt).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })} Uhr`;
+    stats.append(up);
+  }
+  if (!t?.isLive && t?.views) stats.append(el('span', null, `${count(t.views)} Aufrufe`));
+  if (!t?.isLive && t?.publishedAt) stats.append(el('span', null, relativeTime(t.publishedAt)));
+  if (t?.curator) stats.append(el('span', null, `Geclippt von ${t.curator}`));
+  if (stats.childElementCount) side.append(stats);
+  head.append(avatar, text, side);
+  main.append(head);
   // Clip: ab zur Stelle im ganzen Stream
   if (clip && t?.clipVod) {
-    const b = el('button', 'pill small', 'Ganzen Stream ansehen');
+    const b = el('button', 'pill small tw-vod-btn', 'Ganzen Stream ansehen');
     b.addEventListener('click', () => gx.play({ id: `twitch-vod:${t.clipVod}`, title: '', channelName: t.channelName ?? '', channelLogin: t.channelLogin ?? null, durationSec: -1, isLive: false }, null, (t.clipOffset || 0) * 1000));
     main.append(b);
   }
-  const login = currentChannelId();
-  const name = v.channelName || t?.channelName;
-  if (login && name) {
-    const row = el('div', 'info-channel');
-    const avatar = el('img', 'info-avatar');
-    if (t?.avatar) avatar.src = t.avatar;
-    avatar.alt = '';
-    const text = el('div', 'info-channel-text');
-    const b = el('b', 'card-channel', name);
-    b.title = 'Zum Kanal';
-    b.addEventListener('click', () => {
-      if (state.fullscreen) gx.setFullscreen(false);
-      Twitch.openChannel(login, name);
-    });
-    text.append(b);
-    if (t?.followers != null) text.append(el('span', null, `${count(t.followers)} Follower`));
-    const ch = { login, userId: t?.channelUserId ?? null, name, avatar: t?.avatar ?? null };
-    row.append(avatar, text, Twitch.favoriteButton(ch), Twitch.followButton(ch));
-    main.append(row);
-  }
   if (!t) main.append(el('p', 'info-note', 'Lädt …'));
+  if (login) main.append(twitchAbout(login, name, t));
 }
 
-function openTwitchQualityMenu() {
+/** "Über <Kanal>": Follower, Beschreibung und die Panels des Kanals (Bild, Titel, Text, Link). */
+function twitchAbout(login, name, t) {
+  if (twAbout?.login !== login) {
+    const mine = (twAbout = { login, data: null });
+    gx.twitchAbout(login)
+      .then((data) => {
+        mine.data = data;
+        if (twAbout === mine && state.video && isTwitch(state.video)) renderInfo();
+      })
+      .catch(() => (mine.data = { description: '', panels: [] }));
+  }
+  const sec = el('section', 'tw-about');
+  const head = el('div', 'tw-about-head');
+  head.append(el('h2', null, `Über ${name}`));
+  if (t?.followers != null) head.append(el('span', null, `${count(t.followers)} Follower`));
+  sec.append(head);
+  const d = twAbout.data;
+  if (d?.description) sec.append(el('p', 'tw-about-desc', d.description));
+  if (d?.panels?.length) {
+    const grid = el('div', 'tw-panels');
+    for (const p of d.panels) {
+      const card = el('div', 'tw-panel');
+      if (p.title) card.append(el('h3', null, p.title));
+      if (p.image) {
+        const pic = el('img');
+        pic.src = p.image;
+        pic.alt = p.alt || p.title || '';
+        pic.loading = 'lazy';
+        if (p.link) {
+          pic.classList.add('link');
+          pic.title = p.link;
+          pic.addEventListener('click', () => gx.openExternal(p.link));
+        }
+        card.append(pic);
+      }
+      if (p.text) {
+        const body = el('div', 'tw-panel-text');
+        appendLinkedText(body, p.text);
+        card.append(body);
+      }
+      grid.append(card);
+    }
+    sec.append(grid);
+  } else if (!d) sec.append(el('p', 'info-note', 'Lädt …'));
+  return sec;
+}
+
+/** Panel-Text (Markdown von twitch.tv): Links [Text](Adresse) und nackte Adressen klickbar, Sternchen weg. */
+function appendLinkedText(target, text) {
+  const re = /\[([^\]]{1,200})\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s)<>]+)/g;
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    if (m.index > last) target.append(document.createTextNode(text.slice(last, m.index).replace(/\*\*|__/g, '')));
+    const url = m[2] || m[3];
+    const a = el('a', 'rich-link', m[1] || url);
+    a.href = '#';
+    a.title = url;
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      gx.openExternal(url);
+    });
+    target.append(a);
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) target.append(document.createTextNode(text.slice(last).replace(/\*\*|__/g, '')));
+}
+
+function twitchQualityItems() {
   const s0 = state.stream;
   if (s0?.clip) {
     // Clips sind eine einzelne Datei – die Qualität steht beim Laden fest (bis zur maximalen Qualität)
-    const note = `Twitch-Clip als ${qualityLabel(s0.maxHeight)}-Datei · höchstens ${qualityLabel(state.settings?.maxQuality)} (Einstellungen → Höchste Qualität)`;
-    openMenu($('btnQuality'), [{ note, small: true }], { title: 'Qualität', above: true });
-    return;
+    return [{ note: `Twitch-Clip als ${qualityLabel(s0.maxHeight)}-Datei · höchstens ${qualityLabel(state.settings?.maxQuality)} (Einstellungen → Höchste Qualität)`, small: true }];
   }
   const items = [{ label: 'Automatisch', checked: player.fixedHeight === 0, run: () => player.setQuality(0) }];
   for (const t of player.variants()) items.push({ label: variantLabel(t), checked: player.fixedHeight === t.height, run: () => player.setQuality(t.height) });
   const s = state.stream;
   const lines = [`Werbeblocker aktiv${state.ads ? ` · ${state.ads} Werbepause${state.ads === 1 ? '' : 'n'} ausgeblendet` : ''}`, `Geladen über ${s?.client ?? 'Twitch'}${state.video?.id ? ` · ${state.video.id.replace(/^twitch(-vod)?:/, '')}` : ''}`];
   items.push({ note: lines.join('\n'), small: true });
-  openMenu($('btnQuality'), items, { title: 'Qualität', above: true });
+  return items;
 }
 
 // Chat: liest anonym mit, schreibt mit Twitch-Konto – wie in der Twitch-App mit Abzeichen, Antworten,
@@ -2851,7 +3317,7 @@ async function startChat(login) {
   if (state.settings?.twitchChatHistory !== false) chat.loadHistory();
   renderChatState();
   chatWanted ??= state.settings?.twitchChatOpen === true;
-  if (chatWanted && $('queuePanel').hidden) toggleChat(true);
+  if (chatWanted) toggleChat(true);
 }
 
 function stopChat() {
@@ -2860,6 +3326,7 @@ function stopChat() {
   stopReplay();
   closeChatCard();
   $('chatPanel').hidden = true;
+  renderChatOpen();
 }
 
 function chatAvailable(v = state.video) {
@@ -2871,12 +3338,21 @@ function toggleChat(force) {
   const panel = $('chatPanel');
   panel.hidden = force === undefined ? !panel.hidden : !force;
   chatWanted = !panel.hidden;
+  renderChatOpen();
   if (!panel.hidden) {
-    $('queuePanel').hidden = true;
-    $('infoPanel').hidden = true;
     const list = $('chatList');
     list.scrollTop = list.scrollHeight;
   }
+}
+
+/** Chat rechts neben dem Video (auch im Vollbild): Breite merken, Knöpfe markieren. */
+function renderChatOpen() {
+  const open = !$('chatPanel').hidden;
+  document.body.classList.toggle('chat-open', open);
+  $('chatResize').hidden = !open;
+  $('btnChat').classList.toggle('active', open);
+  $('btnChat').title = open ? 'Chat ausblenden (c)' : 'Chat einblenden (c)';
+  for (const b of document.querySelectorAll('.tw-chat-toggle')) b.textContent = open ? 'Chat ausblenden' : 'Chat einblenden';
 }
 
 function renderChatState(s) {
@@ -3389,7 +3865,7 @@ async function startReplay(vod, login) {
   replayExtras(r);
   r.timer = setInterval(() => replayTick(r), 700);
   chatWanted ??= state.settings?.twitchChatOpen === true;
-  if (chatWanted && $('queuePanel').hidden) toggleChat(true);
+  if (chatWanted) toggleChat(true);
 }
 
 function stopReplay() {
@@ -3580,6 +4056,531 @@ function toast(text, { action = null, run = null } = {}) {
   setTimeout(() => t.classList.add('out'), ms);
   setTimeout(() => t.remove(), ms + 400);
   while ($('toasts').children.length > 3) $('toasts').firstElementChild.remove();
+}
+
+// ------------------------------------------------------------------ Verlauf der Ansichten (Zurück/Vorwärts)
+
+// Wie im Browser: jede Seite ein Eintrag; Maustasten Zurück/Vorwärts und Alt+Pfeil blättern darin
+const nav = { stack: [], index: -1, restoring: false };
+// Seiten mit eigenem Inhalt (andere Suche, anderer Kanal …) bekommen immer einen neuen Eintrag
+const CONTEXT_VIEWS = new Set(['search', 'channel', 'playlist', 'watch', 'twchannel', 'twcategory', 'twsearch']);
+const YT_VIEWS = new Set(['home', 'search', 'channel', 'playlist', 'shorts', 'subs', 'history', 'playlists']);
+
+/** Was auf der aktuellen Seite offen ist – damit "Zurück" genau dorthin führt. */
+function captureView() {
+  const v = state.view;
+  if (v === 'search') return { view: v, query: state.search.query, filters: state.searchFilters };
+  if (v === 'channel') return { view: v, id: state.channel?.id ?? null, name: state.channel?.data?.name ?? '' };
+  if (v === 'playlist') return { view: v, id: state.playlist?.id ?? null, title: state.playlist?.data?.title ?? '' };
+  if (v === 'watch') return { view: v, video: state.video ? { ...state.video } : null };
+  if (v.startsWith('tw')) return { view: v, tw: Twitch.capture() };
+  return { view: v };
+}
+
+const entryKey = (e) => JSON.stringify(e.view === 'watch' ? [e.view, e.video?.id ?? null] : e);
+
+function navRecord(next) {
+  if (nav.restoring) return;
+  if (nav.index >= 0) nav.stack[nav.index] = captureView();
+  // Zweimal dasselbe hintereinander (gleiche Suche, gleicher Kanal) zählt einmal
+  if (nav.index > 0 && entryKey(nav.stack[nav.index - 1]) === entryKey(nav.stack[nav.index])) {
+    nav.stack.splice(nav.index, 1);
+    nav.index--;
+  }
+  const cur = nav.stack[nav.index];
+  if (cur && cur.view === next && !CONTEXT_VIEWS.has(next)) return;
+  nav.stack.splice(nav.index + 1);
+  nav.stack.push({ view: next });
+  if (nav.stack.length > 60) nav.stack.shift();
+  nav.index = nav.stack.length - 1;
+}
+
+function navGo(delta) {
+  const i = nav.index + delta;
+  if (i < 0 || i >= nav.stack.length) return false;
+  nav.stack[nav.index] = captureView();
+  nav.index = i;
+  restoreView(nav.stack[i]);
+  return true;
+}
+
+function restoreView(e) {
+  nav.restoring = true;
+  try {
+    // Seite gehört zu YouTube oder Twitch: den Umschalter oben mitnehmen
+    const platform = e.view.startsWith('tw') ? 'twitch' : YT_VIEWS.has(e.view) ? 'youtube' : null;
+    if (platform && platform !== state.platform) {
+      state.platform = platform;
+      gx.setSettings({ platform }).then((s) => (state.settings = s), () => {});
+      renderPlatform();
+    }
+    switch (e.view) {
+      case 'watch':
+        if (state.video && (!e.video || e.video.id === state.video.id)) setWatch('full');
+        else if (e.video) {
+          gx.play(e.video, null);
+          setWatch('full');
+        } else showView('home');
+        break;
+      case 'search':
+        if (e.query && (state.search.query !== e.query || state.searchFilters !== e.filters)) {
+          if (e.filters) state.searchFilters = e.filters;
+          $('searchInput').value = e.query;
+          runSearch(e.query);
+        } else showView('search');
+        break;
+      case 'channel':
+        if (e.id && state.channel?.id !== e.id) openChannel(e.id, e.name);
+        else showView('channel');
+        break;
+      case 'playlist':
+        if (e.id && state.playlist?.id !== e.id) openPlaylist(e.id, e.title);
+        else showView('playlist');
+        break;
+      default:
+        if (!(e.tw && Twitch.restore(e.view, e.tw))) showView(e.view);
+    }
+  } finally {
+    nav.restoring = false;
+  }
+}
+
+function bindNav() {
+  // Maustasten 4/5 (Zurück/Vorwärts)
+  window.addEventListener('mouseup', (e) => {
+    if (e.button !== 3 && e.button !== 4) return;
+    e.preventDefault();
+    navGo(e.button === 3 ? -1 : 1);
+  });
+}
+
+// ------------------------------------------------------------------ YouTube-Seitenleiste
+
+const GUIDE_MAIN = [['home', 'home', 'Startseite'], ['shorts', 'shorts', 'Shorts'], ['subs', 'subscriptions', 'Abos']];
+const GUIDE_YOU = [['history', 'history', 'Verlauf'], ['playlists', 'library', 'Playlists']];
+const GUIDE_DOCK_MIN = 1000; // schmaler: nur noch zum Aufklappen (wie youtube.com)
+const GUIDE_SUBS = 7;
+let guideOverlay = false;
+let guideAllSubs = false;
+
+function bindGuide() {
+  $('btnGuide').addEventListener('click', () => {
+    if (guideDocked()) {
+      const mini = !state.settings?.guideMini;
+      state.settings = { ...state.settings, guideMini: mini };
+      gx.setSettings({ guideMini: mini }).then((s) => (state.settings = s), () => {});
+    } else guideOverlay = !guideOverlay;
+    renderGuide();
+  });
+  $('guideBackdrop').addEventListener('click', () => closeGuideOverlay());
+  window.addEventListener('resize', () => renderGuide());
+}
+
+// Fest am Rand nur bei YouTube, breitem Fenster und außerhalb der Wiedergabeseite (dort klappt sie über dem Inhalt auf)
+const guideDocked = () => state.platform === 'youtube' && state.view !== 'watch' && window.innerWidth >= GUIDE_DOCK_MIN;
+
+function closeGuideOverlay() {
+  if (!guideOverlay) return;
+  guideOverlay = false;
+  renderGuide();
+}
+
+function renderGuide() {
+  const box = $('ytGuide');
+  const yt = state.platform === 'youtube';
+  const docked = guideDocked();
+  const mini = docked && Boolean(state.settings?.guideMini);
+  document.body.classList.toggle('guide-docked', docked);
+  document.body.classList.toggle('guide-mini', mini);
+  $('btnGuide').hidden = !yt;
+  if (!yt) guideOverlay = false;
+  if (!yt || (!docked && !guideOverlay)) {
+    box.hidden = true;
+    $('guideBackdrop').hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.classList.toggle('overlay', !docked);
+  box.classList.toggle('mini', mini);
+  $('guideBackdrop').hidden = docked;
+  const entry = ([view, ic, label]) => {
+    const b = el('button', 'guide-item' + (state.view === view ? ' active' : ''));
+    b.append(icon(ic), el('span', null, label));
+    b.title = label;
+    b.addEventListener('click', () => showView(view));
+    return b;
+  };
+  const main = GUIDE_MAIN.filter(([v]) => v !== 'shorts' || showShorts());
+  if (mini) {
+    box.replaceChildren(...[...main, ['history', 'history', 'Verlauf']].map(entry));
+    return;
+  }
+  const parts = [...main.map(entry), el('hr'), el('div', 'guide-head', 'Du'), ...GUIDE_YOU.map(entry)];
+  if (state.subs.length) {
+    parts.push(el('hr'), el('div', 'guide-head', 'Abos'));
+    for (const c of guideAllSubs ? state.subs : state.subs.slice(0, GUIDE_SUBS)) {
+      const b = el('button', 'guide-item guide-channel' + (state.view === 'channel' && state.channel?.id === c.id ? ' active' : ''));
+      const img = el('img');
+      img.loading = 'lazy';
+      if (c.thumbnail) img.src = c.thumbnail;
+      img.alt = '';
+      b.append(img, el('span', null, c.name || 'Kanal'));
+      b.title = c.name || '';
+      b.addEventListener('click', () => openChannel(c.id, c.name));
+      parts.push(b);
+    }
+    if (state.subs.length > GUIDE_SUBS) {
+      const more = el('button', 'guide-item');
+      more.append(icon(guideAllSubs ? 'chevronUp' : 'chevronDown'), el('span', null, guideAllSubs ? 'Weniger anzeigen' : `${state.subs.length - GUIDE_SUBS} weitere anzeigen`));
+      more.addEventListener('click', () => {
+        guideAllSubs = !guideAllSubs;
+        renderGuide();
+      });
+      parts.push(more);
+    }
+  }
+  parts.push(el('hr'), entry(['settings', 'settings', 'Einstellungen']));
+  box.replaceChildren(...parts);
+}
+
+// ------------------------------------------------------------------ Seiten aus der Seitenleiste
+
+function bindPages() {
+  $('btnHistoryClear').addEventListener('click', async () => {
+    if (!window.confirm('Gesamten Verlauf löschen? „Weiter ansehen“ und die Empfehlungen daraus sind dann weg.')) return;
+    await gx.removeHistory(null);
+    toast('Verlauf gelöscht');
+    renderHistoryPage();
+  });
+}
+
+/** Shorts: neue von den Abos und welche, die bei ähnlichen Videos auftauchten. */
+async function renderShortsPage() {
+  const grid = $('shortsGrid');
+  if (!grid.childElementCount) $('shortsStatus').textContent = 'Lädt …';
+  const lib = await gx.library();
+  const subsKey = state.subs.map((c) => c.id).sort().join(',');
+  if (state.subs.length && (Date.now() - shortsFeedAt > 5 * 60 * 1000 || subsKey !== shortsFeedFor)) {
+    subsShorts = await gx.subscriptionShorts().catch(() => subsShorts);
+    shortsFeedAt = Date.now();
+    shortsFeedFor = subsKey;
+  }
+  if (state.view !== 'shorts') return;
+  const seen = new Set();
+  const list = [...(state.subs.length ? subsShorts : []), ...(lib.shorts ?? [])].filter((v) => v?.id && !seen.has(v.id) && seen.add(v.id));
+  grid.replaceChildren(...list.map((v) => videoCard({ ...v, isShort: true })));
+  $('shortsStatus').textContent = list.length ? '' : 'Noch keine Shorts – sie kommen von deinen Abos und tauchen bei ähnlichen Videos auf.';
+}
+
+/** Abos: alle Kanäle oben, darunter ihre neuesten Videos. */
+async function renderSubsPage() {
+  $('subsPageChips').replaceChildren(...state.subs.map((c) => subChip(c)));
+  $('subsPageHint').textContent = state.subs.length ? `${state.subs.length} ${state.subs.length === 1 ? 'Kanal' : 'Kanäle'}` : '';
+  const grid = $('subsPageGrid');
+  if (!state.subs.length) {
+    grid.replaceChildren();
+    $('subsPageStatus').textContent = 'Noch keine Abos – auf einer Kanalseite oder unter einem Video „Abonnieren“ klicken.';
+    return;
+  }
+  if (!grid.childElementCount) $('subsPageStatus').textContent = 'Lädt …';
+  try {
+    const videos = await gx.subscriptionFeed();
+    if (state.view !== 'subs') return;
+    grid.replaceChildren(...videos.map((v) => videoCard(v)));
+    $('subsPageStatus').textContent = videos.length ? '' : 'Noch keine neuen Videos';
+  } catch (err) {
+    $('subsPageStatus').textContent = 'Konnte nicht geladen werden: ' + cleanError(err);
+  }
+}
+
+/** Verlauf nach Tagen wie auf youtube.com (Heute, Gestern, Wochentag, Datum). */
+async function renderHistoryPage() {
+  const list = (await gx.history()).filter((h) => !isTwitch(h.video));
+  if (state.view !== 'history') return;
+  $('btnHistoryClear').hidden = !list.length;
+  const parts = [];
+  let lastDay = '';
+  for (const h of list) {
+    const day = dayLabel(h.watchedAt);
+    if (day !== lastDay) parts.push(el('h2', 'grid-head', (lastDay = day)));
+    parts.push(videoCard(h.video, { progress: h.durationMs > 0 ? h.positionMs / h.durationMs : null, historyId: h.video.id }));
+  }
+  $('historyGrid').replaceChildren(...parts);
+  $('historyStatus').textContent = list.length ? '' : state.settings?.historyEnabled === false ? 'Der Verlauf ist ausgeschaltet (Einstellungen → Verlauf speichern).' : 'Noch nichts angesehen.';
+}
+
+function dayLabel(ms) {
+  if (!ms) return 'Früher';
+  const day = (t) => new Date(t).setHours(0, 0, 0, 0);
+  const diff = Math.round((day(Date.now()) - day(ms)) / 86_400_000);
+  if (diff <= 0) return 'Heute';
+  if (diff === 1) return 'Gestern';
+  if (diff < 7) return new Date(ms).toLocaleDateString('de-DE', { weekday: 'long' });
+  return new Date(ms).toLocaleDateString('de-DE', diff > 300 ? { day: 'numeric', month: 'long', year: 'numeric' } : { day: 'numeric', month: 'long' });
+}
+
+let savedPlaylistIds = new Set();
+
+async function renderPlaylistsPage() {
+  const lib = await gx.library();
+  if (state.view !== 'playlists') return;
+  const list = lib.savedPlaylists ?? [];
+  savedPlaylistIds = new Set(list.map((p) => p.id));
+  $('playlistsGrid').replaceChildren(...list.map((p) => playlistCard(p)));
+  $('playlistsStatus').textContent = list.length ? '' : 'Noch keine Playlists gespeichert – auf einer Playlist-Seite „Speichern“ klicken.';
+}
+
+async function togglePlaylistSaved(d) {
+  const on = !savedPlaylistIds.has(d.id);
+  try {
+    const list = await gx.savePlaylist({ id: d.id, title: d.title, thumbnail: d.thumbnail, channelName: d.channelName, channelId: d.channelId, countText: d.countText, mix: d.mix }, on);
+    savedPlaylistIds = new Set(list.map((p) => p.id));
+    toast(on ? 'Unter „Playlists“ gespeichert' : 'Aus „Playlists“ entfernt');
+  } catch (err) {
+    toast('Speichern fehlgeschlagen: ' + cleanError(err));
+  }
+  renderPlaylistHead();
+}
+
+// ------------------------------------------------------------------ Zahnrad-Menü, Statistiken, Ambient Mode
+
+function openGear(page = 'main') {
+  const anchor = $('btnGear');
+  const tw = isTwitch(state.video);
+  const sub = (title) => ({ title, above: true, back: () => openGear('main'), cls: 'gear' });
+  if (page === 'quality') return openMenu(anchor, tw ? twitchQualityItems() : qualityItems(), sub('Qualität'));
+  if (page === 'speed') return openMenu(anchor, SPEEDS.map((x) => ({ label: x === 1 ? 'Standard' : speedLabel(x), checked: video.playbackRate === x, run: () => player.setSpeed(x) })), sub('Wiedergabegeschwindigkeit'));
+  if (page === 'captions') return openMenu(anchor, captionItems(), sub('Untertitel'));
+  if (page === 'audio') return openMenu(anchor, audioItems(), sub('Tonspur'));
+  const again = (fn) => () => {
+    fn();
+    openGear('main');
+  };
+  const items = [];
+  if (!tw) items.push({ icon: 'ambient', label: 'Ambient Mode', toggle: true, on: ambientOn(), keepOpen: true, run: again(() => setAmbient(!ambientOn())) });
+  if (!player.isLive) items.push({ icon: 'loop', label: 'Endlosschleife', toggle: true, on: video.loop, keepOpen: true, run: again(() => (video.loop = !video.loop)) });
+  if (state.captionTracks.length) {
+    const cur = state.captionTracks.find((t) => t.key === player.caption);
+    items.push({ icon: 'cc', label: `Untertitel (${state.captionTracks.length})`, value: cur ? cur.label : 'Aus', page: true, keepOpen: true, run: () => openGear('captions') });
+  }
+  if (!player.isLive) items.push({ icon: 'speed', label: 'Wiedergabegeschwindigkeit', value: video.playbackRate === 1 ? 'Standard' : speedLabel(video.playbackRate), page: true, keepOpen: true, run: () => openGear('speed') });
+  const audios = tw ? [] : player.audioTracks();
+  if (audios.length) {
+    const cur = audios.find((t) => t.active);
+    items.push({ icon: 'audio', label: 'Tonspur', value: cur ? audioName(cur) : '', page: true, keepOpen: true, run: () => openGear('audio') });
+  }
+  const h = Math.min(video.videoHeight, video.videoWidth) || player.currentHeight();
+  const quality = player.fixedHeight ? qualityLabel(player.fixedHeight) : `Automatisch${h ? ` (${qualityLabel(h)})` : ''}`;
+  items.push({ icon: 'tune', label: 'Qualität', value: quality, page: true, keepOpen: true, run: () => openGear('quality') });
+  items.push({ icon: 'stats', label: 'Statistiken für Interessierte', toggle: true, on: !$('stats').hidden, keepOpen: true, run: again(() => toggleStats()) });
+  openMenu(anchor, items, { above: true, cls: 'gear' });
+}
+
+let statsTimer = null;
+
+function toggleStats(force) {
+  const box = $('stats');
+  const show = force === undefined ? box.hidden : force;
+  box.hidden = !show || !state.video;
+  clearInterval(statsTimer);
+  if (!box.hidden) {
+    renderStats();
+    statsTimer = setInterval(renderStats, 1000);
+  }
+}
+
+/** "Statistiken für Interessierte" oben links im Video: Quelle, Auflösung, Codecs, Bitrate, Puffer, verworfene Bilder. */
+function renderStats() {
+  const box = $('stats');
+  const v = state.video;
+  if (!v) return toggleStats(false);
+  const st = player.stats();
+  const s = state.stream;
+  const kbit = (b) => (b ? `${Math.round(b / 1000).toLocaleString('de-DE')} kbit/s` : '–');
+  const stage = document.querySelector('.stage').getBoundingClientRect();
+  const kind = { sabr: 'SABR', progressive: 'Datei', twitch: 'HLS', dash: 'DASH', hls: 'HLS' }[s?.kind] ?? s?.kind ?? '–';
+  const rows = [
+    ['Video-ID', isTwitch(v) ? v.id.replace(/^twitch(-vod|-clip)?:/, '') : v.id],
+    ['Quelle', [kind, s?.client].filter(Boolean).join(' über ')],
+    ['Ansicht / Bilder', `${Math.round(stage.width)}×${Math.round(stage.height)}*${window.devicePixelRatio} / ${st.dropped ?? 0} verworfen von ${st.frames ?? 0}`],
+    ['Aktuell / Optimal', `${st.width}×${st.height}${st.frameRate ? '@' + Math.round(st.frameRate) : ''}${st.hdr && st.hdr !== 'SDR' ? ' ' + st.hdr : ''} / ${st.bestHeight ? qualityLabel(st.bestHeight) : '–'}${player.fixedHeight ? ' (fest)' : ''}`],
+    ['Lautstärke', player.userMuted ? 'stumm' : `${Math.round(video.volume * 100)} %`],
+    ['Codecs', [st.videoCodec, st.audioCodec].filter(Boolean).join(' / ') || '–'],
+    ['Bitrate', kbit(st.bitrate)],
+    ['Verbindung', kbit(st.estimate)],
+    ['Puffer', `${(st.bufferMs / 1000).toFixed(2)} s`],
+  ];
+  if (player.isLive) rows.push(['Hinter Live', `${(player.behindLiveMs / 1000).toFixed(1)} s`]);
+  const close = el('button', 'icon-btn stats-close');
+  close.title = 'Schließen';
+  close.append(icon('close'));
+  close.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleStats(false);
+  });
+  const list = el('dl');
+  for (const [k, val] of rows) list.append(el('dt', null, k), el('dd', null, val));
+  box.replaceChildren(close, list);
+}
+
+let ambientTimer = null;
+let ambientFresh = true;
+const ambientOn = () => state.settings?.ambientMode !== false;
+
+async function setAmbient(on) {
+  state.settings = { ...state.settings, ambientMode: on };
+  updateAmbient();
+  state.settings = await gx.setSettings({ ambientMode: on }).catch(() => state.settings);
+}
+
+function resetAmbient() {
+  ambientFresh = true;
+  const c = $('ambient');
+  c.getContext('2d').clearRect(0, 0, c.width, c.height);
+}
+
+/**
+ * Ambient Mode: das Bild alle paar Hundertstelsekunden winzig auf eine Leinwand malen (sanft überblendet) – stark
+ * weichgezeichnet und vergrößert ergibt das den Farbschein hinter dem Player. Nur in der Standardansicht.
+ */
+function updateAmbient() {
+  const c = $('ambient');
+  const want = ambientOn() && state.watch === 'full' && !state.fullscreen && !state.settings?.theater && Boolean(state.video) && !isTwitch(state.video);
+  c.hidden = !want;
+  clearInterval(ambientTimer);
+  ambientTimer = null;
+  if (!want) return;
+  const ctx = c.getContext('2d');
+  const draw = () => {
+    if (document.hidden || video.readyState < 2 || !video.videoWidth) return;
+    if (video.paused && !ambientFresh) return;
+    ctx.globalAlpha = ambientFresh ? 1 : 0.12;
+    try {
+      ctx.drawImage(video, 0, 0, c.width, c.height);
+      ambientFresh = false;
+    } catch {
+      // Bild gerade nicht lesbar – beim nächsten Mal
+    }
+  };
+  draw();
+  ambientTimer = setInterval(draw, 120);
+}
+
+// ------------------------------------------------------------------ Kinomodus, Bild im Bild, Miniplayer, Chat-Breite
+
+function setTheater(on) {
+  state.settings = { ...state.settings, theater: on };
+  applyTheater();
+  gx.setSettings({ theater: on }).then((s) => (state.settings = s), () => {});
+}
+
+function applyTheater() {
+  const on = Boolean(state.settings?.theater);
+  document.body.classList.toggle('theater', on);
+  setIcon($('btnTheater'), on ? 'theaterExit' : 'theater');
+  $('btnTheater').title = on ? 'Standardansicht (t)' : 'Kinomodus (t)';
+  updateAmbient();
+}
+
+async function togglePip() {
+  try {
+    if (document.pictureInPictureElement) await document.exitPictureInPicture();
+    else await video.requestPictureInPicture();
+  } catch (err) {
+    toast('Bild im Bild geht gerade nicht: ' + cleanError(err));
+  }
+}
+
+function renderMiniInfo() {
+  const v = state.video;
+  $('miniTitle').textContent = v ? displayTitle(v) || v.title || '' : '';
+  $('miniChannel').textContent = v?.channelName || state.details?.channelName || '';
+}
+
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), Math.max(lo, hi));
+const MINI_POS = 'gx.miniPos';
+let miniDragged = false;
+
+/** Miniplayer dorthin, wo man ihn zuletzt hingezogen hat (Abstand zum rechten und unteren Rand). */
+function placeMini() {
+  const w = $('watch');
+  let pos = null;
+  try {
+    pos = JSON.parse(localStorage.getItem(MINI_POS) || 'null');
+  } catch {
+    pos = null;
+  }
+  if (!pos) {
+    w.style.right = w.style.bottom = '';
+    return;
+  }
+  const r = w.getBoundingClientRect();
+  w.style.right = clamp(pos.right, 8, window.innerWidth - r.width - 8) + 'px';
+  w.style.bottom = clamp(pos.bottom, 8, window.innerHeight - r.height - 8) + 'px';
+}
+
+function bindMiniDrag() {
+  const w = $('watch');
+  w.addEventListener('pointerdown', (e) => {
+    if (state.watch !== 'mini' || e.button !== 0 || e.target.closest('button')) return;
+    const r = w.getBoundingClientRect();
+    const start = { x: e.clientX, y: e.clientY, right: window.innerWidth - r.right, bottom: window.innerHeight - r.bottom };
+    let moved = false;
+    const move = (ev) => {
+      const dx = ev.clientX - start.x;
+      const dy = ev.clientY - start.y;
+      if (!moved && Math.hypot(dx, dy) < 5) return;
+      moved = true;
+      w.classList.add('dragging');
+      w.style.right = clamp(start.right - dx, 8, window.innerWidth - r.width - 8) + 'px';
+      w.style.bottom = clamp(start.bottom - dy, 8, window.innerHeight - r.height - 8) + 'px';
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      w.classList.remove('dragging');
+      if (!moved) return;
+      localStorage.setItem(MINI_POS, JSON.stringify({ right: parseFloat(w.style.right), bottom: parseFloat(w.style.bottom) }));
+      // Der Klick nach dem Ziehen soll den Player nicht vergrößern
+      miniDragged = true;
+      setTimeout(() => (miniDragged = false), 0);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  });
+  $('miniInfo').addEventListener('click', () => {
+    if (state.watch === 'mini' && !miniDragged) setWatch('full');
+  });
+  window.addEventListener('resize', () => state.watch === 'mini' && placeMini());
+}
+
+const CHAT_WIDTH = 'gx.chatWidth';
+
+function applyChatWidth(px = Number(localStorage.getItem(CHAT_WIDTH)) || 340) {
+  document.body.style.setProperty('--chat-w', clamp(Math.round(px), 260, 640) + 'px');
+}
+
+/** Chat-Breite per Ziehen am linken Rand (Doppelklick: zurück auf Standard). */
+function bindChatResize() {
+  const handle = $('chatResize');
+  handle.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    document.body.classList.add('resizing');
+    const move = (ev) => applyChatWidth(window.innerWidth - ev.clientX);
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      document.body.classList.remove('resizing');
+      localStorage.setItem(CHAT_WIDTH, String(parseInt(document.body.style.getPropertyValue('--chat-w'), 10) || 340));
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+  });
+  handle.addEventListener('dblclick', () => {
+    localStorage.removeItem(CHAT_WIDTH);
+    applyChatWidth(340);
+  });
 }
 
 boot().catch((err) => {

@@ -17,6 +17,10 @@ export const DEFAULT_SETTINGS = {
   dearrow: false, // DeArrow: Titel und Vorschaubilder ohne Clickbait (Community)
   returnDislike: false, // Return YouTube Dislike: Dislike-Zahl im Info-Bereich
   showShorts: true, // Shorts-Reihen auf der Startseite, in der Suche und im Kanal
+  theater: false, // Kinomodus: Video über die ganze Breite (Taste t)
+  ambientMode: true, // Ambient Mode: Farbschein des Videos hinter dem Player (wie youtube.com)
+  guideMini: false, // YouTube-Seitenleiste eingeklappt (nur Symbole)
+  castBanner: true, // Hinweis "Streamen vom Handy" auf der Startseite
   volume: 100,
   speed: 1,
   fullscreenOnCast: false,
@@ -33,6 +37,7 @@ export const DEFAULT_SETTINGS = {
   twitchProxyMode: 'fallback',
   twitchProxyUrl: '', // eigene Proxy-Adressen (mehrere mit Leerzeichen/Komma); leer = luminous.dev
   twitchEnhanced: false, // Twitch in 1440p / HEVC / AV1 anfragen (Enhanced Broadcasting), sonst nur H.264
+  twitchPreview: true, // stumme Live-Vorschau im Titelbild der Twitch-Startseite
   twitchNotify: true, // Benachrichtigung, wenn ein Twitch-Favorit (Stern) live geht
   twitchNotifyFollowed: false, // ... auch für alle gefolgten Kanäle
   twitchFollowRaids: true, // bei einem Raid des laufenden Kanals zum Ziel mitgehen (wie twitch.tv)
@@ -100,6 +105,8 @@ export class Store {
     this.twitchFollows = Array.isArray(lib.twitchFollows) ? lib.twitchFollows : [];
     // Twitch-Favoriten (Stern) – nur auf diesem PC, unabhängig vom Folgen
     this.twitchFavorites = Array.isArray(lib.twitchFavorites) ? lib.twitchFavorites : [];
+    // Gespeicherte YouTube-Playlists: { id, title, thumbnail, channelName, channelId, countText, mix, since }
+    this.savedPlaylists = Array.isArray(lib.savedPlaylists) ? lib.savedPlaylists : [];
     let dirty = false;
     if (!this.settings.deviceId) {
       this.settings.deviceId = randomUUID();
@@ -151,7 +158,7 @@ export class Store {
   saveLibraryNow() {
     clearTimeout(this.libraryTimer);
     try {
-      writeJson(this.libraryFile, { history: this.history, recommendations: this.recommendations, shortRecommendations: this.shortRecommendations, searchHistory: this.searchHistory, twitchSearchHistory: this.twitchSearchHistory, subscriptions: this.subscriptions, twitchFollows: this.twitchFollows, twitchFavorites: this.twitchFavorites });
+      writeJson(this.libraryFile, { history: this.history, recommendations: this.recommendations, shortRecommendations: this.shortRecommendations, searchHistory: this.searchHistory, twitchSearchHistory: this.twitchSearchHistory, subscriptions: this.subscriptions, twitchFollows: this.twitchFollows, twitchFavorites: this.twitchFavorites, savedPlaylists: this.savedPlaylists });
     } catch (err) {
       // Läuft aus einem Timer: eine Ausnahme hier brächte Electrons Absturz-Dialog. Beim nächsten Mal klappt es
       console.warn('[speicher] Bibliothek nicht gespeichert', err?.message ?? err);
@@ -207,6 +214,27 @@ export class Store {
     this.recommendations = merge(this.recommendations, fresh.filter((v) => !v.isShort).slice(0, 12), MAX_RECOMMENDATIONS);
     this.shortRecommendations = merge(this.shortRecommendations, fresh.filter((v) => v.isShort).slice(0, 10), MAX_SHORT_RECOMMENDATIONS);
     this.saveLibrarySoon();
+  }
+
+  /** Playlist merken (Seitenleiste "Playlists") oder vergessen. */
+  setPlaylistSaved(playlist, on) {
+    const id = typeof playlist?.id === 'string' ? playlist.id.slice(0, 64) : '';
+    if (!/^[\w-]{10,64}$/.test(id)) return this.savedPlaylists;
+    const rest = this.savedPlaylists.filter((p) => p.id !== id);
+    const str = (v, max = 200) => (typeof v === 'string' ? v.slice(0, max) : '');
+    const entry = {
+      id,
+      title: str(playlist.title),
+      thumbnail: /^https:\/\//.test(playlist.thumbnail ?? '') ? str(playlist.thumbnail, 500) : null,
+      channelName: str(playlist.channelName, 100),
+      channelId: /^UC[\w-]{22}$/.test(playlist.channelId ?? '') ? playlist.channelId : null,
+      countText: str(playlist.countText, 60),
+      mix: playlist.mix === true,
+      since: Date.now(),
+    };
+    this.savedPlaylists = on ? [entry, ...rest].slice(0, 200) : rest;
+    this.saveLibrarySoon();
+    return this.savedPlaylists;
   }
 
   isSubscribed(id) {

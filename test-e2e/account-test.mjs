@@ -109,13 +109,13 @@ fs.writeFileSync(path.join(ud, 'account.json'), JSON.stringify({ since: Date.now
   if (expired) {
     assert.equal(await win.locator('#btnSignIn').isVisible(), true);
     assert.equal(await win.locator('#btnSignIn').textContent(), 'Neu anmelden');
-    await win.click('#btnBack').catch(() => {});
+    await win.evaluate(() => document.getElementById('btnBack').click());
     const row2 = await openSettings(win);
     assert.match(await row2.textContent(), /Anmeldung abgelaufen/);
     await app.evaluate(({ session }) => session.fromPartition('persist:gx-google').cookies.flushStore());
   } else {
     // Abmelden löscht die Cookies
-    await win.click('#btnBack').catch(() => {});
+    await win.evaluate(() => document.getElementById('btnBack').click());
     const row2 = await openSettings(win);
     await row2.locator('button', { hasText: 'Abmelden' }).click();
     await row2.locator('button', { hasText: 'Mit dem Handy anmelden' }).waitFor();

@@ -41,6 +41,22 @@ function errorDetail(err) {
 }
 const SAVE_EVERY_MS = 10000;
 
+/** Twitch-Master-Playlist ohne die Variante "nur Ton" (samt ihrer Adresse). */
+export function stripAudioOnly(text) {
+  if (!text.includes('audio_only')) return text;
+  const lines = text.split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^#EXT-X-STREAM-INF:/.test(lines[i]) && /audio_only/.test(lines[i])) {
+      i++; // dazugehörige Adresse auch
+      continue;
+    }
+    if (/^#EXT-X-MEDIA:/.test(lines[i]) && /audio_only/.test(lines[i])) continue;
+    out.push(lines[i]);
+  }
+  return out.join('\n');
+}
+
 export class Player {
   constructor(video, { onStatus, onSkip, onTracks, onStalled } = {}) {
     this.video = video;
@@ -210,18 +226,8 @@ export class Player {
   #filterResponse(type, response) {
     if (type !== shaka.net.NetworkingEngine.RequestType.MANIFEST || !/usher\.ttvnw\.net\//.test(response.uri ?? '')) return;
     const text = new TextDecoder().decode(response.data);
-    if (!text.includes('audio_only')) return;
-    const lines = text.split('\n');
-    const out = [];
-    for (let i = 0; i < lines.length; i++) {
-      if (/^#EXT-X-STREAM-INF:/.test(lines[i]) && /audio_only/.test(lines[i])) {
-        i++; // dazugehörige Adresse auch
-        continue;
-      }
-      if (/^#EXT-X-MEDIA:/.test(lines[i]) && /audio_only/.test(lines[i])) continue;
-      out.push(lines[i]);
-    }
-    response.data = new TextEncoder().encode(out.join('\n')).buffer;
+    const out = stripAudioOnly(text);
+    if (out !== text) response.data = new TextEncoder().encode(out).buffer;
   }
 
   /**
@@ -675,6 +681,30 @@ export class Player {
     if (!want || list.length < 2) return;
     const pick = list.find((t) => t.label === want.label) ?? list.find((t) => t.roles?.includes('main') && (!want.lang || t.language === want.lang));
     if (pick && !pick.active) this.shaka.selectAudioTrack(pick);
+  }
+
+  /** "Statistiken für Interessierte": Auflösung, Bildrate, Codecs, Bitrate, Schätzung der Leitung, Puffer, verworfene Bilder. */
+  stats() {
+    const s = this.shaka?.getStats?.() ?? {};
+    const tracks = this.shaka?.getVariantTracks?.() ?? [];
+    const active = tracks.find((t) => t.active) ?? null;
+    const q = this.video.getVideoPlaybackQuality?.() ?? null;
+    const best = tracks.reduce((a, t) => (t.height > (a?.height ?? 0) ? t : a), null);
+    const num = (v) => (Number.isFinite(v) && v > 0 ? v : null);
+    return {
+      width: this.video.videoWidth,
+      height: this.video.videoHeight,
+      frameRate: num(active?.frameRate),
+      hdr: active?.hdr ?? null,
+      videoCodec: active?.videoCodec ?? null,
+      audioCodec: active?.audioCodec ?? null,
+      bitrate: num(active?.bandwidth) ?? num(s.streamBandwidth),
+      estimate: num(s.estimatedBandwidth),
+      dropped: q?.droppedVideoFrames ?? null,
+      frames: q?.totalVideoFrames ?? null,
+      bufferMs: Math.max(0, this.bufferedMs - this.positionMs),
+      bestHeight: best?.height ?? null,
+    };
   }
 
   currentHeight() {

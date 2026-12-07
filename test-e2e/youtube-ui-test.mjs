@@ -1,5 +1,6 @@
-// Prüft die YouTube-Oberfläche im echten Programm: Info-Leiste (Beschreibung, Kapitel, Kommentare),
-// Untertitel, Vorschaubilder auf der Zeitleiste, Suchfilter, Playlists, "Entdecken", SponsorBlock und Livestreams (zurückspulen).
+// Prüft die YouTube-Oberfläche im echten Programm: Wiedergabeseite (Infos unter dem Video, Empfehlungen, Zahnrad-Menü,
+// Statistiken, Kinomodus, Miniplayer), Beschreibung, Kapitel, Kommentare, Untertitel, Vorschaubilder auf der Zeitleiste,
+// Suchfilter, Playlists (speichern), Seitenleiste (Verlauf, Playlists), "Entdecken", SponsorBlock und Livestreams.
 // Das Fenster bleibt unsichtbar und ohne Ton (stiehlt keinen Fokus); Bilder landen in test-e2e/out/.
 import { _electron as electron } from 'playwright-core';
 import fs from 'node:fs';
@@ -67,7 +68,10 @@ try {
     await win.waitForFunction(() => document.querySelectorAll('#playlistGrid .card').length > 0, null, { timeout: 30000 }).catch(() => {});
     const items = await win.locator('#playlistGrid .card').count();
     check(items > 0, `Playlist-Seite mit ${items} Videos`);
-    check((await win.locator('#playlistHead .playlist-actions .pill').count()) === 2, 'Knöpfe "Alle abspielen" und "Zufällig"');
+    check((await win.locator('#playlistHead .playlist-actions .pill').count()) === 3, 'Knöpfe "Alle abspielen", "Zufällig" und "Speichern"');
+    await win.click('#playlistHead .playlist-actions .pill:has-text("Speichern")');
+    await win.waitForSelector('#playlistHead .playlist-actions .pill:has-text("Gespeichert")', { timeout: 10000 }).catch(() => {});
+    check((await win.locator('#playlistHead .playlist-actions .pill:has-text("Gespeichert")').count()) === 1, 'Playlist gespeichert');
     await win.screenshot({ path: path.join(out, 'yt-3-playlist.png') });
   }
 
@@ -76,6 +80,17 @@ try {
   await win.evaluate((id) => window.gx.play({ id, title: '', channelName: '', channelId: null, thumbnail: null, durationSec: -1, isLive: false }, null), VIDEO);
   await win.waitForFunction(() => document.querySelector('#video').currentTime > 1, null, { timeout: 90000 });
   check(true, 'Video läuft');
+
+  // Wiedergabeseite wie youtube.com/watch: Player oben links, Empfehlungen rechts
+  await win.waitForFunction(() => document.querySelectorAll('#relatedList .rel-item').length > 3, null, { timeout: 30000 }).catch(() => {});
+  const page = await win.evaluate(() => ({
+    view: document.querySelector('.view.active')?.id,
+    slot: document.getElementById('watch').parentElement?.id,
+    related: document.querySelectorAll('#relatedList .rel-item').length,
+    side: document.getElementById('watchSide').getBoundingClientRect().left > document.getElementById('playerSlot').getBoundingClientRect().right,
+  }));
+  check(page.view === 'view-watch' && page.slot === 'playerSlot', 'Video auf der Wiedergabeseite');
+  check(page.related > 3 && page.side, `Empfehlungen rechts neben dem Video (${page.related})`);
   await win.waitForFunction(() => document.querySelectorAll('#seekChapters div').length > 0, null, { timeout: 30000 }).catch(() => {});
   const ticks = await win.locator('#seekChapters div').count();
   check(ticks > 0, `Kapitel-Striche auf der Zeitleiste (${ticks})`);
@@ -103,9 +118,39 @@ try {
   check(shaka, 'Untertitel aktiv (CC markiert)');
   log('Untertitel-Cues im Video:', cues);
 
-  // Info-Leiste mit Beschreibung, Kapiteln und Kommentaren
-  await win.keyboard.press('i');
-  await win.waitForSelector('#infoPanel:not([hidden]) .info-title', { timeout: 20000 });
+  // Zahnrad-Menü: Geschwindigkeit und Statistiken
+  await win.mouse.move(500, 300);
+  await win.click('#btnGear');
+  const gear = await win.locator('#menu.gear .menu-label').allTextContents();
+  check(['Qualität', 'Wiedergabegeschwindigkeit', 'Statistiken für Interessierte'].every((l) => gear.includes(l)), `Zahnrad-Menü: ${gear.join(' | ')}`);
+  await win.click('#menu .menu-row:has-text("Wiedergabegeschwindigkeit")');
+  await win.click('#menu button:has-text("1,5×")');
+  check((await win.evaluate(() => document.querySelector('#video').playbackRate)) === 1.5, 'Geschwindigkeit 1,5× über das Zahnrad');
+  await win.evaluate(() => (document.querySelector('#video').playbackRate = 1));
+  await win.click('#btnGear');
+  await win.click('#menu .menu-row:has-text("Statistiken")');
+  await win.waitForSelector('#stats:not([hidden]) dl', { timeout: 5000 }).catch(() => {});
+  const statsText = (await win.textContent('#stats').catch(() => '')) ?? '';
+  check(/Codecs/.test(statsText) && /\d+×\d+/.test(statsText), 'Statistiken für Interessierte');
+  await win.screenshot({ path: path.join(out, 'yt-4b-stats.png') });
+  await win.keyboard.press('Escape');
+  await win.keyboard.press('Escape');
+  check(await win.evaluate(() => document.getElementById('stats').hidden && document.getElementById('menu').hidden), 'Esc schließt Menü und Statistiken');
+
+  // Kinomodus (t): Video über die ganze Breite, Empfehlungen darunter
+  await win.keyboard.press('t');
+  await sleep(300);
+  check(await win.evaluate(() => document.body.classList.contains('theater') && document.getElementById('playerSlot').getBoundingClientRect().width >= window.innerWidth - 20), 'Kinomodus (t): Video über die ganze Breite');
+  await win.screenshot({ path: path.join(out, 'yt-4c-theater.png') });
+  await win.keyboard.press('t');
+  await sleep(300);
+  check(await win.evaluate(() => !document.body.classList.contains('theater')), 'Kinomodus wieder aus');
+
+  // Beschreibung, Kapitel und Kommentare unter dem Video – Kommentare laden beim Hinscrollen
+  await win.waitForSelector('#infoPanel .info-title', { timeout: 20000 });
+  await win.waitForFunction(() => Boolean(document.querySelector('.desc-box .info-desc')), null, { timeout: 20000 }).catch(() => {});
+  await win.click('.desc-box .desc-toggle');
+  await win.evaluate(() => document.getElementById('infoComments').scrollIntoView());
   await win.waitForFunction(() => document.querySelectorAll('#infoComments .comment').length > 0, null, { timeout: 40000 }).catch(() => {});
   const info = await win.evaluate(() => ({
     title: document.querySelector('.info-title')?.textContent,
@@ -113,8 +158,7 @@ try {
     desc: document.querySelector('.info-desc')?.textContent.length ?? 0,
     links: document.querySelectorAll('.info-desc .rich-link, .info-desc .rich-time').length,
     comments: document.querySelectorAll('#infoComments .comment').length,
-    likes: document.querySelector('.info-chips')?.textContent ?? '',
-    channel: document.querySelector('.info-channel b')?.textContent,
+    channel: document.querySelector('.info-channel #vChannel')?.textContent,
   }));
   check(Boolean(info.title), `Info: Titel "${info.title?.slice(0, 50)}"`);
   check(info.chapters > 1, `Info: ${info.chapters} Kapitel`);
@@ -143,6 +187,33 @@ try {
   check(/Neueste/.test(await win.textContent('.comments-head .pill')), 'Kommentare: neueste zuerst');
   await win.screenshot({ path: path.join(out, 'yt-6-comments.png') });
 
+  // Miniplayer (i): zurück zur vorigen Seite, das Video läuft beim Umhängen weiter
+  const tMini = await win.evaluate(() => document.querySelector('#video').currentTime);
+  await win.evaluate(() => document.querySelector('#watch').focus());
+  await win.keyboard.press('i');
+  await win.waitForFunction(() => document.getElementById('watch').classList.contains('mini'), null, { timeout: 5000 }).catch(() => {});
+  await sleep(1500);
+  const mini = await win.evaluate(() => ({ view: document.querySelector('.view.active')?.id, t: document.querySelector('#video').currentTime, paused: document.querySelector('#video').paused }));
+  check(mini.view !== 'view-watch', `Miniplayer (i): zurück zu ${mini.view}`);
+  check(!mini.paused && mini.t > tMini + 0.8, 'Video läuft im Miniplayer weiter');
+
+  // Seitenleiste: Verlauf und gespeicherte Playlists
+  await win.click('#ytGuide .guide-item:has-text("Verlauf")');
+  await win.waitForFunction(() => document.querySelectorAll('#historyGrid .card').length > 0, null, { timeout: 10000 }).catch(() => {});
+  check((await win.locator('#historyGrid .card').count()) > 0, 'Seitenleiste → Verlauf zeigt das Video');
+  await win.click('#ytGuide .guide-item:has-text("Playlists")');
+  await win.waitForFunction(() => document.querySelectorAll('#playlistsGrid .card').length > 0, null, { timeout: 10000 }).catch(() => {});
+  check((await win.locator('#playlistsGrid .card').count()) === (playlists ? 1 : 0), 'Seitenleiste → Playlists zeigt die gespeicherte');
+  await win.screenshot({ path: path.join(out, 'yt-6b-playlists.png') });
+  // Zurück wie im Browser (Alt+←)
+  await win.evaluate(() => document.activeElement?.blur());
+  await win.keyboard.press('Alt+ArrowLeft');
+  await sleep(300);
+  check((await win.evaluate(() => document.querySelector('.view.active')?.id)) === 'view-history', 'Alt+← geht zur vorigen Seite');
+  await win.click('#miniInfo');
+  await win.waitForFunction(() => document.querySelector('#view-watch.active') && document.getElementById('watch').classList.contains('full'), null, { timeout: 5000 }).catch(() => {});
+  check(await win.evaluate(() => Boolean(document.querySelector('#view-watch.active')) && document.getElementById('watch').classList.contains('full')), 'Klick auf den Miniplayer öffnet die Wiedergabeseite');
+
   // ------------------------------------------------------------ SponsorBlock: Highlight, "ganzes Video", Rückgängig
   const SB_VIDEO = process.env.UI_SB_VIDEO || 'vDmjw-c_R2k';
   log('SponsorBlock', SB_VIDEO);
@@ -153,7 +224,7 @@ try {
   check(segs > 0, `SponsorBlock-Abschnitte auf der Zeitleiste (${segs})`);
   check(!(await win.locator('#seekHighlight').isHidden()), 'Highlight-Markierung auf der Zeitleiste');
   await win.waitForFunction(() => /Gesponsert|Eigenwerbung|Exklusiv/.test(document.querySelector('.info-chips')?.textContent ?? ''), null, { timeout: 20000 }).catch(() => {});
-  check(/Gesponsert|Eigenwerbung|Exklusiv/.test((await win.textContent('.info-chips').catch(() => '')) ?? ''), 'Hinweis "ganzes Video" in der Info-Leiste');
+  check(/Gesponsert|Eigenwerbung|Exklusiv/.test((await win.textContent('.info-chips').catch(() => '')) ?? ''), 'Hinweis "ganzes Video" in der Beschreibung');
   await win.click('.info-chips .chip.action');
   await sleep(1500);
   const atHighlight = await win.evaluate(() => document.querySelector('#video').currentTime);
@@ -190,8 +261,8 @@ try {
   await sleep(500);
   check((await win.evaluate(() => window.gx.settings().then((s) => s.dearrow && s.returnDislike))) === true, 'DeArrow und Dislikes in den Einstellungen eingeschaltet');
   await win.evaluate((id) => window.gx.play({ id, title: '', channelName: '', channelId: null, thumbnail: null, durationSec: -1, isLive: false }, null), VIDEO);
-  await win.waitForFunction(() => document.querySelectorAll('.info-chips .chip').length >= 2 && document.querySelector('.info-chips').innerHTML.includes('M15 3H6'), null, { timeout: 40000 }).catch(() => {});
-  check((await win.evaluate(() => document.querySelector('.info-chips')?.innerHTML.includes('M15 3H6'))) === true, 'Dislike-Zahl in der Info-Leiste');
+  await win.waitForFunction(() => Boolean(document.querySelector('.like-pill .dislike')), null, { timeout: 40000 }).catch(() => {});
+  check((await win.evaluate(() => /\d/.test(document.querySelector('.like-pill .dislike')?.textContent ?? ''))) === true, 'Dislike-Zahl neben dem Daumen'); 
   // Für DeArrow eine Suche mit vielen Einreichungen (MrBeast)
   await win.keyboard.press('Escape');
   await win.fill('#searchInput', 'MrBeast');

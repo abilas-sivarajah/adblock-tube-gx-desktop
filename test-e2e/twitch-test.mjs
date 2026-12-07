@@ -64,8 +64,9 @@ try {
   await shot(win, 'twitch-live.png');
   // Qualität: Twitch-Stufen, ohne "nur Ton"
   await win.mouse.move(400, 400);
-  await win.click('#btnQuality');
-  const quality = await win.locator('#menu button').allTextContents();
+  await win.click('#btnGear');
+  await win.click('#menu .menu-row:has-text("Qualität")');
+  const quality = await win.locator('#menu button:not(.menu-back)').allTextContents();
   const note = await win.locator('#menu .menu-note').textContent();
   console.log('[qualität]', quality.join(' | '), '|', note.replace(/\n/g, ' / '));
   assert.ok(quality.some((q) => /^.?\d{3,4}p/.test(q)));

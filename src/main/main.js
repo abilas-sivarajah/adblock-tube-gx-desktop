@@ -1101,7 +1101,10 @@ function setupIpc() {
     broadcastState();
     return s;
   });
-  ipcMain.handle('library:get', () => ({ history: store.history.slice(0, 60), recommendations: store.recommendations.slice(0, 60), shorts: store.shortRecommendations.slice(0, 30), searchHistory: store.searchHistory, twitchSearchHistory: store.twitchSearchHistory }));
+  ipcMain.handle('library:get', () => ({ history: store.history.slice(0, 60), recommendations: store.recommendations.slice(0, 60), shorts: store.shortRecommendations.slice(0, 30), searchHistory: store.searchHistory, twitchSearchHistory: store.twitchSearchHistory, savedPlaylists: store.savedPlaylists }));
+  // Seite "Verlauf": mehr Einträge als die Startseite braucht
+  ipcMain.handle('library:history', () => store.history.slice(0, 300));
+  ipcMain.handle('library:savePlaylist', (_e, playlist, on) => store.setPlaylistSaved(playlist, on === true));
   ipcMain.handle('library:removeHistory', (_e, id) => {
     store.removeHistory(typeof id === 'string' ? id : null);
     return true;
@@ -1253,6 +1256,8 @@ function setupIpc() {
   ipcMain.handle('tw:categoryClips', (_e, name, period, language) => TW.categoryClips(String(name), { period: String(period ?? ''), language: String(language ?? '') }));
   ipcMain.handle('tw:categoryVideos', (_e, name, language) => TW.categoryVideos(String(name), { language: String(language ?? '') }));
   ipcMain.handle('tw:channel', (_e, login) => TW.channel(String(login)));
+  ipcMain.handle('tw:about', (_e, login) => TW.channelAbout(String(login)));
+  ipcMain.handle('tw:preview', (_e, login) => (store.settings.twitchPreview === false ? null : TW.previewUrl(String(login))));
   ipcMain.handle('tw:channelMore', (_e, login, cursor, type) => TW.channelMore(String(login), String(cursor), String(type ?? 'all')));
   ipcMain.handle('tw:channelVideos', (_e, login, type) => TW.channelVideos(String(login), { type: String(type ?? 'all') }));
   ipcMain.handle('tw:channelClips', (_e, login, period) => TW.channelClips(String(login), { period: String(period ?? '') }));

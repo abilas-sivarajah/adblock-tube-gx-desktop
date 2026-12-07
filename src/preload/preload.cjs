@@ -17,6 +17,8 @@ contextBridge.exposeInMainWorld('gx', {
   setSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
   library: () => ipcRenderer.invoke('library:get'),
   removeHistory: (id) => ipcRenderer.invoke('library:removeHistory', id),
+  history: () => ipcRenderer.invoke('library:history'),
+  savePlaylist: (playlist, on) => ipcRenderer.invoke('library:savePlaylist', playlist, on),
 
   session: () => ipcRenderer.invoke('session:get'),
   play: (video, queue, startMs) => ipcRenderer.send('session:play', video, queue, startMs),
@@ -76,6 +78,8 @@ contextBridge.exposeInMainWorld('gx', {
   twitchCategoryClips: (name, period, language) => ipcRenderer.invoke('tw:categoryClips', name, period, language),
   twitchCategoryVideos: (name, language) => ipcRenderer.invoke('tw:categoryVideos', name, language),
   twitchChannel: (login) => ipcRenderer.invoke('tw:channel', login),
+  twitchAbout: (login) => ipcRenderer.invoke('tw:about', login),
+  twitchPreview: (login) => ipcRenderer.invoke('tw:preview', login),
   twitchChannelMore: (login, cursor, type) => ipcRenderer.invoke('tw:channelMore', login, cursor, type),
   twitchChannelVideos: (login, type) => ipcRenderer.invoke('tw:channelVideos', login, type),
   twitchChannelClips: (login, period) => ipcRenderer.invoke('tw:channelClips', login, period),

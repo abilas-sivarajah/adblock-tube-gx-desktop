@@ -326,6 +326,8 @@ export function toVideo(node) {
       publishedText: parts.find((p) => PUBLISHED_TEXT.test(p)) || '',
       isLive: live,
       isShort: node.content_type === 'SHORT',
+      // Rundes Kanalbild neben dem Titel (wie auf youtube.com)
+      channelAvatar: node.metadata?.image?.type === 'DecoratedAvatarView' ? bestThumb(node.metadata.image.avatar?.image) : null,
     };
   }
   if (node.type === 'ShortsLockupView') {
@@ -359,6 +361,8 @@ export function toVideo(node) {
     publishedText: text(node.published),
     isLive: Boolean(node.is_live),
     isShort: node.type === 'ReelItem',
+    channelAvatar: bestThumb(node.author?.thumbnails),
+    verified: Boolean(node.author?.is_verified || node.author?.is_verified_artist),
   };
 }
 
@@ -602,6 +606,7 @@ export function detailsFrom(id, info) {
     channelId: channelIdOf(owner?.id),
     channelAvatar: bestThumb(owner?.thumbnails),
     subscribersText: text(s?.owner?.subscriber_count),
+    channelVerified: Boolean(owner?.is_verified || owner?.is_verified_artist),
     thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
     durationSec: -1,
     viewsText,

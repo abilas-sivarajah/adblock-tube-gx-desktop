@@ -509,6 +509,31 @@ export async function channel(login) {
   };
 }
 
+/** "Über …" unter dem Stream: Beschreibung und Kanal-Panels (Bild, Titel, Text, Link) wie auf twitch.tv. */
+export async function channelAbout(login) {
+  if (!validLogin(login)) throw new TwitchError('Ungültiger Kanal');
+  const data = await gql(
+    `query($login: String!) { user(login: $login) { id description panels { id type ... on DefaultPanel { title description imageURL linkURL altText } } } }`,
+    { login: login.toLowerCase() },
+  );
+  const u = data.user;
+  if (!u) throw new TwitchError('Kanal nicht gefunden');
+  const https = (url) => (typeof url === 'string' && /^https?:\/\//i.test(url) ? url.replace(/^http:/i, 'https:') : null);
+  const panels = (Array.isArray(u.panels) ? u.panels : [])
+    .filter((p) => p?.type === 'DEFAULT')
+    .map((p) => ({
+      id: String(p.id ?? ''),
+      title: String(p.title ?? '').slice(0, 200),
+      text: String(p.description ?? '').slice(0, 3000),
+      image: https(p.imageURL),
+      link: https(p.linkURL),
+      alt: String(p.altText ?? '').slice(0, 200),
+    }))
+    .filter((p) => p.title || p.text || p.image)
+    .slice(0, 30);
+  return { description: String(u.description ?? '').slice(0, 1000), panels };
+}
+
 /** VODs eines Kanals, nach Art gefiltert ([type]: all | archive | highlight | upload), mit Weiterblättern. */
 export async function channelVideos(login, { type = 'all', cursor = null } = {}) {
   if (!validLogin(login)) throw new TwitchError('Ungültiger Kanal');
@@ -692,6 +717,19 @@ export function clipSource(clip, maxHeight = 1080) {
   u.searchParams.set('sig', tok.signature);
   u.searchParams.set('token', tok.value);
   return { url: u.toString(), height: pick.height };
+}
+
+/**
+ * Stumme Vorschau im Titelbild der Startseite: anonym (zählt nicht als Zuschauer des Kontos) und als Player
+ * "autoplay" wie bei twitch.tv – 360p, in der Regel ohne Werbung.
+ */
+export async function previewUrl(login) {
+  if (!validLogin(login)) throw new TwitchError('Ungültiger Kanal');
+  const name = login.toLowerCase();
+  const data = await gql(TOKEN_QUERY, { isLive: true, login: name, isVod: false, vodID: '', playerType: 'autoplay', platform: 'android' }, { auth: false, clientId: WEB_CLIENT });
+  const tok = data.streamPlaybackAccessToken;
+  if (!tok?.value || !tok.signature || tok.authorization?.isForbidden) throw new TwitchError('Keine Vorschau');
+  return usherUrl({ login: name, token: tok });
 }
 
 /**
