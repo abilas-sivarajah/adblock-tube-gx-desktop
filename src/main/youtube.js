@@ -991,13 +991,18 @@ export function withPlayerLock(fn, ctx = null, maxMs = LOCK_MAX_MS) {
   // der Nächste wartet auf den Vorgänger und auf diesen hier – auch wenn dieser aufhört zu warten
   playerLock = prev.then(() => mine);
   return (async () => {
+    // Eigener Zeitgeber statt AbortSignal.timeout(): dessen Timer hält Node nicht am Laufen (unref) –
+    // ohne andere Arbeit endet der Prozess, bevor das Zeitlimit greift (so scheiterte der Test in der CI).
+    const timeout = new AbortController();
+    let timer = null;
     try {
       await untilAborted(prev, ctx?.signal, ctx);
-      const timeout = AbortSignal.timeout(maxMs);
-      const signal = ctx?.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+      timer = setTimeout(() => timeout.abort(), maxMs);
+      const signal = ctx?.signal ? AbortSignal.any([ctx.signal, timeout.signal]) : timeout.signal;
       const inner = ctx ? Object.create(ctx, { signal: { value: signal } }) : { signal };
       return await untilAborted(Promise.resolve().then(() => fn(inner)), signal, ctx);
     } finally {
+      clearTimeout(timer);
       release();
     }
   })();
