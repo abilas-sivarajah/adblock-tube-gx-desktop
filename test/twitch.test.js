@@ -127,13 +127,13 @@ test('Wiedergabe-Adresse (usher)', () => {
 });
 
 test('Playlist-Proxys: CORS-Freigabe nur für ihre Adressen', () => {
-  assert.deepEqual(TW.proxyPatterns(''), ['https://*.luminous.dev/*', 'https://*.cdn-perfprod.com/*'], 'leer = Standard-Proxys');
+  assert.deepEqual(TW.proxyPatterns(''), ['https://*.luminous.dev/*'], 'leer = Standard-Proxys');
   assert.deepEqual(TW.proxyPatterns('https://a.example:8443/live, https://b.example/hls/{channel}.m3u8 quatsch https://a.example/x'), [
     'https://a.example/*',
     'https://b.example/*',
   ]);
   assert.deepEqual(TW.proxyPatterns('httpproxy://px.example:2023'), [], 'httpproxy läuft über Node, keine CORS-Freigabe nötig');
-  assert.deepEqual(TW.proxyPatterns('kein proxy http://offen.example'), ['https://*.luminous.dev/*', 'https://*.cdn-perfprod.com/*'], 'nur https');
+  assert.deepEqual(TW.proxyPatterns('kein proxy http://offen.example'), ['https://*.luminous.dev/*'], 'nur https');
 });
 
 test('GraphQL: Fehler und Konto', async () => {
