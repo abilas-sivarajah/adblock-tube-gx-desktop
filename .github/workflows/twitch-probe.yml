@@ -16,6 +16,5 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/twitch-probe.mjs
-      - run: node scripts/twitch-probe.mjs zarbex
         env:
-          ROUNDS: '20'
+          ROUNDS: '4'

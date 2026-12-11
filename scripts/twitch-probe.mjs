@@ -95,7 +95,9 @@ async function openProxy(login, base) {
   const vs = variants(m.text, u.href).sort((a, b) => a.h - b.h);
   if (!vs.length) throw new Error('keine Varianten');
   const host = new URL(vs[0].uri).hostname;
-  return { url: vs[0].uri, maxH: vs[vs.length - 1].h, host };
+  const info = (m.text.split('\n').find((l) => l.startsWith('#EXT-X-TWITCH-INFO')) || '');
+  const pick = (k) => (info.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '?';
+  return { url: vs[0].uri, maxH: vs[vs.length - 1].h, host: `${host} Land=${pick('USER-COUNTRY')} Cluster=${pick('CLUSTER')}` };
 }
 
 const logins = process.argv.slice(2).length ? process.argv.slice(2) : await topLogins();
