@@ -91,3 +91,17 @@ verdecken statt schwarzes Bild). Getestet in `test/twitch-adblock.test.js` (Star
   ersetzt durch `lb-as.cdn-perfprod.com`) werden auch HTTP-CONNECT-Proxys (`httpproxy://[user:pass@]host:port`)
   über den Hauptprozess (`src/main/twitch-proxy.js`) unterstützt, sodass auch alle `*.playlist.ttvnw.net`-Abrufe
   über den Proxy laufen (Videostücke und Konto bleiben immer direkt).
+
+**Korrekturen zu Phase 2 (2026-12-11)**:
+
+- Ersatz-Sitzungen mit Werbe-Markierung, aber ohne Werbestücke zählen nur dann als werbefrei, wenn die Werbung
+  laut Markierung schon vorbei ist (`adOver`) – sonst wechselte der Player von voller Qualität auf eine 360p-Brücke
+  mit derselben Markierung.
+- Modus „immer“ mit `httpproxy://`: ein fehlschlagender Proxy wird pausiert (`T.proxyCooldown`), die Playlists
+  kommen solange direkt; auch das erneute Nachschauen nach dem Melden läuft über den Proxy (`fetchNativeText`).
+- Ad-Spoofing: Reihenfolge wieder nach Client-ID (Web: angemeldet zuerst, TV: anonym zuerst); nennt das RADS-JWT
+  einen angemeldeten Zuschauer und die App ist als TV-App angemeldet, gehen beide Meldungen gleichzeitig raus.
+- Wachhalten (`startKeepalive`): erneuerte oder fehlgeschlagene Sitzungen werden nach ihrer Pause wieder geöffnet,
+  das Wachhalten läuft nach einer Wiedergabe-Pause wieder an und endet sofort, wenn ein anderer Kanal startet.
+- `live-video.net` gilt als Twitch-Host (Master-Playlists der Proxys); der Hauptprozess tunnelt nur Proxys aus den
+  Einstellungen, liest Port 80 richtig und beendet Antworten nach `Content-Length` bzw. dem letzten Chunk.

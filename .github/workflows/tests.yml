@@ -4,6 +4,11 @@ name: Tests (Branches)
 on:
   push:
     branches-ignore: [main]
+  # Pull Requests aus Forks (eigene Branches testet schon der Push oben)
+  pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: tests-${{ github.ref }}
@@ -11,6 +16,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

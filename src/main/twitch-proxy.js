@@ -11,7 +11,7 @@ const ALLOWED_TARGETS = [
   /^gql\.twitch\.tv$/i,
   /^usher\.ttvnw\.net$/i,
   /^[a-z0-9-]+\.playlist\.(?:ttvnw|live-video)\.net$/i,
-  /^video-weaver\.[a-z0-9-]+\.hls\.ttvnw\.net$/i,
+  /^video-weaver\.[a-z0-9-]+\.hls\.(?:ttvnw|live-video)\.net$/i,
 ];
 
 const BLOCKED_REQ_HEADERS = new Set([
@@ -44,11 +44,34 @@ export function parseHttpProxy(raw) {
     return null;
   }
   if (!u.hostname) return null;
-  const port = u.port ? Number(u.port) : 8080;
+  // new URL('http://…:80') lässt den Standardport 80 weg – deshalb den Port selbst aus der Adresse lesen
+  const authority = trimmed.slice('httpproxy://'.length).split(/[/?#]/)[0];
+  const explicit = /:(\d+)$/.exec(authority.slice(authority.lastIndexOf('@') + 1));
+  const port = u.port ? Number(u.port) : explicit ? Number(explicit[1]) : 8080;
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  const username = u.username ? decodeURIComponent(u.username) : null;
-  const password = u.password ? decodeURIComponent(u.password) : null;
-  return { host: u.hostname, port, username, password };
+  const decode = (s) => {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return s;
+    }
+  };
+  const username = u.username ? decode(u.username) : null;
+  const password = u.password ? decode(u.password) : null;
+  return { host: u.hostname.replace(/^\[|\]$/g, ''), port, username, password };
+}
+
+/** Die httpproxy://-Adressen aus der Einstellung twitchProxyUrl (gleiche Zerlegung wie im Werbeblocker). */
+export function configuredHttpProxies(text) {
+  return String(text ?? '')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter((s) => /^httpproxy:\/\/[^/\s]+/i.test(s));
+}
+
+/** Nur Proxys, die in den Einstellungen stehen – der Hauptprozess verbindet sich sonst mit keinem Host. */
+export function isConfiguredHttpProxy(proxy, settingText) {
+  return typeof proxy === 'string' && configuredHttpProxies(settingText).includes(proxy.trim());
 }
 
 /** Nur Twitchs Token-, Usher- und Media-Playlist-Hosts über HTTPS – nie beliebige Ziele oder Videostücke. */
@@ -80,22 +103,28 @@ export function sanitizeProxyHeaders(headers) {
   return out;
 }
 
+/** Chunked-Body → { body, complete } (complete: der letzte, leere Chunk samt Abschluss ist da). */
 function decodeChunked(buf) {
   const parts = [];
   let i = 0;
+  let complete = false;
   while (i < buf.length) {
     const crlf = buf.indexOf('\r\n', i);
     if (crlf === -1) break;
     const sizeText = buf.subarray(i, crlf).toString('latin1').split(';')[0].trim();
     const len = parseInt(sizeText, 16);
     if (!Number.isFinite(len) || len < 0) break;
-    if (len === 0) break;
     const start = crlf + 2;
-    const end = Math.min(buf.length, start + len);
-    parts.push(buf.subarray(start, end));
-    i = end + 2;
+    if (len === 0) {
+      // ohne Trailer folgt direkt eine Leerzeile, sonst Trailer bis zur Leerzeile
+      complete = buf.subarray(start, start + 2).toString('latin1') === '\r\n' || buf.indexOf('\r\n\r\n', start) !== -1;
+      break;
+    }
+    if (start + len > buf.length) break;
+    parts.push(buf.subarray(start, start + len));
+    i = start + len + 2;
   }
-  return Buffer.concat(parts);
+  return { body: Buffer.concat(parts), complete };
 }
 
 function decompressBody(buf, encoding) {
@@ -111,7 +140,33 @@ function decompressBody(buf, encoding) {
   return buf;
 }
 
-function parseHttpResponse(raw) {
+function parseHead(raw) {
+  const split = raw.indexOf('\r\n\r\n');
+  if (split === -1) return null;
+  const headers = {};
+  const lines = raw.subarray(0, split).toString('latin1').split('\r\n');
+  for (let i = 1; i < lines.length; i++) {
+    const col = lines[i].indexOf(':');
+    if (col > 0) headers[lines[i].slice(0, col).trim().toLowerCase()] = lines[i].slice(col + 1).trim();
+  }
+  return { split, headers, status: Number((/^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(lines[0] || '') || [])[1] || 0) };
+}
+
+/**
+ * Ist die Antwort schon vollständig, ohne dass der Server die Verbindung schließt? (Content-Length oder
+ * letzter Chunk – manche Server halten die Verbindung trotz „Connection: close“ offen.)
+ */
+export function responseComplete(raw) {
+  const head = parseHead(raw);
+  if (!head) return false;
+  const bodyLen = raw.length - head.split - 4;
+  if (head.status === 204 || head.status === 304 || (head.status >= 100 && head.status < 200)) return true;
+  if (/chunked/i.test(head.headers['transfer-encoding'] || '')) return decodeChunked(raw.subarray(head.split + 4)).complete;
+  const len = Number(head.headers['content-length']);
+  return head.headers['content-length'] !== undefined && Number.isFinite(len) && bodyLen >= len;
+}
+
+export function parseHttpResponse(raw) {
   const split = raw.indexOf('\r\n\r\n');
   if (split === -1) throw new Error('Ungültige HTTP-Antwort vom Proxy');
   const headText = raw.subarray(0, split).toString('latin1');
@@ -127,7 +182,10 @@ function parseHttpResponse(raw) {
     headers[name] = lines[i].slice(col + 1).trim();
   }
   let bodyBuf = raw.subarray(split + 4);
-  if (/chunked/i.test(headers['transfer-encoding'] || '')) bodyBuf = decodeChunked(bodyBuf);
+  if (/chunked/i.test(headers['transfer-encoding'] || '')) bodyBuf = decodeChunked(bodyBuf).body;
+  else if (headers['content-length'] !== undefined && Number.isFinite(Number(headers['content-length']))) {
+    bodyBuf = bodyBuf.subarray(0, Number(headers['content-length']));
+  }
   bodyBuf = decompressBody(bodyBuf, headers['content-encoding']);
   return { status, ok: status >= 200 && status < 300, body: bodyBuf.toString('utf8') };
 }
@@ -207,9 +265,14 @@ export async function twitchProxyFetch(
       }
       tlsSock.on('error', (err) => done({ ok: false, status: 0, body: '', error: String(err?.message || err) }));
       tlsSock.on('secureConnect', () => {
+        // eigene Header ersetzen die Vorgaben ohne Rücksicht auf Groß-/Kleinschreibung (nie doppelt)
+        const defaults = { 'Accept-Encoding': 'gzip, identity' };
+        for (const k of Object.keys(cleanHeaders)) {
+          for (const d of Object.keys(defaults)) if (d.toLowerCase() === k.toLowerCase()) delete defaults[d];
+        }
         const reqHeaders = {
-          Host: target.hostname,
-          'Accept-Encoding': 'gzip, identity',
+          Host: targetPort === 443 ? target.hostname : `${target.hostname}:${targetPort}`,
+          ...defaults,
           Connection: 'close',
           ...cleanHeaders,
           ...(bodyBuf ? { 'Content-Length': String(bodyBuf.length) } : {}),
@@ -224,18 +287,20 @@ export async function twitchProxyFetch(
 
       const chunks = [];
       let total = 0;
-      tlsSock.on('data', (c) => {
-        total += c.length;
-        if (total > MAX_BODY_BYTES) return done({ ok: false, status: 0, body: '', error: 'Antwort zu groß' });
-        chunks.push(c);
-      });
-      tlsSock.on('end', () => {
+      const finish = () => {
         try {
           done(parseHttpResponse(Buffer.concat(chunks)));
         } catch (err) {
           done({ ok: false, status: 0, body: '', error: String(err?.message || err) });
         }
+      };
+      tlsSock.on('data', (c) => {
+        total += c.length;
+        if (total > MAX_BODY_BYTES) return done({ ok: false, status: 0, body: '', error: 'Antwort zu groß' });
+        chunks.push(c);
+        if (responseComplete(Buffer.concat(chunks))) finish();
       });
+      tlsSock.on('end', finish);
     };
     sock.on('data', onConnectData);
   });

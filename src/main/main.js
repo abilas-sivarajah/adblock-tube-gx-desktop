@@ -13,7 +13,7 @@ import * as TW from './twitch.js';
 import * as TwitchAccount from './twitch-account.js';
 import * as TwChat from './twitch-extras.js';
 import { RaidWatcher } from './twitch-raid.js';
-import { twitchProxyFetch } from './twitch-proxy.js';
+import { isConfiguredHttpProxy, twitchProxyFetch } from './twitch-proxy.js';
 import { CastServer } from './cast-server.js';
 import { powerAction } from './power.js';
 import { Session } from './session.js';
@@ -1293,7 +1293,10 @@ function setupIpc() {
   ipcMain.handle('tw:chatDelete', (_e, id, ctx) => twitchChatAction(() => TwChat.deleteMessage(String(id), chatContext(ctx)).then(() => null)));
   ipcMain.handle('tw:proxyFetch', (_e, req) => {
     if (store.settings.twitchProxyMode === 'off') return { ok: false, status: 0, body: '', error: 'Proxy ist ausgeschaltet' };
-    return twitchProxyFetch(req && typeof req === 'object' ? req : {});
+    const r = req && typeof req === 'object' ? req : {};
+    // nur Proxys aus den Einstellungen: sonst baute der Hauptprozess Verbindungen zu beliebigen host:port auf
+    if (!isConfiguredHttpProxy(r.proxy, store.settings.twitchProxyUrl)) return { ok: false, status: 0, body: '', error: 'Proxy steht nicht in den Einstellungen' };
+    return twitchProxyFetch(r);
   });
   ipcMain.handle('account:status', () => Account.status());
   ipcMain.handle('account:login', () => login());

@@ -912,7 +912,7 @@ test('Live-Rückkehr-Markierung (twitch-stream-source="live" nach stitched-ad) b
   assert.equal(tw.testApi.liveSourceAfterAd(raw), true);
 });
 
-test('Ad-Spoofing: liest X-TV-TWITCH-AD-AD-SESSION-ID, nutzt JWT-viewer für Auth und sendet pod_complete erst am Block-Ende', async () => {
+test('Ad-Spoofing: liest X-TV-TWITCH-AD-AD-SESSION-ID, meldet bei JWT-viewer mit TV-Anmeldung beide Wege gleichzeitig und sendet pod_complete erst am Block-Ende', async () => {
   const tw = fakeTwitch({ init: { clientId: 'kimne78kx3ncx6brgo4mv6wki5h1ko' } });
   Object.assign(tw.testApi.viewer, { Authorization: 'OAuth tvtok', 'Client-ID': TV_CLIENT });
   const jwtPayload = Buffer.from(JSON.stringify({ viewer: '123456', session: 'sess-jwt', duration: 15 })).toString('base64url');
@@ -925,17 +925,110 @@ test('Ad-Spoofing: liest X-TV-TWITCH-AD-AD-SESSION-ID, nutzt JWT-viewer für Aut
     `#EXT-X-DATERANGE:ID="stitched-ad-a2",CLASS="twitch-stitched-ad",DURATION=15.0,X-TV-TWITCH-AD-AD-SESSION-ID="ad-sess-42",X-TV-TWITCH-AD-RADS-TOKEN="${radToken}",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL",X-TV-TWITCH-AD-POD-POSITION="1",X-TV-TWITCH-AD-POD-LENGTH="2"\n`;
   const fakeCtx = { spoofedAdIds: new Set(), spoofedPods: new Map() };
   assert.equal(await tw.testApi.notifyAdComplete(pl1, fakeCtx), true);
-  assert.equal(tw.spoofCalls.length, 1);
-  assert.equal(tw.spoofCalls[0].headers.Authorization, 'OAuth tvtok', 'JWT hat viewer -> angemeldet zuerst');
-  const ev1 = tw.spoofCalls[0].batch.map((x) => x.variables.input.eventName);
-  assert.ok(!ev1.includes('video_ad_pod_complete'), 'bei Spot 1 von 2 noch kein pod_complete');
-  const p1 = JSON.parse(tw.spoofCalls[0].batch[0].variables.input.eventPayload);
-  assert.equal(p1.ad_session_id, 'ad-sess-42', 'X-TV-TWITCH-AD-AD-SESSION-ID übernommen');
+  assert.equal(tw.spoofCalls.length, 2, 'TV-Anmeldung + JWT-viewer: angemeldet und anonym gleichzeitig');
+  assert.deepEqual(tw.spoofCalls.map((c) => c.headers.Authorization).sort(), ['OAuth tvtok', undefined].sort());
+  for (const call of tw.spoofCalls) {
+    const ev1 = call.batch.map((x) => x.variables.input.eventName);
+    assert.ok(!ev1.includes('video_ad_pod_complete'), 'bei Spot 1 von 2 noch kein pod_complete');
+    const p1 = JSON.parse(call.batch[0].variables.input.eventPayload);
+    assert.equal(p1.ad_session_id, 'ad-sess-42', 'X-TV-TWITCH-AD-AD-SESSION-ID übernommen');
+  }
 
   assert.equal(await tw.testApi.notifyAdComplete(pl2, fakeCtx), true);
-  assert.equal(tw.spoofCalls.length, 2);
-  const ev2 = tw.spoofCalls[1].batch.map((x) => x.variables.input.eventName);
-  assert.ok(ev2.includes('video_ad_pod_complete'), 'bei Spot 2 von 2 wird pod_complete gesendet');
+  assert.equal(tw.spoofCalls.length, 4);
+  for (const call of tw.spoofCalls.slice(2)) {
+    const ev2 = call.batch.map((x) => x.variables.input.eventName);
+    assert.ok(ev2.includes('video_ad_pod_complete'), 'bei Spot 2 von 2 wird pod_complete gesendet');
+  }
+});
+
+test('Ad-Spoofing: mit Web-Anmeldung und JWT-viewer weiter nacheinander, angemeldet zuerst', async () => {
+  const tw = fakeTwitch({ init: { clientId: 'kimne78kx3ncx6brgo4mv6wki5h1ko' } });
+  Object.assign(tw.testApi.viewer, { Authorization: 'OAuth webtok', 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko' });
+  const jwtPayload = Buffer.from(JSON.stringify({ viewer: '123456' })).toString('base64url');
+  const pl =
+    '#EXTM3U\n' +
+    `#EXT-X-DATERANGE:ID="stitched-ad-w1",CLASS="twitch-stitched-ad",DURATION=15.0,X-TV-TWITCH-AD-RADS-TOKEN="eyJhbGciOiJIUzUxMiJ9.${jwtPayload}.sig",X-TV-TWITCH-AD-POD-POSITION="0",X-TV-TWITCH-AD-POD-LENGTH="1"\n`;
+  assert.equal(await tw.testApi.notifyAdComplete(pl, { spoofedAdIds: new Set(), spoofedPods: new Map() }), true);
+  assert.equal(tw.spoofCalls.length, 1, 'erster Weg klappt: kein zweiter');
+  assert.equal(tw.spoofCalls[0].headers.Authorization, 'OAuth webtok');
+});
+
+test('Nur markierte Ersatz-Sitzung zählt nicht als werbefrei: die eigene Sitzung in voller Qualität bleibt', async () => {
+  const tw = fakeTwitch({ init: { backupTypes: ['popout', 'autoplay'] } });
+  tw.adDuration = 100_000; // angekündigte bzw. laufende Werbung: Markierung im Fenster, alle Stücke live
+  await tw.start();
+  await tw.refresh();
+  for (const s of ['native', 'popout', 'autoplay']) tw.tagsOnly.add(s);
+  tw.head++;
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0, 'kein schwarzes Bild');
+  assert.match(last(p).uri, /\/native\//, 'keine 360p-Brücke mit derselben Markierung');
+});
+
+test('Ersatz-Sitzung mit Markierung einer schon beendeten Werbung ist sofort nutzbar', async () => {
+  const tw = fakeTwitch({ init: { backupTypes: ['popout'] }, timing: { proof: 0 } });
+  await tw.start();
+  await tw.refresh();
+  tw.adStart = T0 - 600_000; // Werbung lange vorbei, ihre Markierung steht noch im Fenster
+  tw.tagsOnly.add('popout');
+  tw.ads.add('native');
+  tw.head++;
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0);
+  assert.match(last(p).uri, /\/popout\//, 'Markierung entfernt, popout übernimmt');
+  assert.doesNotMatch(p.text, /stitched-ad/);
+});
+
+test('Wachhalten: nach langer Werbung erneuerte Sitzung wird wieder geöffnet, anderer Kanal hält an', async () => {
+  const tw = fakeTwitch({
+    init: { prewarm: true, keepalive: true, holdBackups: true, freshIdentity: true, backupTypes: ['autoplay', 'popout'] },
+    timing: { prewarmDelay: 5, keepaliveInterval: 20, rotateAfterAd: 1, lqAdCooldown: 1, adCooldown: 1 },
+  });
+  await tw.start();
+  await tw.refresh();
+  tw.ads.add('autoplay');
+  const autoplayTokens = () => tw.tokenCalls.filter((c) => c.type === 'autoplay');
+  for (let i = 0; i < 8 && autoplayTokens().length < 2; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+    tw.head++;
+    await tw.refresh(); // der Player fragt weiter (Stream läuft)
+  }
+  const devs = autoplayTokens().map((c) => c.headers['X-Device-Id']);
+  assert.ok(devs.length >= 2, 'nach dem Erneuern wieder geöffnet: ' + devs.length);
+  assert.notEqual(devs[0], devs[1], 'mit neuer Geräte-ID');
+
+  const ctxA = tw.testApi.contexts.get('live:streamer');
+  assert.ok(ctxA.keepaliveTimer, 'läuft');
+  await tw.refreshUrl('https://usher.ttvnw.net/api/channel/hls/other.m3u8?token=other&sig=x&supported_codecs=avc1');
+  assert.equal(ctxA.keepaliveTimer, null, 'anderer Kanal: kein Wachhalten mehr für den alten');
+  tw.head++;
+  await tw.refresh();
+  assert.ok(ctxA.keepaliveTimer, 'zurück auf dem Kanal: läuft wieder');
+  for (const c of tw.testApi.contexts.values()) if (c.keepaliveTimer) clearTimeout(c.keepaliveTimer);
+});
+
+test('Modus „immer“ mit httpproxy://: ein fehlschlagender Proxy wird pausiert, die Playlist kommt direkt', async () => {
+  const tw = fakeTwitch({ init: { proxyMode: 'always', proxyUrl: 'httpproxy://px.example:2023' } });
+  const media = [];
+  tw.setProxyFetch((req) => {
+    if (req.url.startsWith('https://gql.twitch.tv/')) {
+      return { ok: true, status: 200, body: JSON.stringify({ data: { streamPlaybackAccessToken: { value: 'proxy', signature: 'sig', authorization: { isForbidden: false } } } }) };
+    }
+    if (req.url.includes('usher.ttvnw.net/')) {
+      return { ok: true, status: 200, body: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000\nhttps://video-weaver.example.hls.ttvnw.net/v1/playlist/proxy-720.m3u8\n' };
+    }
+    media.push(req.url);
+    return { ok: false, status: 0, body: '', error: 'Proxy-Zeitlimit' };
+  });
+  await tw.start();
+  const url = 'https://video-weaver.example.hls.ttvnw.net/v1/playlist/proxy-720.m3u8';
+  const p1 = await tw.refreshUrl(url);
+  assert.ok(p1.segs.length > 0, 'direkt geladen');
+  tw.head++;
+  const p2 = await tw.refreshUrl(url);
+  assert.ok(p2.segs.length > 0);
+  assert.equal(media.length, 1, 'pausierter Proxy wird nicht bei jedem Abruf wieder gefragt');
 });
 
 test('v2 HTTP-Proxy (httpproxy://): tunnelt GQL, Usher und jede Media-Playlist ohne Konto', async () => {

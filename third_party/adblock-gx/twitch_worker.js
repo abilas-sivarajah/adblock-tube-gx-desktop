@@ -488,31 +488,34 @@
             }
 
             let ok = false;
-            let tries, gqlOpts;
+            let tries, gqlOpts, parallel = false;
             if (opts && opts.isBackup) {
                 // Backup session: always report anonymously using that backup session's own Device-ID & Client-ID
                 tries = [false];
                 gqlOpts = {clientId: opts.clientId || null, ident: opts.ident || null};
             } else {
-                // If the RADS JWT names a logged-in viewer and we have Authorization, report authenticated first
-                // so Twitch credits the viewer's own session; otherwise keep the web-first / anonymous-first order.
+                // RecordAdEvent is a mutation of the web player: with the web player's login it goes first. With
+                // the TV app's login (GX Tube signs in as the TV app) Twitch often refuses it - then the anonymous
+                // web report goes first. Only when the RADS JWT names a logged-in viewer is it unclear which way
+                // Twitch credits: then both go out at once, so neither waits for the other (T.spoofWait).
                 const jwtHasViewer = !!(jwt && typeof jwt.viewer === 'string' && jwt.viewer.length > 0);
                 const webViewer = !viewer['Client-ID'] || viewer['Client-ID'] === INIT.clientId;
-                tries = !viewer.Authorization ? [false] : (jwtHasViewer || webViewer) ? [true, false] : [false, true];
+                tries = !viewer.Authorization ? [false] : webViewer ? [true, false] : [false, true];
+                parallel = !!viewer.Authorization && !webViewer && jwtHasViewer;
                 gqlOpts = undefined;
             }
-            for (let t = 0; t < tries.length; t++) {
-                try {
-                    const res = await gql(batch, tries[t], gqlOpts);
+            const reportOnce = function (asViewer) {
+                return gql(batch, asViewer, gqlOpts).then(function (res) {
                     const list = Array.isArray(res) ? res : [res];
-                    const hasError = list.some(function (r) {
+                    return !list.some(function (r) {
                         return !r || (r.errors && r.errors.length) || (r.data && r.data.recordAdEvent && r.data.recordAdEvent.error);
                     });
-                    if (!hasError) {
-                        ok = true;
-                        break;
-                    }
-                } catch (err) {}
+                }, function () { return false; });
+            };
+            if (parallel) {
+                ok = (await Promise.all(tries.map(reportOnce))).some(Boolean);
+            } else {
+                for (let t = 0; t < tries.length && !ok; t++) ok = await reportOnce(tries[t]);
             }
             if (ok) {
                 failedSpoofAt.delete(stitchedAdId);
@@ -1068,7 +1071,8 @@
     function isTwitchUrl(uri) {
         try {
             const u = new URL(uri);
-            return u.protocol === 'https:' && /(^|\.)(ttvnw\.net|twitch\.tv)$/i.test(u.hostname);
+            // live-video.net: Twitch's newer playlist / video hosts (Amazon IVS), also in usher's master playlists
+            return u.protocol === 'https:' && /(^|\.)(ttvnw\.net|live-video\.net|twitch\.tv)$/i.test(u.hostname);
         } catch (e) {
             return false;
         }
@@ -1127,6 +1131,27 @@
         });
     }
 
+    // 'always' with a v2 httpproxy: the player's own media playlists come through it, too. A proxy that
+    // failed is paused (T.proxyCooldown) - meanwhile they come directly, else every refresh would wait
+    // for a hanging proxy until its timeout and the stream stalled.
+    function alwaysProxyOf(ctx) {
+        const px = proxyMode === 'always' && ctx && ctx.alwaysHttpProxy;
+        return px && !(proxyState.pausedUntil.get(px) > Date.now()) ? px : null;
+    }
+
+    async function fetchNativeText(ctx, url) {
+        const px = alwaysProxyOf(ctx);
+        if (px) {
+            try {
+                return await httpProxyFetch(px, url);
+            } catch (e) {
+                pauseProxy(px);
+                report('backup-result', {type: 'proxy', result: 'fehler', error: String(e && e.message || e)});
+            }
+        }
+        return fetchText(url);
+    }
+
     async function httpProxyMaster(base, login, usherTemplate) {
         const dev = randomHex(32);
         const ses = randomHex(16);
@@ -1138,21 +1163,29 @@
             'X-Device-Id': dev,
             'Client-Session-Id': ses
         };
-        let tok = null;
+        let tok = null, error = 'Proxy: kein Token';
+        // the stored query of the web player first, then the query itself - also when the first one
+        // fails outright (HTTP error, no JSON), not only when it brings no token
         for (const persisted of [true, false]) {
-            const txt = await httpProxyFetch(base, GQL_URL, {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify(tokenBody(variables, persisted))
-            });
-            const j = JSON.parse(txt);
+            let j = null;
+            try {
+                j = JSON.parse(await httpProxyFetch(base, GQL_URL, {
+                    method: 'POST',
+                    headers: headers,
+                    body: JSON.stringify(tokenBody(variables, persisted))
+                }));
+            } catch (e) {
+                error = String(e && e.message || e);
+                continue;
+            }
             const t = j && j.data && j.data.streamPlaybackAccessToken;
-            if (t && t.value && t.signature && !(t.authorization && t.authorization.isForbidden)) {
+            if (t && t.authorization && t.authorization.isForbidden) throw new Error('Proxy: forbidden ' + (t.authorization.forbiddenReasonCode || ''));
+            if (t && t.value && t.signature) {
                 tok = t;
                 break;
             }
         }
-        if (!tok) throw new Error('Proxy: kein Token');
+        if (!tok) throw new Error(error);
         const u = usherTemplate
             ? new URL(usherTemplate)
             : new URL('https://usher.ttvnw.net/api/channel/hls/' + encodeURIComponent(login) + '.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true&player_backend=mediaplayer&playlist_include_framerate=true&reassignments_supported=true&supported_codecs=h264');
@@ -1274,11 +1307,14 @@
                 learnFormat(ctx, parsed.segs, false);
                 const rawAds = hasAds(text);
                 const segAds = parsed.segs.some(function (seg) { return seg.ad; });
-                // A backup whose segments are all live (only ad markers) or whose own preroll is already
-                // over (live segments back at the tail) is usable right away with its ad tags/head stripped.
-                const tailClean = segAds && adOver(parsed, text, 1);
-                const ads = segAds && !tailClean;
-                const strip = !ads && (rawAds || tailClean);
+                // A backup whose own ad is over - live segments back at the tail, or only the finished ad's
+                // tags left (end time passed / live-return marker) - is usable right away, stripped. Tags of
+                // an ad that is announced or still running count as ads, exactly as for the player's own
+                // session: else the player would leave its full-quality session for a 360p bridge that
+                // carries the very same tags (and its own ad a moment later).
+                const over = (rawAds || segAds) && adOver(parsed, text, 1);
+                const ads = (rawAds || segAds) && !over;
+                const strip = !ads && (rawAds || segAds);
                 const lookedAt = Date.now();
                 s.lastLook = lookedAt;
                 s.errors = 0;
@@ -1497,6 +1533,7 @@
         const tl = ctx.tl;
         ctx.lastNativeAt = Date.now();
         ctx.lastWant = want;
+        if (!ctx.keepaliveTimer && ctx.prewarmed === ctx.gen) startKeepalive(ctx);  // again after a pause
         let nat = parseMedia(text, url);
         if (!nat.segs.length || nat.ended) return text;
         let natAds = hasAds(text);
@@ -1518,7 +1555,7 @@
                     if (look) await sleep(T.spoofSettle);
                     let freshText, freshNat;
                     try {
-                        freshText = await fetchText(url);
+                        freshText = await fetchNativeText(ctx, url);
                         freshNat = parseMedia(freshText, url);
                     } catch (e) {
                         break;
@@ -1754,10 +1791,9 @@
                    lastWant: null, keepaliveTimer: null, alwaysHttpProxy: null};
             contexts.set(u.key, ctx);
         }
-        if (ctx.keepaliveTimer) {
-            clearTimeout(ctx.keepaliveTimer);
-            ctx.keepaliveTimer = null;
-        }
+        stopKeepalive(ctx);
+        // one player: another channel's warm sessions need no more looks (back there, processLive restarts them)
+        contexts.forEach(function (other) { if (other !== ctx) stopKeepalive(other); });
         ctx.usher = url;
         ctx.alwaysHttpProxy = alwaysHttpProxy || null;
         ctx.lastNativeAt = Date.now();
@@ -1789,7 +1825,6 @@
 
     function prewarm(ctx, gen) {
         const warmTypes = LQ_TYPES.slice(0, 2).concat(HQ_TYPES.slice(0, 2));
-        const keepTypes = LQ_TYPES.slice(0, 1).concat(HQ_TYPES.slice(0, 1));
         unrefTimer(setTimeout(function () {
             if (ctx.gen !== gen) return;
             warmTypes.forEach(function (type) {
@@ -1799,29 +1834,42 @@
                     const now = ctx.sessions.get(type);
                     if (ctx.gen !== gen) return;
                     if (!now || !now.variants) ctx.sessions.set(type, fresh);
-                    if (INIT.keepalive && !ctx.inAd && ctx.lastWant && keepTypes.indexOf(type) !== -1) {
+                    if (INIT.keepalive && !ctx.inAd && ctx.lastWant && keepTypes().indexOf(type) !== -1) {
                         backupPlaylist(ctx, type, ctx.lastWant, false).catch(function () {});
                     }
                 }, function () {});
             });
-            if (INIT.keepalive && T.keepaliveInterval > 0) {
-                function tick() {
-                    if (ctx.gen !== gen) return;
-                    if (Date.now() - (ctx.lastNativeAt || 0) > Math.max(20000, T.keepaliveInterval * 1.5)) {
-                        ctx.keepaliveTimer = null;
-                        return;  // stream paused or closed: stop polling
-                    }
-                    if (!ctx.inAd && ctx.lastWant) {
-                        keepTypes.forEach(function (type) {
-                            const s = ctx.sessions.get(type);
-                            if (s && s.variants) backupPlaylist(ctx, type, ctx.lastWant, false).catch(function () {});
-                        });
-                    }
-                    ctx.keepaliveTimer = unrefTimer(setTimeout(tick, T.keepaliveInterval));
-                }
-                ctx.keepaliveTimer = unrefTimer(setTimeout(tick, T.keepaliveInterval));
-            }
+            ctx.prewarmed = gen;
+            startKeepalive(ctx);
         }, T.prewarmDelay));
+    }
+
+    function keepTypes() { return LQ_TYPES.slice(0, 1).concat(HQ_TYPES.slice(0, 1)); }
+
+    function stopKeepalive(ctx) {
+        if (ctx.keepaliveTimer) clearTimeout(ctx.keepaliveTimer);
+        ctx.keepaliveTimer = null;
+    }
+
+    // INIT.keepalive: every T.keepaliveInterval one look at the first bridge and the first full-quality
+    // backup, outside ad breaks. A session that was renewed after a long ad of its own (T.rotateAfterAd)
+    // or failed is opened again once its cooldown is over - so its new preroll, too, burns off before the
+    // next midroll. Stops while the player asks for nothing (paused, closed); processLive starts it again.
+    function startKeepalive(ctx) {
+        if (!INIT.keepalive || !(T.keepaliveInterval > 0) || ctx.vod || ctx.keepaliveTimer) return;
+        const gen = ctx.gen;
+        function tick() {
+            ctx.keepaliveTimer = null;
+            if (ctx.gen !== gen) return;
+            if (Date.now() - (ctx.lastNativeAt || 0) > Math.max(20000, T.keepaliveInterval * 1.5)) return;
+            if (!ctx.inAd && ctx.lastWant) {
+                keepTypes().forEach(function (type) {
+                    backupPlaylist(ctx, type, ctx.lastWant, true).catch(function () {});
+                });
+            }
+            ctx.keepaliveTimer = unrefTimer(setTimeout(tick, T.keepaliveInterval));
+        }
+        ctx.keepaliveTimer = unrefTimer(setTimeout(tick, T.keepaliveInterval));
     }
 
     // VOD ads come as separate VAST requests (client-side ads)
@@ -1863,14 +1911,19 @@
         // v2 httpproxy in 'always' mode: every media playlist refresh also goes through the HTTP proxy
         if (isMedia && proxyMode === 'always') {
             const mv = lookupVariant(url);
-            if (mv && mv.ctx && mv.ctx.alwaysHttpProxy) {
+            const px = mv && alwaysProxyOf(mv.ctx);
+            if (px) {
+                let pText = null;
                 try {
-                    const pText = await httpProxyFetch(mv.ctx.alwaysHttpProxy, url);
+                    pText = await httpProxyFetch(px, url);
+                } catch (e) {
+                    pauseProxy(px);  // directly until T.proxyCooldown has passed
+                    report('backup-result', {type: 'proxy', result: 'fehler', error: String(e && e.message || e)});
+                }
+                if (pText !== null) {
                     let out = pText;
                     try { out = await processMediaPlaylist(url, pText); } catch (e) { report('error', {error: String(e && e.message || e)}); }
                     return new Response(out, {status: 200, headers: {'Content-Type': 'application/vnd.apple.mpegurl'}});
-                } catch (e) {
-                    report('backup-result', {type: 'proxy', result: 'fehler', error: String(e && e.message || e)});
                 }
             }
         }

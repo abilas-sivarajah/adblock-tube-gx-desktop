@@ -4029,7 +4029,8 @@ function bindAdBlock() {
     }
     if (!isTwitch(state.video)) return;
     if (d.event === 'ad-start') state.ads = (state.ads ?? 0) + 1;
-    else if (d.event === 'ad-spoofed') state.adsSpoofed = (state.adsSpoofed ?? 0) + (Number(d.count) || 1);
+    // nur Werbung der eigenen Sitzung zählen – nicht die Start-Werbung der Ersatz-Sitzungen (auch außerhalb von Pausen)
+    else if (d.event === 'ad-spoofed' && !d.backup) state.adsSpoofed = (state.adsSpoofed ?? 0) + (Number(d.count) || 1);
     else if (d.event === 'ad-summary') console.info('[twitch-werbung]', JSON.stringify(d));
     else if (d.event === 'masked') showMaskedOverlay(Boolean(d.hold), Number(d.endsAt) || 0);
     else if (d.event === 'unmasked' || d.event === 'ad-end') hideAdOverlay();
