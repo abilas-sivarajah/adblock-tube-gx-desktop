@@ -1,0 +1,21 @@
+# Temporär: Messung, welche Twitch-Ersatz-Typen und Playlist-Proxys gerade Werbung tragen (nur auf claude/-Branches)
+name: Twitch-Messung (temporär)
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['.github/workflows/twitch-probe.yml', 'scripts/twitch-probe.mjs']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/twitch-probe.mjs
+      - run: node scripts/twitch-probe.mjs zarbex
+        env:
+          ROUNDS: '20'
