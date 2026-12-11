@@ -94,9 +94,19 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
     else throw new Error('unerwartet: ' + url);
     return new Response(body, { status: 200 });
   };
+  let proxyFetchHandler = null;
   class Channel {
-    postMessage(m) { tw.events.push(m); }
-    addEventListener() {}
+    constructor() { this._listeners = []; }
+    postMessage(m) {
+      tw.events.push(m);
+      if (m && m.event === 'proxy-fetch' && proxyFetchHandler) {
+        Promise.resolve(proxyFetchHandler(m.req)).then((res) => {
+          const reply = { data: { event: 'proxy-fetch-response', id: m.id, ...res } };
+          for (const fn of this._listeners) fn(reply);
+        });
+      }
+    }
+    addEventListener(ev, fn) { if (ev === 'message') this._listeners.push(fn); }
   }
   const self = { fetch: fakeFetch };
   const ctx = vm.createContext({ self, Response, URL, URLSearchParams, setTimeout, clearTimeout, console, atob, btoa, TextEncoder, TextDecoder, BroadcastChannel: Channel, crypto });
@@ -112,6 +122,7 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
   };
   tw.refreshUrl = async (url) => self.__abTwitchTest.parseMedia(await (await self.fetch(url)).text(), url);
   tw.testApi = self.__abTwitchTest;
+  tw.setProxyFetch = (fn) => { proxyFetchHandler = fn; };
   return tw;
 }
 
@@ -666,10 +677,10 @@ test('App-Einstellungen: TV-Sitzung mit eigener Client-ID, anonyme Ersatz-Sitzun
   await tw.start();
   await tw.refresh();
   // alle mit Werbung außer der TV-Sitzung
-  for (const s of ['native', 'embed', 'popout', 'frontpage', 'thunderdome', 'mobile_web', 'autoplay', 'picture-by-picture']) tw.ads.add(s);
+  for (const s of PROD_ALL.filter((x) => x !== 'tv')) tw.ads.add(s);
   tw.head++;
   await tw.refresh();
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     await new Promise((r) => setTimeout(r, 20));
     tw.head++;
     await tw.refresh();
@@ -697,17 +708,17 @@ test('Ersatz-Sitzung mit Werbung: beim nächsten Mal mit neuer Geräte-ID', asyn
 });
 
 test('Vorwärmen: die Brücken sind beim ersten Werbeblock schon offen', async () => {
-  const tw = fakeTwitch({ prod: true, timing: { prewarmDelay: 5 } });
+  const tw = fakeTwitch({ prod: true, timing: { prewarmDelay: 5, keepaliveInterval: 60_000 } });
   await tw.start();
   await tw.refresh();
   await new Promise((r) => setTimeout(r, 40));
-  assert.ok(['autoplay/android', 'picture-by-picture/ios', 'embed/web'].every((t) => tw.tokens.includes(t)), tw.tokens.join());
+  assert.ok(['autoplay/android', 'autoplay/ios', 'channel_home_live/web', 'dashboard/web'].every((t) => tw.tokens.includes(t)), tw.tokens.join());
   const before = tw.tokens.length;
-  tw.ads.add('native');
+  for (const s of ['native', 'channel_home_live', 'dashboard', 'mobile_feed', 'popout', 'site', 'mobile_web', 'tv', 'frontpage', 'embed']) tw.ads.add(s);
   tw.head++;
   const p = await tw.refresh();
-  assert.match(last(p).uri, /\/(autoplay|picture-by-picture)\//);
-  assert.ok(!tw.tokens.slice(before).some((t) => /autoplay|picture-by-picture/.test(t)), 'kein neues Token für die Brücken');
+  assert.match(last(p).uri, /\/autoplay\//);
+  assert.ok(!tw.tokens.slice(before).some((t) => /^autoplay\//.test(t)), 'kein neues Token für die vorgewärmten Brücken');
 });
 
 // ---- Ad-Spoofing: noch einmal schauen, angekündigte Werbung, Reihenfolge ----
@@ -779,7 +790,7 @@ test('Zusammenfassung am Ende jeder Werbepause', async () => {
 
 // ---- dieselben Fälle mit den Einstellungen der App ----
 
-const PROD_ALL = ['native', 'embed', 'popout', 'tv', 'frontpage', 'thunderdome', 'mobile_web', 'site', 'autoplay', 'picture-by-picture'];
+const PROD_ALL = ['native', 'channel_home_live', 'dashboard', 'mobile_feed', 'popout', 'site', 'mobile_web', 'tv', 'frontpage', 'embed', 'thunderdome', 'autoplay', 'picture-by-picture'];
 
 test('App-Einstellungen: Werbung überall → schwarzes Ersatzbild, nie die Werbung', async () => {
   const tw = fakeTwitch({ prod: true });
@@ -804,7 +815,7 @@ test('App-Einstellungen: Ad-Spoofing wirkt, keine Ersatz-Sitzung', async () => {
 });
 
 test('App-Einstellungen: Brücke sofort, nach 2 s volle Qualität', async () => {
-  const tw = fakeTwitch({ prod: true, timing: { hqDwell: 30, proof: 0 } });
+  const tw = fakeTwitch({ prod: true, timing: { hqDwell: 30, proof: 0, prewarmDelay: 60_000 } });
   await tw.start();
   await tw.refresh();
   for (const s of PROD_ALL.filter((x) => x !== 'popout' && x !== 'autoplay')) tw.ads.add(s);
@@ -818,4 +829,149 @@ test('App-Einstellungen: Brücke sofort, nach 2 s volle Qualität', async () => 
   }
   assert.match(last(p).uri, /\/popout\//, 'dann volle Qualität');
   assert.equal(TWITCH_INIT.timing.hqDwell, 2000);
+});
+
+// ---- Phase 2 (12/2026): gehaltene Backups, Keepalive, MARKED_LIVE, Ad-Spoofing-Fixes, v2 httpproxy:// ----
+
+test('Gehaltene Ersatz-Sitzungen (holdBackups): kein neues Token bei kurzer Start-Werbung, übernimmt sofort sobald frei', async () => {
+  const tw = fakeTwitch({
+    init: { holdBackups: true, freshIdentity: true, backupTypes: ['popout', 'autoplay'] },
+    timing: { heldRecheck: 10, rotateAfterAd: 60_000, adCooldown: 60_000, lqAdCooldown: 60_000 },
+  });
+  await tw.start();
+  await tw.refresh();
+  for (const s of ['native', 'popout', 'autoplay']) tw.ads.add(s);
+  tw.head++;
+  const p1 = await tw.refresh();
+  assert.ok(holds(p1) > 0, 'zuerst schwarzes Ersatzbild, weil überall Werbung läuft');
+  const tokensAfterFirst = tw.tokenCalls.length;
+
+  // Start-Werbung auf popout endet (Rest-Werbestücke stehen noch im oberen Fenster) – eigene Sitzung hat weiter Werbung
+  tw.ads.delete('popout');
+  tw.tailLive.add('popout');
+  await new Promise((r) => setTimeout(r, 20));
+  tw.head++;
+  const p2 = await tw.refresh();
+  assert.equal(holds(p2), 0, 'sofort kein schwarzes Bild mehr');
+  assert.match(last(p2).uri, /\/popout\//, 'gehaltene popout-Sitzung übernimmt sofort');
+  assert.ok(!p2.segs.some((s) => s.ad), 'alte Werbestücke der Backup-Sitzung wurden herausgeschnitten');
+  assert.equal(tw.tokenCalls.length, tokensAfterFirst, 'kein neues Token angefordert (Sitzung wurde gehalten)');
+});
+
+test('Gehaltene Ersatz-Sitzung rotiert Geräte-ID erst nach rotateAfterAd', async () => {
+  const tw = fakeTwitch({
+    init: { holdBackups: true, freshIdentity: true, backupTypes: ['autoplay'] },
+    timing: { heldRecheck: 5, rotateAfterAd: 30, lqAdCooldown: 5 },
+  });
+  await tw.start();
+  await tw.refresh();
+  tw.ads.add('native');
+  tw.ads.add('autoplay');
+  tw.head++;
+  await tw.refresh();
+  const firstDev = tw.tokenCalls.find((c) => c.type === 'autoplay').headers['X-Device-Id'];
+  // Vor Ablauf von rotateAfterAd: bestehende Sitzung wird weiter abgefragt, kein neues Token
+  await new Promise((r) => setTimeout(r, 10));
+  tw.head++;
+  await tw.refresh();
+  assert.equal(tw.tokenCalls.filter((c) => c.type === 'autoplay').length, 1, 'vor rotateAfterAd noch kein neues Token');
+  // Nach rotateAfterAd: Identität wird rotiert, danach öffnet der nächste Versuch ein neues Token
+  await new Promise((r) => setTimeout(r, 35));
+  tw.head++;
+  await tw.refresh();
+  await new Promise((r) => setTimeout(r, 10));
+  tw.head++;
+  await tw.refresh();
+  const autoDevs = tw.tokenCalls.filter((c) => c.type === 'autoplay').map((c) => c.headers['X-Device-Id']);
+  assert.ok(autoDevs.length >= 2, 'nach rotateAfterAd neues Token geholt');
+  assert.notEqual(autoDevs[autoDevs.length - 1], firstDev, 'mit neuer Geräte-ID');
+});
+
+test('Rein markierte Live-Playlist (ohne Werbestücke) wird nie durch schwarzes Ersatzbild ersetzt', async () => {
+  const tw = fakeTwitch({ init: { backupTypes: ['popout', 'autoplay'] } });
+  tw.adDuration = 100_000; // Markierung sagt "läuft noch", aber alle Segmente sind live
+  await tw.start();
+  await tw.refresh();
+  tw.tagsOnly.add('native');
+  tw.ads.add('popout');
+  tw.ads.add('autoplay');
+  tw.head++;
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0, 'kein schwarzes Ersatzbild über echten Live-Stücken');
+  assert.match(last(p).uri, /\/native\//, 'eigene Live-Stücke laufen weiter');
+  assert.doesNotMatch(p.text, /stitched-ad/, 'Werbe-Markierung entfernt');
+});
+
+test('Live-Rückkehr-Markierung (twitch-stream-source="live" nach stitched-ad) beendet Pause sofort', () => {
+  const tw = fakeTwitch();
+  const raw =
+    '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n' +
+    '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-11T00:10:00.000Z",DURATION=90.0\n' +
+    '#EXT-X-DATERANGE:ID="source-1",CLASS="twitch-stream-source",START-DATE="2026-12-11T00:10:15.000Z",X-TV-TWITCH-STREAM-SOURCE="live"\n' +
+    '#EXTINF:2.000,live\nhttps://video-edge.example/native/10.ts\n';
+  assert.equal(tw.testApi.liveSourceAfterAd(raw), true);
+});
+
+test('Ad-Spoofing: liest X-TV-TWITCH-AD-AD-SESSION-ID, nutzt JWT-viewer für Auth und sendet pod_complete erst am Block-Ende', async () => {
+  const tw = fakeTwitch({ init: { clientId: 'kimne78kx3ncx6brgo4mv6wki5h1ko' } });
+  Object.assign(tw.testApi.viewer, { Authorization: 'OAuth tvtok', 'Client-ID': TV_CLIENT });
+  const jwtPayload = Buffer.from(JSON.stringify({ viewer: '123456', session: 'sess-jwt', duration: 15 })).toString('base64url');
+  const radToken = `eyJhbGciOiJIUzUxMiJ9.${jwtPayload}.sig`;
+  const pl1 =
+    '#EXTM3U\n' +
+    `#EXT-X-DATERANGE:ID="stitched-ad-a1",CLASS="twitch-stitched-ad",DURATION=15.0,X-TV-TWITCH-AD-AD-SESSION-ID="ad-sess-42",X-TV-TWITCH-AD-RADS-TOKEN="${radToken}",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL",X-TV-TWITCH-AD-POD-POSITION="0",X-TV-TWITCH-AD-POD-LENGTH="2"\n`;
+  const pl2 =
+    '#EXTM3U\n' +
+    `#EXT-X-DATERANGE:ID="stitched-ad-a2",CLASS="twitch-stitched-ad",DURATION=15.0,X-TV-TWITCH-AD-AD-SESSION-ID="ad-sess-42",X-TV-TWITCH-AD-RADS-TOKEN="${radToken}",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL",X-TV-TWITCH-AD-POD-POSITION="1",X-TV-TWITCH-AD-POD-LENGTH="2"\n`;
+  const fakeCtx = { spoofedAdIds: new Set(), spoofedPods: new Map() };
+  assert.equal(await tw.testApi.notifyAdComplete(pl1, fakeCtx), true);
+  assert.equal(tw.spoofCalls.length, 1);
+  assert.equal(tw.spoofCalls[0].headers.Authorization, 'OAuth tvtok', 'JWT hat viewer -> angemeldet zuerst');
+  const ev1 = tw.spoofCalls[0].batch.map((x) => x.variables.input.eventName);
+  assert.ok(!ev1.includes('video_ad_pod_complete'), 'bei Spot 1 von 2 noch kein pod_complete');
+  const p1 = JSON.parse(tw.spoofCalls[0].batch[0].variables.input.eventPayload);
+  assert.equal(p1.ad_session_id, 'ad-sess-42', 'X-TV-TWITCH-AD-AD-SESSION-ID übernommen');
+
+  assert.equal(await tw.testApi.notifyAdComplete(pl2, fakeCtx), true);
+  assert.equal(tw.spoofCalls.length, 2);
+  const ev2 = tw.spoofCalls[1].batch.map((x) => x.variables.input.eventName);
+  assert.ok(ev2.includes('video_ad_pod_complete'), 'bei Spot 2 von 2 wird pod_complete gesendet');
+});
+
+test('v2 HTTP-Proxy (httpproxy://): tunnelt GQL, Usher und jede Media-Playlist ohne Konto', async () => {
+  const tw = fakeTwitch({
+    init: { proxyMode: 'fallback', proxyUrl: 'httpproxy://px.example:2023', backupTypes: ['autoplay'] },
+  });
+  Object.assign(tw.testApi.viewer, { Authorization: 'OAuth geheim', 'Client-Integrity': 'int' });
+  const proxied = [];
+  tw.setProxyFetch((req) => {
+    proxied.push(req);
+    assert.equal(req.proxy, 'httpproxy://px.example:2023');
+    assert.equal(req.headers.Authorization, undefined, 'kein Konto über den Proxy');
+    if (req.url.startsWith('https://gql.twitch.tv/')) {
+      return { ok: true, status: 200, body: JSON.stringify({ data: { streamPlaybackAccessToken: { value: 'proxy', signature: 'sig', authorization: { isForbidden: false } } } }) };
+    }
+    if (req.url.includes('usher.ttvnw.net/')) {
+      return {
+        ok: true,
+        status: 200,
+        body: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000\nhttps://eun11.playlist.ttvnw.net/v1/playlist/proxy-720.m3u8\n',
+      };
+    }
+    if (req.url.includes('playlist.ttvnw.net/')) {
+      return { ok: true, status: 200, body: tw.playlist('proxy') };
+    }
+    return { ok: false, status: 404, body: '', error: 'unexpected ' + req.url };
+  });
+  await tw.start();
+  await tw.refresh();
+  tw.ads.add('native');
+  tw.ads.add('autoplay');
+  tw.head++;
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0, 'kein schwarzes Bild');
+  assert.match(last(p).uri, /\/proxy\//, 'saubere Playlist vom v2-Proxy');
+  assert.ok(proxied.some((r) => r.url.includes('gql.twitch.tv')), 'GQL über Proxy');
+  assert.ok(proxied.some((r) => r.url.includes('usher.ttvnw.net')), 'Usher über Proxy');
+  assert.ok(proxied.some((r) => r.url.includes('playlist.ttvnw.net')), 'Media-Playlist über Proxy');
 });

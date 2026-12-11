@@ -41,19 +41,35 @@
 
     const INIT = __AB_WORKER_INIT__;
     const HOLD_TS = __AB_HOLD_SEGMENT__;  // base64: 1.024 s black + silence, MPEG-TS (H.264 + AAC)
-    // 360p only, but quick and usually ad-free - two separate sessions (as the Android and the iOS
-    // app), so one ad decision does not hit both
-    const LQ_ALL = ['autoplay', 'picture-by-picture'];
-    const TYPES = INIT.backupTypes || ['popout', 'frontpage', 'mobile_web', 'site', 'autoplay', 'picture-by-picture'];
-    const LQ_TYPES = TYPES.filter(function (t) { return LQ_ALL.indexOf(t) !== -1; });
-    const HQ_TYPES = TYPES.filter(function (t) { return LQ_ALL.indexOf(t) === -1; });
-    function isLq(type) { return LQ_ALL.indexOf(type) !== -1; }
-    function platformOf(type) { return type === 'autoplay' ? 'android' : type === 'picture-by-picture' ? 'ios' : 'web'; }
-    // 'tv' is no player type of Twitch's: the "site" session as the TV app asks for it (own Client-ID,
-    // which needs no integrity token) - Twitch decides ads per client, too
+    // 360p only, but quick and usually ad-free - separate sessions (Android / iOS / web), so one ad
+    // decision does not hit all of them. Supports "<playerType>@<platform>" (e.g. "mobile_feed@android",
+    // "site@android", "autoplay@ios") and "tv" (TV app Client-ID).
     const TV_CLIENT = 'ue6666qo983tsx6so1t0vnawi233wa';
-    function gqlPlayerType(type) { return type === 'tv' ? 'site' : type; }
-    function clientFor(type) { return type === 'tv' ? TV_CLIENT : INIT.clientId; }
+    const ANDROID_CLIENT = 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp';
+    const LQ_BASE = ['autoplay', 'picture-by-picture'];
+    function parseType(type) {
+        if (type === 'tv') return {playerType: 'site', platform: 'web', clientId: TV_CLIENT, lq: false};
+        const at = type.indexOf('@');
+        if (at > 0) {
+            const pt = type.slice(0, at);
+            const pl = type.slice(at + 1);
+            const cid = pt === 'site' && pl === 'android' ? ANDROID_CLIENT : INIT.clientId;
+            return {playerType: pt, platform: pl, clientId: cid, lq: LQ_BASE.indexOf(pt) !== -1};
+        }
+        return {
+            playerType: type,
+            platform: type === 'autoplay' ? 'android' : type === 'picture-by-picture' ? 'ios' : 'web',
+            clientId: INIT.clientId,
+            lq: LQ_BASE.indexOf(type) !== -1
+        };
+    }
+    const TYPES = INIT.backupTypes || ['popout', 'frontpage', 'mobile_web', 'site', 'autoplay', 'picture-by-picture'];
+    const LQ_TYPES = TYPES.filter(function (t) { return parseType(t).lq; });
+    const HQ_TYPES = TYPES.filter(function (t) { return !parseType(t).lq; });
+    function isLq(type) { return parseType(type).lq; }
+    function platformOf(type) { return parseType(type).platform; }
+    function gqlPlayerType(type) { return parseType(type).playerType; }
+    function clientFor(type) { return parseType(type).clientId; }
     const PAT_HASH = 'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9';
     const GQL_URL = 'https://gql.twitch.tv/gql';
     const GQL_QUERY = 'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!, $platform: String!) {  streamPlaybackAccessToken(channelName: $login, params: {platform: $platform, playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {    value    signature   authorization { isForbidden forbiddenReasonCode }   __typename  }  videoPlaybackAccessToken(id: $vodID, params: {platform: $platform, playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) {    value    signature   __typename  }}';
@@ -64,6 +80,8 @@
         proof: 1500,          // full-quality backup: second ad-free look at least this much later
         adCooldown: 15000,    // a backup that showed ads is asked again after this
         lqAdCooldown: 5000,   // the same for the 360p bridges: every second without them is black
+        heldRecheck: 2500,    // re-poll a held backup session (no new token) while nothing is ad-free
+        rotateAfterAd: 35000, // keep a backup session through its own preroll before rotating its token/ID
         errorCooldown: 5000,  // ... after an error (doubles per error, up to 60 s)
         forbidden: 300000,    // ... when Twitch refuses the player type / codec does not match
         stalled: 10000,       // ... when the page reports the video stuck on it
@@ -75,18 +93,22 @@
         spoofWait: 1500,      // longest a player request waits for the ad-spoofing report
         spoofSettle: 0,       // reported, but the ad is still at the live edge: look once more after this
         prewarmDelay: 1500,   // after a new stream: open the first backups this much later (INIT.prewarm)
+        keepaliveInterval: 25000, // gentle poll of warmed backups before midrolls (INIT.keepalive)
         proxyCooldown: 20000, // a playlist proxy that failed or showed ads is asked again after this
-        proxyWait: 2000       // longest a player request waits for the proxy (else black now, the proxy next time)
+        proxyWait: 2500       // longest a player request waits for the proxy (else black now, the proxy next time)
     }, INIT.timing || {});
-    // Playlist proxies (e.g. luminous.dev, as in streamlink-ttvlol / Xtra): they fetch the stream from
-    // a country Twitch shows no ads in. Only the playlists go through them, never the video.
+    // Playlist proxies:
+    // - v1 (https://...): luminous.dev / cdn-perfprod.com (master playlist via another country)
+    // - v2 (httpproxy://[user:pass@]host:port): full HTTP CONNECT proxy via host bridge (GQL + usher + media playlists)
+    // Only playlists go through proxies, never the video segments or viewer credentials.
     // 'off' | 'fallback' (when no session of our own is ad-free) | 'always' (master playlist from there)
-    const DEFAULT_PROXIES = ['https://eu.luminous.dev', 'https://eu2.luminous.dev', 'https://eu3.luminous.dev', 'https://as.luminous.dev'];
+    const DEFAULT_PROXIES = ['https://eu.luminous.dev', 'https://eu2.luminous.dev', 'https://as.luminous.dev', 'https://lb-as.cdn-perfprod.com'];
     let proxyMode = INIT.proxyMode || 'off';
     let proxyUrls = parseProxyUrls(INIT.proxyUrl);
+    function isHttpProxy(base) { return /^httpproxy:\/\/[^/\s]+/i.test(String(base || '')); }
     function parseProxyUrls(text) {
         const list = String(text || '').split(/[\s,;]+/).map(function (s) { return s.trim(); })
-            .filter(function (s) { return /^https:\/\/[^/\s]+/i.test(s); });  // https only: else the channel goes over the net in clear
+            .filter(function (s) { return /^(https|httpproxy):\/\/[^/\s]+/i.test(s); });
         return list.length ? list : DEFAULT_PROXIES.slice();
     }
     function setProxy(mode, url) {
@@ -94,7 +116,10 @@
         proxyUrls = parseProxyUrls(url);
         proxyState.good = null;
         proxyState.pausedUntil.clear();
-        contexts.forEach(function (ctx) { ctx.sessions.delete('proxy'); });
+        contexts.forEach(function (ctx) {
+            ctx.sessions.delete('proxy');
+            ctx.alwaysHttpProxy = null;
+        });
     }
     const proxyState = {good: null, pausedUntil: new Map()};  // last proxy that worked; proxy -> asked again from
     const AD_TEXT = /stitched-ad|X-TV-TWITCH-AD|\/adsquared\/|SCTE35-OUT|EXT-X-CUE-OUT|CLASS="twitch-(?:stitched-)?ad(?:-|")|"MIDROLL"/i;
@@ -116,6 +141,7 @@
     const variantIndex = new Map();  // player's media playlist URL -> {ctx, want}
     const tokens = new Map();        // ctx key|type -> {value, signature, until}
     const relayed = new Map();       // relay request id -> resolve
+    const proxyRelayed = new Map();  // v2 httpproxy request id -> resolve
     const seenAdIds = new Set();     // stitched-ad ids already counted for the statistics
     const defaultDeviceId = INIT.deviceId || randomHex(32);
     const defaultSessionId = randomHex(16);
@@ -144,6 +170,7 @@
             else if (d.event === 'spoofing') adSpoofing = d.enabled !== false;
             else if (d.event === 'proxy') setProxy(d.mode, d.url);
             else if (d.event === 'fetch-response' && relayed.has(d.id)) relayed.get(d.id)(d);
+            else if (d.event === 'proxy-fetch-response' && proxyRelayed.has(d.id)) proxyRelayed.get(d.id)(d);
             else if (d.event === 'stalled') onStalled();
         });
     }
@@ -277,8 +304,28 @@
         return end || null;
     }
 
+    // Twitch emits a twitch-stream-source="live" DATERANGE after a stitched ad ends while keeping the
+    // finished ad's segments/tags in the playlist window for ~30 s (Purple F-39 / B-066).
+    function liveSourceAfterAd(text) {
+        let lastAdStart = 0, lastLiveStart = 0;
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            if (!line.startsWith('#EXT-X-DATERANGE')) continue;
+            const start = Date.parse((line.match(/START-DATE="([^"]+)"/) || [])[1] || '');
+            if (!isFinite(start)) continue;
+            if (line.indexOf('stitched-ad') !== -1 || line.indexOf('CLASS="twitch-stitched-ad') !== -1) {
+                lastAdStart = Math.max(lastAdStart, start);
+            } else if (line.indexOf('X-TV-TWITCH-STREAM-SOURCE="live"') !== -1) {
+                lastLiveStart = Math.max(lastLiveStart, start);
+            }
+        }
+        return lastAdStart > 0 && lastLiveStart > lastAdStart;
+    }
+
     // Is the ad in this playlist over? Live segments are at its end again (at least `need`), behind the
-    // ad's segments - or, when only the ad's tags are left in the window, behind the ad's end time.
+    // ad's segments - or, when only the ad's tags are left in the window, behind the ad's end time or
+    // Twitch's live-return stream-source marker.
     // After a pre-roll Twitch keeps the ad's segments and tags in the playlist for minutes.
     function adOver(p, text, need) {
         const segs = p.segs;
@@ -286,8 +333,22 @@
         for (let i = segs.length - 1; i >= 0 && !segs[i].ad; i--) live++;
         if (!live || live < need) return false;
         if (live < segs.length) return true;
+        if (liveSourceAfterAd(text)) return true;
         const end = adEndsAt(text);
         return !!end && segs[0].pdt !== null && segs[0].pdt >= end - 1000;
+    }
+
+    function decodeJwtPayload(token) {
+        if (!token || typeof token !== 'string') return null;
+        const parts = token.split('.');
+        if (parts.length < 2) return null;
+        try {
+            let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+            while (b64.length % 4) b64 += '=';
+            return JSON.parse(atob(b64));
+        } catch (e) {
+            return null;
+        }
     }
 
     // Only the ad's tags in the window, no ad segment yet, and by its tags the ad is still to come or
@@ -301,8 +362,10 @@
     }
 
     // ---- ad spoofing (TTV-AB technique): report ad impressions & quartiles to Twitch GQL ----
-    async function notifyAdComplete(text, ctx) {
+    // opts (optional): { ident, clientId, isBackup } when spoofing a backup session's own preroll/ad
+    async function notifyAdComplete(text, ctx, opts) {
         if (!adSpoofing || !text || typeof text !== 'string') return false;
+        opts = opts || null;
         const lines = text.split(/\r?\n/);
         const adLines = [];
         for (let i = 0; i < lines.length; i++) {
@@ -317,6 +380,7 @@
         const explicitPodLength = podLenMatch ? parseInt(podLenMatch[1], 10) : 0;
         const podLength = explicitPodLength > 0 ? explicitPodLength : adLines.length;
         const ctxSpoofed = (ctx && ctx.spoofedAdIds) || spoofedAdIds;
+        if (ctx && !ctx.spoofedPods) ctx.spoofedPods = new Map();
         const now = Date.now();
         let spoofedAny = false;
 
@@ -341,15 +405,21 @@
             const failedAt = failedSpoofAt.get(stitchedAdId);
             if (failedAt && now - failedAt < SPOOF_RETRY_MS) continue;
 
+            const jwt = decodeJwtPayload(radToken);
             const rollType = (attr['X-TV-TWITCH-AD-ROLL-TYPE'] || 'midroll').toLowerCase();
-            const adPos = parseInt(attr['X-TV-TWITCH-AD-POD-POSITION'] || String(i), 10) || 0;
-            const dur = parseFloat(attr['X-TV-TWITCH-AD-DURATION'] || attr['DURATION'] || attr['X-TV-TWITCH-AD-POD-FILLED-DURATION'] || '30') || 30;
+            const parsedPos = parseInt(attr['X-TV-TWITCH-AD-POD-POSITION'], 10);
+            const adPos = isFinite(parsedPos) && parsedPos >= 0 ? parsedPos : i;
+            const dur = parseFloat(attr['X-TV-TWITCH-AD-DURATION'] || attr['DURATION'] || attr['X-TV-TWITCH-AD-POD-FILLED-DURATION'] || (jwt && jwt.duration) || '30') || 30;
             const adDuration = Math.max(1, Math.round(dur));
+            // Real Twitch playlists name this attribute X-TV-TWITCH-AD-AD-SESSION-ID (double AD-)
+            const adSessionId = attr['X-TV-TWITCH-AD-AD-SESSION-ID'] || attr['X-TV-TWITCH-AD-SESSION-ID'] || attr['X-TV-TWITCH-AD-POD-ID'] || (jwt && jwt.session) || '';
+            const linePodLen = parseInt(attr['X-TV-TWITCH-AD-POD-LENGTH'], 10);
+            const thisPodLength = isFinite(linePodLen) && linePodLen > 0 ? linePodLen : podLength;
 
             const payload = {
                 stitched: true,
                 ad_id: stitchedAdId,
-                ad_session_id: attr['X-TV-TWITCH-AD-SESSION-ID'] || attr['X-TV-TWITCH-AD-POD-ID'] || '',
+                ad_session_id: adSessionId,
                 roll_type: rollType,
                 creative_id: attr['X-TV-TWITCH-AD-CREATIVE-ID'] || '',
                 order_id: attr['X-TV-TWITCH-AD-ORDER-ID'] || '',
@@ -359,8 +429,10 @@
                 visible: true,
                 duration: adDuration,
                 ad_position: adPos,
-                total_ads: podLength,
+                total_ads: thisPodLength,
             };
+            if (attr['X-TV-TWITCH-AD-AD-FORMAT']) payload.ad_format = attr['X-TV-TWITCH-AD-AD-FORMAT'];
+            if (attr['X-TV-TWITCH-AD-COMMERCIAL-ID']) payload.commercial_id = attr['X-TV-TWITCH-AD-COMMERCIAL-ID'];
 
             const makePacket = function (eventName, extra) {
                 return {
@@ -381,6 +453,17 @@
                 };
             };
 
+            const podKey = adSessionId || ('pod:' + thisPodLength);
+            let podSet = null;
+            if (ctx && ctx.spoofedPods) {
+                podSet = ctx.spoofedPods.get(podKey);
+                if (!podSet) {
+                    podSet = new Set();
+                    ctx.spoofedPods.set(podKey, podSet);
+                }
+                podSet.add(stitchedAdId);
+            }
+
             ctxSpoofed.add(stitchedAdId);
             spoofedAdIds.add(stitchedAdId);
             recentSpoofedAdIds.set(stitchedAdId, now);
@@ -397,21 +480,34 @@
                 makePacket('video_ad_quartile_complete', { quartile: 3, ad_time: Math.round(adDuration * 0.75) }),
                 makePacket('video_ad_quartile_complete', { quartile: 4, ad_time: adDuration }),
             ];
-            if (adPos + 1 >= podLength || i === adLines.length - 1 || ctxSpoofed.size >= podLength) {
+            const podDone = explicitPodLength > 0 || (isFinite(linePodLen) && linePodLen > 0)
+                ? (adPos + 1 >= thisPodLength || (podSet ? podSet.size >= thisPodLength : ctxSpoofed.size >= thisPodLength))
+                : (i === adLines.length - 1);
+            if (podDone) {
                 batch.push(makePacket('video_ad_pod_complete', { ad_time: adDuration }));
             }
 
             let ok = false;
-            // RecordAdEvent is a mutation of the web player: with the TV app's login (GX Tube signs in as the
-            // TV app) Twitch often refuses it - then the anonymous web report goes first
-            const webViewer = !viewer['Client-ID'] || viewer['Client-ID'] === INIT.clientId;
-            const tries = !viewer.Authorization ? [false] : webViewer ? [true, false] : [false, true];
+            let tries, gqlOpts;
+            if (opts && opts.isBackup) {
+                // Backup session: always report anonymously using that backup session's own Device-ID & Client-ID
+                tries = [false];
+                gqlOpts = {clientId: opts.clientId || null, ident: opts.ident || null};
+            } else {
+                // If the RADS JWT names a logged-in viewer and we have Authorization, report authenticated first
+                // so Twitch credits the viewer's own session; otherwise keep the web-first / anonymous-first order.
+                const jwtHasViewer = !!(jwt && typeof jwt.viewer === 'string' && jwt.viewer.length > 0);
+                const webViewer = !viewer['Client-ID'] || viewer['Client-ID'] === INIT.clientId;
+                tries = !viewer.Authorization ? [false] : (jwtHasViewer || webViewer) ? [true, false] : [false, true];
+                gqlOpts = undefined;
+            }
             for (let t = 0; t < tries.length; t++) {
                 try {
-                    const res = await gql(batch, tries[t]);
-                    const hasError = Array.isArray(res)
-                        ? res.some(function (r) { return r && r.errors && r.errors.length; })
-                        : !!(res && res.errors && res.errors.length);
+                    const res = await gql(batch, tries[t], gqlOpts);
+                    const list = Array.isArray(res) ? res : [res];
+                    const hasError = list.some(function (r) {
+                        return !r || (r.errors && r.errors.length) || (r.data && r.data.recordAdEvent && r.data.recordAdEvent.error);
+                    });
                     if (!hasError) {
                         ok = true;
                         break;
@@ -421,9 +517,10 @@
             if (ok) {
                 failedSpoofAt.delete(stitchedAdId);
                 spoofedAny = true;
-                report('ad-spoofed', {count: 1, id: stitchedAdId, roll: rollType});
+                report('ad-spoofed', {count: 1, id: stitchedAdId, roll: rollType, backup: !!(opts && opts.isBackup)});
             } else {
                 ctxSpoofed.delete(stitchedAdId);
+                if (podSet) podSet.delete(stitchedAdId);
                 spoofedAdIds.delete(stitchedAdId);
                 recentSpoofedAdIds.delete(stitchedAdId);
                 failedSpoofAt.set(stitchedAdId, now);
@@ -432,7 +529,7 @@
                     if (oldest === undefined) break;
                     failedSpoofAt.delete(oldest);
                 }
-                report('error', {error: 'Ad spoofing failed'});
+                if (!(opts && opts.isBackup)) report('error', {error: 'Ad spoofing failed'});
             }
         }
         return spoofedAny;
@@ -925,14 +1022,16 @@
         const key = ctx.key + '|' + type;
         const cached = tokens.get(key);
         if (cached && cached.until > Date.now()) return cached;
+        const pt = parseType(type);
         const variables = {isLive: !ctx.vod, login: ctx.vod ? '' : ctx.login, isVod: !!ctx.vod, vodID: ctx.vod || '',
-                           playerType: gqlPlayerType(type), platform: platformOf(type)};
-        const opts = {clientId: type === 'tv' ? TV_CLIENT : null, ident: identityFor(ctx, type)};
+                           playerType: pt.playerType, platform: pt.platform};
+        const cid = pt.clientId !== INIT.clientId ? pt.clientId : null;
+        const opts = {clientId: cid, ident: identityFor(ctx, type)};
         let error = 'kein Token';
-        // anonymous first; with the viewer's login only if Twitch refuses (e.g. sub-only streams). The TV
-        // session only with a login of the TV app (a token belongs to its app).
+        // anonymous first; with the viewer's login only if Twitch refuses (e.g. sub-only streams). A token
+        // belongs to its Client-ID, so only try asViewer when the viewer's Client-ID matches.
         for (const asViewer of [false, true]) {
-            if (asViewer && (!viewer.Authorization || (type === 'tv' && viewer['Client-ID'] !== TV_CLIENT))) break;
+            if (asViewer && (!viewer.Authorization || (cid && viewer['Client-ID'] !== cid))) break;
             // the query itself first; if Twitch does not take it (errors, no token), the stored query of the web player
             for (const persisted of [false, true]) {
                 const j = await gql(tokenBody(variables, persisted), asViewer, opts);
@@ -953,8 +1052,10 @@
     }
 
     // ---- playlist proxy (INIT.proxyMode / event 'proxy') ----
-    // Only master playlists come from the proxy: without login, cookies or the viewer's IDs, and only if
-    // every address in them is Twitch's own (a proxy cannot slip anything else into the player).
+    // v1 (https://...): master playlist from the proxy (luminous.dev / cdn-perfprod.com).
+    // v2 (httpproxy://[user:pass@]host:port): full HTTP CONNECT proxy via host bridge for anonymous GQL
+    // token, usher master playlist AND every media playlist refresh (*.playlist.ttvnw.net) – video segments
+    // and viewer credentials never go through any proxy.
     function proxyMasterUrl(base, login) {
         const ch = encodeURIComponent(login);
         const u = new URL(base.indexOf('{channel}') !== -1 ? base.split('{channel}').join(ch) : base.replace(/\/+$/, '') + '/live/' + ch);
@@ -992,12 +1093,87 @@
         return any;
     }
 
-    async function proxyMaster(login) {
+    // Tunnel a single Twitch playlist/GQL request through a v2 httpproxy:// via the app's main process.
+    function httpProxyFetch(proxy, url, opts) {
+        opts = opts || {};
+        if (!channel) return Promise.reject(new Error('Proxy-Brücke nicht verfügbar'));
+        const id = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+        const timeoutMs = opts.timeoutMs || T.fetch;
+        return new Promise(function (resolve, reject) {
+            const timer = setTimeout(function () {
+                proxyRelayed.delete(id);
+                reject(new Error('Proxy-Zeitlimit'));
+            }, timeoutMs + 1000);
+            proxyRelayed.set(id, function (d) {
+                clearTimeout(timer);
+                proxyRelayed.delete(id);
+                if (!d || d.error || !d.ok) {
+                    reject(new Error((d && d.error) || ('Proxy HTTP ' + ((d && d.status) || 0))));
+                } else {
+                    resolve(String(d.body || ''));
+                }
+            });
+            report('proxy-fetch', {
+                id: id,
+                req: {
+                    proxy: proxy,
+                    url: url,
+                    method: opts.method || 'GET',
+                    headers: opts.headers || {},
+                    body: opts.body || null,
+                    timeoutMs: timeoutMs
+                }
+            });
+        });
+    }
+
+    async function httpProxyMaster(base, login, usherTemplate) {
+        const dev = randomHex(32);
+        const ses = randomHex(16);
+        const variables = {isLive: true, login: login, isVod: false, vodID: '', playerType: 'site', platform: 'web'};
+        const headers = {
+            'Client-ID': INIT.clientId,
+            'Content-Type': 'text/plain;charset=UTF-8',
+            'Device-ID': dev,
+            'X-Device-Id': dev,
+            'Client-Session-Id': ses
+        };
+        let tok = null;
+        for (const persisted of [true, false]) {
+            const txt = await httpProxyFetch(base, GQL_URL, {
+                method: 'POST',
+                headers: headers,
+                body: JSON.stringify(tokenBody(variables, persisted))
+            });
+            const j = JSON.parse(txt);
+            const t = j && j.data && j.data.streamPlaybackAccessToken;
+            if (t && t.value && t.signature && !(t.authorization && t.authorization.isForbidden)) {
+                tok = t;
+                break;
+            }
+        }
+        if (!tok) throw new Error('Proxy: kein Token');
+        const u = usherTemplate
+            ? new URL(usherTemplate)
+            : new URL('https://usher.ttvnw.net/api/channel/hls/' + encodeURIComponent(login) + '.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true&player_backend=mediaplayer&playlist_include_framerate=true&reassignments_supported=true&supported_codecs=h264');
+        u.searchParams.set('sig', tok.signature);
+        u.searchParams.set('token', tok.value);
+        u.searchParams.set('p', String(Math.floor(Math.random() * 1e7)));
+        u.searchParams.set('play_session_id', randomHex(32));
+        const text = await httpProxyFetch(base, u.href);
+        if (!trustedMaster(text)) throw new Error('keine Twitch-Playlist');
+        const variants = parseVariants(text, u.href);
+        if (!variants.length) throw new Error('keine Varianten');
+        return {base: base, text: text, variants: variants, httpProxy: base};
+    }
+
+    async function proxyMaster(login, usherTemplate) {
         const now = Date.now();
         const usable = proxyUrls.filter(function (p) { return !(proxyState.pausedUntil.get(p) > now); });
         if (!usable.length) throw new Error('Proxys pausieren');
         async function ask(base) {
             try {
+                if (isHttpProxy(base)) return await httpProxyMaster(base, login, usherTemplate);
                 const url = proxyMasterUrl(base, login);
                 const r = await withTimeout(realFetch(url, {credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'}));
                 if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1005,7 +1181,7 @@
                 if (!trustedMaster(text)) throw new Error('keine Twitch-Playlist');
                 const variants = parseVariants(text, url);
                 if (!variants.length) throw new Error('keine Varianten');
-                return {base: base, text: text, variants: variants};
+                return {base: base, text: text, variants: variants, httpProxy: null};
             } catch (e) {
                 proxyState.pausedUntil.set(base, Date.now() + T.proxyCooldown);
                 throw e;
@@ -1033,9 +1209,10 @@
 
     async function openSession(ctx, type, old) {
         if (type === 'proxy') {
-            const m = await proxyMaster(ctx.login);
-            return {id: ++sessionSeq, type: type, variants: m.variants, base: m.base, retryAt: 0, errors: old ? old.errors : 0,
-                    cleanLooks: 0, firstClean: 0, lastLook: 0, trusted: false, last: old ? old.last : null, stalledAt: 0};
+            const m = await proxyMaster(ctx.login, ctx.usher);
+            return {id: ++sessionSeq, type: type, variants: m.variants, base: m.base, httpProxy: m.httpProxy || null,
+                    retryAt: 0, errors: old ? old.errors : 0, cleanLooks: 0, firstClean: 0, lastLook: 0,
+                    adSince: 0, trusted: false, last: old ? old.last : null, stalledAt: 0};
         }
         const token = await getToken(ctx, type);
         const u = new URL(ctx.usher);  // the player's own request, so codecs, low latency etc. match
@@ -1046,8 +1223,10 @@
         const master = await fetchText(u.href);
         const variants = parseVariants(master, u.href);
         if (!variants.length) throw new Error('keine Varianten');
-        return {id: ++sessionSeq, type: type, variants: variants, retryAt: 0, errors: old ? old.errors : 0,
-                cleanLooks: 0, firstClean: 0, lastLook: 0, trusted: false, last: old ? old.last : null, stalledAt: 0};
+        const ident = ctx.ids && ctx.ids.get(type) ? Object.assign({}, ctx.ids.get(type)) : null;
+        return {id: ++sessionSeq, type: type, variants: variants, ident: ident, clientId: clientFor(type),
+                retryAt: 0, errors: old ? old.errors : 0, cleanLooks: 0, firstClean: 0, lastLook: 0,
+                adSince: 0, trusted: false, last: old ? old.last : null, stalledAt: 0};
     }
 
     function note(ctx, s, result, extra) {
@@ -1089,33 +1268,58 @@
                     fail(ctx, type, s, 'kein passender Codec (' + want.family + ')', T.forbidden);
                     return null;
                 }
-                const text = await fetchText(v.uri);
+                const text = s.httpProxy ? await httpProxyFetch(s.httpProxy, v.uri) : await fetchText(v.uri);
                 const parsed = parseMedia(text, v.uri);
                 if (!parsed.segs.length || parsed.ended) throw new Error('leere Playlist');
                 learnFormat(ctx, parsed.segs, false);
-                const ads = hasAds(text);
-                s.lastLook = Date.now();
+                const rawAds = hasAds(text);
+                const segAds = parsed.segs.some(function (seg) { return seg.ad; });
+                // A backup whose segments are all live (only ad markers) or whose own preroll is already
+                // over (live segments back at the tail) is usable right away with its ad tags/head stripped.
+                const tailClean = segAds && adOver(parsed, text, 1);
+                const ads = segAds && !tailClean;
+                const strip = !ads && (rawAds || tailClean);
+                const lookedAt = Date.now();
+                s.lastLook = lookedAt;
                 s.errors = 0;
                 if (ads) {
                     s.cleanLooks = 0;
                     s.trusted = false;
+                    if (!s.adSince) s.adSince = lookedAt;
+                    if (adSpoofing && type !== 'proxy') {
+                        notifyAdComplete(text, ctx, {isBackup: true, ident: s.ident, clientId: s.clientId}).catch(function () {});
+                    }
                     // ask the bridges more often
-                    s.retryAt = Date.now() + (type === 'proxy' ? T.proxyCooldown : isLq(type) ? T.lqAdCooldown : T.adCooldown);
-                    // next time a new session: another proxy, or (INIT.freshIdentity) another device ID
-                    if (type === 'proxy') pauseProxy(s.base);
-                    if (type === 'proxy' || newIdentity(ctx, type)) s.variants = null;
+                    s.retryAt = lookedAt + (type === 'proxy' ? T.proxyCooldown : isLq(type) ? T.lqAdCooldown : T.adCooldown);
+                    // Hold an ad-marked backup session alive through its short preroll (Purple F-40 / F-61)
+                    // instead of throwing it away into a new preroll loop; rotate only after T.rotateAfterAd.
+                    const holdSession = type !== 'proxy' && INIT.holdBackups && T.rotateAfterAd > 0 && !(isLq(type) && T.lqAdCooldown === 0);
+                    if (type === 'proxy') {
+                        pauseProxy(s.base);
+                        s.variants = null;
+                        s.httpProxy = null;
+                        s.adSince = 0;
+                    } else if (!holdSession || lookedAt - s.adSince >= T.rotateAfterAd) {
+                        if (newIdentity(ctx, type)) {
+                            s.variants = null;
+                            s.adSince = 0;
+                        }
+                    }
                     note(ctx, s, 'werbung', {neu: fresh, endsAt: adEndsAt(text)});
                 } else {
                     if (!s.cleanLooks) s.firstClean = s.lastLook;
                     s.cleanLooks++;
+                    s.adSince = 0;
                     s.retryAt = 0;
                     note(ctx, s, 'frei', {neu: fresh});
                 }
                 return {type: type, id: type + ':' + s.id, session: s, parsed: parsed, text: text, ads: ads,
-                        lq: isLq(type), res: v.res, want: want, proven: !ads && proven(s)};
+                        strip: strip, lq: isLq(type), res: v.res, want: want, proven: !ads && proven(s)};
             } catch (e) {
                 if (!fresh) {  // the old session expired: once more with a new one
                     s.variants = null;
+                    s.httpProxy = null;
+                    s.adSince = 0;
                     continue;
                 }
                 const msg = String(e && e.message || e);
@@ -1124,6 +1328,28 @@
             }
         }
         return null;
+    }
+
+    // Re-poll already-open backup sessions that had ads (no new tokens!) when nothing is clean yet
+    // (Purple F-59): as soon as a held backup's short preroll ends, it takes over the rest of a long midroll.
+    async function recheckHeldBackups(ctx, want, exclude) {
+        if (!INIT.holdBackups) return [];
+        const now = Date.now();
+        const held = TYPES.map(function (t) { return ctx.sessions.get(t); }).filter(function (s) {
+            return s && s.type !== exclude && s.type !== 'proxy' && s.variants && s.last === 'werbung' &&
+                   (!s.stalledAt || now - s.stalledAt >= T.stalled) &&
+                   now - s.lastLook >= T.heldRecheck;
+        }).sort(function (a, b) {
+            // prefer HQ over LQ, then oldest checked first
+            const la = isLq(a.type) ? 1 : 0, lb = isLq(b.type) ? 1 : 0;
+            return la - lb || a.lastLook - b.lastLook;
+        }).slice(0, 3);
+        if (!held.length) return [];
+        const ps = held.map(function (s) {
+            return backupPlaylist(ctx, s.type, want, false).catch(function () { return null; });
+        });
+        const got = await firstGood(ps, function (b) { return !b.ads; }, Math.min(T.search, T.fetch));
+        return got.filter(function (b) { return !b.ads; });
     }
 
     // Second look at a full-quality backup that was ad-free before (null: none ready).
@@ -1138,7 +1364,7 @@
         return b && !b.ads && b.proven ? b : null;
     }
 
-    // Look through the full-quality player types one after another (one search at a time).
+    // Look through the full-quality player types in small parallel batches (one search at a time).
     function searchHq(ctx, want, exclude) {
         if (ctx.scan) return ctx.scan;
         if (ctx.bridgeSince && Date.now() - ctx.bridgeSince < T.hqDwell) return Promise.resolve(null);
@@ -1150,9 +1376,15 @@
             return ea - eb;
         });
         ctx.scan = (async function () {
-            for (let i = 0; i < order.length; i++) {
-                const b = await backupPlaylist(ctx, order[i], want, true);
-                if (b && !b.ads) return b;
+            const BATCH = 3;
+            for (let i = 0; i < order.length; i += BATCH) {
+                const slice = order.slice(i, i + BATCH);
+                const ps = slice.map(function (t) {
+                    return backupPlaylist(ctx, t, want, true).catch(function () { return null; });
+                });
+                const got = await firstGood(ps, function (b) { return !b.ads; }, T.fetch);
+                const clean = got.find(function (b) { return !b.ads; });
+                if (clean) return clean;
             }
             return null;
         })().catch(function () { return null; }).finally(function () { ctx.scan = null; });
@@ -1194,6 +1426,7 @@
         if (!ctx.inAd) return;
         ctx.inAd = false;
         if (ctx.spoofedAdIds) ctx.spoofedAdIds.clear();
+        if (ctx.spoofedPods) ctx.spoofedPods.clear();
         spoofedAdIds.clear();
         report('ad-end');
         const st = ctx.adStats;
@@ -1262,6 +1495,8 @@
 
     async function processLive(ctx, url, want, text) {
         const tl = ctx.tl;
+        ctx.lastNativeAt = Date.now();
+        ctx.lastWant = want;
         let nat = parseMedia(text, url);
         if (!nat.segs.length || nat.ended) return text;
         let natAds = hasAds(text);
@@ -1378,7 +1613,7 @@
         if (hq) picks.push(hq);
         function use(b, force) {
             const before = ctx.tl.source;
-            const out = serve(ctx, url, b.id, b.parsed, {force: force});
+            const out = serve(ctx, url, b.id, b.parsed, {force: force, strip: !!b.strip});
             if (!out) return null;
             if (before !== b.id) {
                 report('backup', {type: b.type, res: b.res, lq: b.lq, forced: force});
@@ -1389,6 +1624,12 @@
             setBridge(ctx, b.lq);
             unmask(ctx);
             return out;
+        }
+        // Before falling back to a third-party proxy or black hold: re-poll already-open held backup
+        // sessions (no new tokens) in case one of their short prerolls just finished.
+        if (!picks.length && INIT.holdBackups) {
+            const held = await recheckHeldBackups(ctx, want, curType);
+            held.forEach(function (b) { picks.push(b); });
         }
         // last resort before black: the playlist proxy (another country, usually without ads) - only now,
         // so it does not learn what is watched as long as a session of our own is ad-free
@@ -1426,6 +1667,14 @@
 
         // nothing ad-free
         setBridge(ctx, false);
+        // Never replace 100% live video segments (only ad marker tags / client-side slots) with black hold
+        if (!nat.segs.some(function (s) { return s.ad; })) {
+            const liveOnly = serve(ctx, url, nid, nat, {strip: true, force: true});
+            if (liveOnly) {
+                unmask(ctx);
+                return liveOnly;
+            }
+        }
         if (canHold(ctx, want)) {
             // live segments of the player's playlist that are new, else black hold segments
             const tl2 = ctx.tl;
@@ -1496,43 +1745,83 @@
         return m ? {key: 'vod:' + m[1], login: null, vod: m[1]} : null;
     }
 
-    function registerMaster(u, url, text) {
+    function registerMaster(u, url, text, alwaysHttpProxy) {
         let ctx = contexts.get(u.key);
         if (!ctx) {
             ctx = {key: u.key, login: u.login, vod: u.vod, sessions: new Map(), gen: 0, tl: null, inAd: false,
                    masked: false, bridgeSince: 0, scan: null, cleanStreak: 0, natLastSeq: null, fmp4: undefined,
-                   wait: null, spoofedAdIds: new Set()};
+                   wait: null, spoofedAdIds: new Set(), spoofedPods: new Map(), lastNativeAt: Date.now(),
+                   lastWant: null, keepaliveTimer: null, alwaysHttpProxy: null};
             contexts.set(u.key, ctx);
         }
+        if (ctx.keepaliveTimer) {
+            clearTimeout(ctx.keepaliveTimer);
+            ctx.keepaliveTimer = null;
+        }
         ctx.usher = url;
+        ctx.alwaysHttpProxy = alwaysHttpProxy || null;
+        ctx.lastNativeAt = Date.now();
         ctx.gen++;
         ctx.nativeId = 'native:' + ctx.gen;
         ctx.natLastSeq = null;
         // a new session of the player's own: numbered anew. If the player was already on our timeline,
         // the timeline continues (its own segments get aligned like any other source).
         if (!ctx.tl || !ctx.tl.switched) ctx.tl = newTimeline(ctx.nativeId);
-        parseVariants(text, url).forEach(function (v) {
+        const variants = parseVariants(text, url);
+        variants.forEach(function (v) {
             variantIndex.set(v.uri, {ctx: ctx, want: v});
             if (v.raw !== v.uri) variantIndex.set(v.raw, {ctx: ctx, want: v});
         });
+        if (!ctx.lastWant && variants.length) ctx.lastWant = variants[0];
         while (variantIndex.size > 400) variantIndex.delete(variantIndex.keys().next().value);
         if (INIT.prewarm && !ctx.vod) prewarm(ctx, ctx.gen);
     }
 
-    // A moment after the start (INIT.prewarm): open the 360p bridges and the first full-quality type, so
-    // the first ad break does not wait for tokens and master playlists. Their playlists are not loaded yet.
+    // A moment after the start (INIT.prewarm): open the top 360p bridges and full-quality backups so
+    // the first ad break does not wait for tokens. When INIT.keepalive is on, gently poll the warmed
+    // sessions outside breaks so their initial preroll burns off BEFORE a midroll hits – Dec 2026
+    // measurements show pre-opened, active anonymous sessions stay ad-free through most midrolls,
+    // while sessions opened inside a midroll almost always get ads.
+    function unrefTimer(t) {
+        if (t && typeof t.unref === 'function') t.unref();
+        return t;
+    }
+
     function prewarm(ctx, gen) {
-        setTimeout(function () {
+        const warmTypes = LQ_TYPES.slice(0, 2).concat(HQ_TYPES.slice(0, 2));
+        const keepTypes = LQ_TYPES.slice(0, 1).concat(HQ_TYPES.slice(0, 1));
+        unrefTimer(setTimeout(function () {
             if (ctx.gen !== gen) return;
-            LQ_TYPES.concat(HQ_TYPES.slice(0, 1)).forEach(function (type) {
+            warmTypes.forEach(function (type) {
                 const s = ctx.sessions.get(type);
                 if (s && (s.variants || s.retryAt > Date.now())) return;
                 openSession(ctx, type, s).then(function (fresh) {
                     const now = ctx.sessions.get(type);
-                    if (ctx.gen === gen && (!now || !now.variants)) ctx.sessions.set(type, fresh);
+                    if (ctx.gen !== gen) return;
+                    if (!now || !now.variants) ctx.sessions.set(type, fresh);
+                    if (INIT.keepalive && !ctx.inAd && ctx.lastWant && keepTypes.indexOf(type) !== -1) {
+                        backupPlaylist(ctx, type, ctx.lastWant, false).catch(function () {});
+                    }
                 }, function () {});
             });
-        }, T.prewarmDelay);
+            if (INIT.keepalive && T.keepaliveInterval > 0) {
+                function tick() {
+                    if (ctx.gen !== gen) return;
+                    if (Date.now() - (ctx.lastNativeAt || 0) > Math.max(20000, T.keepaliveInterval * 1.5)) {
+                        ctx.keepaliveTimer = null;
+                        return;  // stream paused or closed: stop polling
+                    }
+                    if (!ctx.inAd && ctx.lastWant) {
+                        keepTypes.forEach(function (type) {
+                            const s = ctx.sessions.get(type);
+                            if (s && s.variants) backupPlaylist(ctx, type, ctx.lastWant, false).catch(function () {});
+                        });
+                    }
+                    ctx.keepaliveTimer = unrefTimer(setTimeout(tick, T.keepaliveInterval));
+                }
+                ctx.keepaliveTimer = unrefTimer(setTimeout(tick, T.keepaliveInterval));
+            }
+        }, T.prewarmDelay));
     }
 
     // VOD ads come as separate VAST requests (client-side ads)
@@ -1562,12 +1851,27 @@
         // proxy 'always': the master playlist from the proxy (ad decision of its country), else as usual
         if (usher && !usher.vod && proxyMode === 'always') {
             try {
-                const m = await proxyMaster(usher.login);
-                registerMaster(usher, url, m.text);
-                report('proxy-master', {proxy: new URL(m.base).host});
+                const m = await proxyMaster(usher.login, url);
+                registerMaster(usher, url, m.text, m.httpProxy);
+                const hostLabel = isHttpProxy(m.base) ? m.base.replace(/^httpproxy:\/\/([^@]+@)?/i, '').split('/')[0] : new URL(m.base).host;
+                report('proxy-master', {proxy: hostLabel, v2: !!m.httpProxy});
                 return new Response(m.text, {status: 200, headers: {'Content-Type': 'application/vnd.apple.mpegurl'}});
             } catch (e) {
                 report('backup-result', {type: 'proxy', result: 'fehler', error: String(e && e.message || e)});
+            }
+        }
+        // v2 httpproxy in 'always' mode: every media playlist refresh also goes through the HTTP proxy
+        if (isMedia && proxyMode === 'always') {
+            const mv = lookupVariant(url);
+            if (mv && mv.ctx && mv.ctx.alwaysHttpProxy) {
+                try {
+                    const pText = await httpProxyFetch(mv.ctx.alwaysHttpProxy, url);
+                    let out = pText;
+                    try { out = await processMediaPlaylist(url, pText); } catch (e) { report('error', {error: String(e && e.message || e)}); }
+                    return new Response(out, {status: 200, headers: {'Content-Type': 'application/vnd.apple.mpegurl'}});
+                } catch (e) {
+                    report('backup-result', {type: 'proxy', result: 'fehler', error: String(e && e.message || e)});
+                }
             }
         }
         const resp = await realFetch(input, init);
@@ -1594,6 +1898,10 @@
         holdSegment: holdSegment,
         contexts: contexts,
         parseAttrs: parseAttrs,
+        parseType: parseType,
+        isHttpProxy: isHttpProxy,
+        liveSourceAfterAd: liveSourceAfterAd,
+        decodeJwtPayload: decodeJwtPayload,
         notifyAdComplete: notifyAdComplete,
         spoofedAdIds: spoofedAdIds,
         recentSpoofedAdIds: recentSpoofedAdIds,

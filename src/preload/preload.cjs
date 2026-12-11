@@ -102,6 +102,7 @@ contextBridge.exposeInMainWorld('gx', {
   twitchEmotes: (room) => ipcRenderer.invoke('tw:emotes', room),
   twitchChatCommand: (name, args, ctx) => ipcRenderer.invoke('tw:chatCommand', name, args, ctx),
   twitchChatDelete: (id, ctx) => ipcRenderer.invoke('tw:chatDelete', id, ctx),
+  twitchProxyFetch: (req) => ipcRenderer.invoke('tw:proxyFetch', req),
   onTwitchAccount: on('twitch:account'),
   onTwitchLogin: on('twitch:login'),
   onTwitchFollows: on('twitch:follows'),

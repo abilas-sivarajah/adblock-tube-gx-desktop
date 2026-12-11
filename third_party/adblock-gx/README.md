@@ -69,3 +69,25 @@ verdecken statt schwarzes Bild). Getestet in `test/twitch-adblock.test.js` (Star
 - **Vorwärmen** (`prewarm`), **nochmal schauen nach dem Melden** (`spoofSettle`), **angekündigte Werbung
   gleich melden** (`earlySpoof`), **Zusammenfassung je Werbepause** (Ereignis `ad-summary`).
 - Die Einstellungen der App stehen in `scripts/twitch-init.mjs`; die Tests prüfen auch genau diese.
+
+**Eigene Änderungen (2026-12-11, Phase 2)**, ebenfalls beim Aktualisieren übernehmen:
+
+- **Vorgewärmte Sitzungen wachhalten (`keepalive`) & gehaltene Ersatz-Sitzungen (`holdBackups` / `recheckHeldBackups`)**:
+  Sitzungen, die mitten in einer Werbepause neu angefragt werden, bekommen bei Twitch fast immer selbst Werbung,
+  während vor der Pause geöffnete und sanft abgefragte anonyme Sitzungen meist werbefrei bleiben. Ersatz-Sitzungen
+  mit kurzer Start-Werbung werden nicht mehr sofort verworfen (kein neuer Start-Werbeblock alle 5 s), sondern
+  offen gehalten, erneut geprüft und erst nach `T.rotateAfterAd` (35 s) mit neuer Geräte-ID erneuert.
+- **Aktuelle Player-Typen (12/2026) & parallele HQ-Suche**: `channel_home_live`, `dashboard`,
+  `mobile_feed@android`, `site@android` (Android-Client-ID), `site@ios`, `autoplay@ios` vor `embed` und
+  `picture-by-picture`; `searchHq` fragt in parallelen Dreier-Gruppen statt nacheinander.
+- **Saubere Live-Erkennung (`MARKED_LIVE`, `liveSourceAfterAd`, `tailClean`)**: Backups ohne Werbestücke
+  (nur Markierungen) oder mit bereits beendeter eigener Werbung werden gestrippt statt verworfen; rein
+  markierte Live-Playlists der eigenen Sitzung werden nie durch ein schwarzes Ersatzbild ersetzt.
+- **Ad-Spoofing korrigiert**: liest das echte Attribut `X-TV-TWITCH-AD-AD-SESSION-ID`, prüft den `viewer`
+  im RADS-JWT für `Authorization`, sendet `video_ad_pod_complete` bei mehrteiligen Werbeblöcken erst am
+  Block-Ende, prüft auch `data.recordAdEvent.error` und meldet Start-Werbung auf gehaltenen Backups mit deren
+  eigener Geräte-ID als gesehen.
+- **TTV-LOL-PRO-v2-HTTP-Proxy (`httpproxy://`)**: neben v1-Playlist-Proxys (`https://…`, totes `eu3.luminous.dev`
+  ersetzt durch `lb-as.cdn-perfprod.com`) werden auch HTTP-CONNECT-Proxys (`httpproxy://[user:pass@]host:port`)
+  über den Hauptprozess (`src/main/twitch-proxy.js`) unterstützt, sodass auch alle `*.playlist.ttvnw.net`-Abrufe
+  über den Proxy laufen (Videostücke und Konto bleiben immer direkt).
