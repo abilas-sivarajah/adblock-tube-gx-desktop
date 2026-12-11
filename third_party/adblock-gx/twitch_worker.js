@@ -98,11 +98,12 @@
         proxyWait: 2500       // longest a player request waits for the proxy (else black now, the proxy next time)
     }, INIT.timing || {});
     // Playlist proxies:
-    // - v1 (https://...): luminous.dev / cdn-perfprod.com (master playlist via another country)
+    // - v1 (https://...): luminous.dev (master playlist via another country; lb-as.cdn-perfprod.com answers
+    //   only with a Cloudflare challenge since 12/2026)
     // - v2 (httpproxy://[user:pass@]host:port): full HTTP CONNECT proxy via host bridge (GQL + usher + media playlists)
     // Only playlists go through proxies, never the video segments or viewer credentials.
     // 'off' | 'fallback' (when no session of our own is ad-free) | 'always' (master playlist from there)
-    const DEFAULT_PROXIES = ['https://eu.luminous.dev', 'https://eu2.luminous.dev', 'https://as.luminous.dev', 'https://lb-as.cdn-perfprod.com'];
+    const DEFAULT_PROXIES = ['https://eu.luminous.dev', 'https://eu2.luminous.dev', 'https://as.luminous.dev'];
     let proxyMode = INIT.proxyMode || 'off';
     let proxyUrls = parseProxyUrls(INIT.proxyUrl);
     function isHttpProxy(base) { return /^httpproxy:\/\/[^/\s]+/i.test(String(base || '')); }
@@ -1055,7 +1056,7 @@
     }
 
     // ---- playlist proxy (INIT.proxyMode / event 'proxy') ----
-    // v1 (https://...): master playlist from the proxy (luminous.dev / cdn-perfprod.com).
+    // v1 (https://...): master playlist from the proxy (luminous.dev).
     // v2 (httpproxy://[user:pass@]host:port): full HTTP CONNECT proxy via host bridge for anonymous GQL
     // token, usher master playlist AND every media playlist refresh (*.playlist.ttvnw.net) – video segments
     // and viewer credentials never go through any proxy.
@@ -1200,23 +1201,44 @@
         return {base: base, text: text, variants: variants, httpProxy: base};
     }
 
-    async function proxyMaster(login, usherTemplate) {
+    // A proxy whose own playlist carries an ad (its country shows ads, too) is no way out: with [want]
+    // (fallback during an ad break) the media playlist of that quality decides as well, so the first
+    // AD-FREE proxy wins - not the first one that answers. Each failing proxy pauses on its own.
+    async function proxyMaster(login, usherTemplate, want) {
         const now = Date.now();
         const usable = proxyUrls.filter(function (p) { return !(proxyState.pausedUntil.get(p) > now); });
-        if (!usable.length) throw new Error('Proxys pausieren');
+        if (!usable.length) {
+            const e = new Error('Proxys pausieren');
+            e.until = proxyResumeAt();
+            throw e;
+        }
         async function ask(base) {
             try {
-                if (isHttpProxy(base)) return await httpProxyMaster(base, login, usherTemplate);
-                const url = proxyMasterUrl(base, login);
-                const r = await withTimeout(realFetch(url, {credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'}));
-                if (!r.ok) throw new Error('HTTP ' + r.status);
-                const text = await r.text();
-                if (!trustedMaster(text)) throw new Error('keine Twitch-Playlist');
-                const variants = parseVariants(text, url);
-                if (!variants.length) throw new Error('keine Varianten');
-                return {base: base, text: text, variants: variants, httpProxy: null};
+                let m;
+                if (isHttpProxy(base)) {
+                    m = await httpProxyMaster(base, login, usherTemplate);
+                } else {
+                    const url = proxyMasterUrl(base, login);
+                    const r = await withTimeout(realFetch(url, {credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'}));
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    const text = await r.text();
+                    if (!trustedMaster(text)) throw new Error('keine Twitch-Playlist');
+                    const variants = parseVariants(text, url);
+                    if (!variants.length) throw new Error('keine Varianten');
+                    m = {base: base, text: text, variants: variants, httpProxy: null};
+                }
+                if (want) {
+                    const v = pickVariant(m.variants, want);
+                    if (!v) throw new Error('kein passender Codec (' + want.family + ')');
+                    const mt = m.httpProxy ? await httpProxyFetch(m.httpProxy, v.uri) : await withTimeout(fetchText(v.uri));
+                    const mp = parseMedia(mt, v.uri);
+                    if (!mp.segs.length || mp.ended) throw new Error('leere Playlist');
+                    if ((hasAds(mt) || mp.segs.some(function (seg) { return seg.ad; })) && !adOver(mp, mt, 1)) throw new Error('Werbung');
+                }
+                return m;
             } catch (e) {
                 proxyState.pausedUntil.set(base, Date.now() + T.proxyCooldown);
+                report('backup-result', {type: 'proxy', result: 'fehler', proxy: proxyLabel(base), error: String(e && e.message || e)});
                 throw e;
             }
         }
@@ -1240,9 +1262,24 @@
         if (proxyState.good === base) proxyState.good = null;
     }
 
-    async function openSession(ctx, type, old) {
+    // when the first paused proxy may be asked again (now, if one is usable)
+    function proxyResumeAt() {
+        const now = Date.now();
+        let at = Infinity;
+        proxyUrls.forEach(function (p) { at = Math.min(at, Math.max(now, proxyState.pausedUntil.get(p) || 0)); });
+        return isFinite(at) ? at : now + T.proxyCooldown;
+    }
+
+    // for logs: host[:port], never the credentials of an httpproxy:// address
+    function proxyLabel(base) {
+        if (!base) return '';
+        if (isHttpProxy(base)) return base.replace(/^httpproxy:\/\/([^/]*@)?/i, '').split('/')[0];
+        try { return new URL(base.split('{channel}').join('x')).host; } catch (e) { return '?'; }
+    }
+
+    async function openSession(ctx, type, old, want) {
         if (type === 'proxy') {
-            const m = await proxyMaster(ctx.login, ctx.usher);
+            const m = await proxyMaster(ctx.login, ctx.usher, want);
             return {id: ++sessionSeq, type: type, variants: m.variants, base: m.base, httpProxy: m.httpProxy || null,
                     retryAt: 0, errors: old ? old.errors : 0, cleanLooks: 0, firstClean: 0, lastLook: 0,
                     adSince: 0, trusted: false, last: old ? old.last : null, stalledAt: 0};
@@ -1293,7 +1330,7 @@
             const fresh = !s || !s.variants;
             try {
                 if (fresh) {
-                    s = await openSession(ctx, type, s);
+                    s = await openSession(ctx, type, s, want);
                     ctx.sessions.set(type, s);
                 }
                 const v = pickVariant(s.variants, want);
@@ -1325,13 +1362,15 @@
                     if (adSpoofing && type !== 'proxy') {
                         notifyAdComplete(text, ctx, {isBackup: true, ident: s.ident, clientId: s.clientId}).catch(function () {});
                     }
-                    // ask the bridges more often
-                    s.retryAt = lookedAt + (type === 'proxy' ? T.proxyCooldown : isLq(type) ? T.lqAdCooldown : T.adCooldown);
+                    // ask the bridges more often; a proxy with ads pauses on its own (pauseProxy below), the
+                    // other proxies may be asked at once
+                    s.retryAt = type === 'proxy' ? 0 : lookedAt + (isLq(type) ? T.lqAdCooldown : T.adCooldown);
                     // Hold an ad-marked backup session alive through its short preroll (Purple F-40 / F-61)
                     // instead of throwing it away into a new preroll loop; rotate only after T.rotateAfterAd.
                     const holdSession = type !== 'proxy' && INIT.holdBackups && T.rotateAfterAd > 0 && !(isLq(type) && T.lqAdCooldown === 0);
                     if (type === 'proxy') {
                         pauseProxy(s.base);
+                        report('backup-result', {type: 'proxy', result: 'fehler', proxy: proxyLabel(s.base), error: 'Werbung'});
                         s.variants = null;
                         s.httpProxy = null;
                         s.adSince = 0;
@@ -1359,7 +1398,11 @@
                     continue;
                 }
                 const msg = String(e && e.message || e);
-                fail(ctx, type, s, msg, /forbidden/i.test(msg) ? T.forbidden : 0);
+                // proxies: each failing one pauses on its own (proxyMaster) - ask again as soon as one is
+                // usable, not after a growing error cooldown (up to 60 s of black in a long break)
+                const cooldown = type === 'proxy' ? Math.max(500, (e && e.until || proxyResumeAt()) - Date.now())
+                    : /forbidden/i.test(msg) ? T.forbidden : 0;
+                fail(ctx, type, s, msg, cooldown);
                 return null;
             }
         }
@@ -1613,6 +1656,24 @@
         // 2. FALLBACK: Wenn die Werbung trotz Ad-Spoofing weiter in der eigenen Playlist steckt,
         // auf eine werbefreie Ersatz-Sitzung (360p-Brücke bzw. volle Qualität) ausweichen.
         const curType = typeOf(tl.source);
+        // The proxy (last resort before black): is the player on black already - nothing of our own was
+        // ad-free a moment ago -, it is asked right away, alongside the searches below; else only once
+        // those are through, alongside the re-check of the held backups. Every second spent one after the
+        // other here is a second the player's buffer runs down.
+        const wantProxy = proxyMode !== 'off' && !!ctx.login;
+        let pxP = null;
+        function askProxy() {
+            if (!pxP) {
+                pxP = (async function () {
+                    let px = await backupPlaylist(ctx, 'proxy', want, true).catch(function () { return null; });
+                    // the proxy that served so far shows an ad now (it pauses): straight on to the next one
+                    if (px && px.ads) px = await backupPlaylist(ctx, 'proxy', want, true).catch(function () { return null; });
+                    return px;
+                })();
+            }
+            return pxP;
+        }
+        if (wantProxy && tl.source === 'hold') askProxy();
         const cur = curType ? await backupPlaylist(ctx, curType, want, false) : null;
         const curOk = !!cur && !cur.ads;
         if (!curOk && !natAds) {
@@ -1662,17 +1723,18 @@
             unmask(ctx);
             return out;
         }
-        // Before falling back to a third-party proxy or black hold: re-poll already-open held backup
-        // sessions (no new tokens) in case one of their short prerolls just finished.
-        if (!picks.length && INIT.holdBackups) {
-            const held = await recheckHeldBackups(ctx, want, curType);
+        // Before falling back to black: re-poll already-open held backup sessions (no new tokens) in case
+        // one of their short prerolls just finished - and, at the same time, the playlist proxy (another
+        // country, usually without ads). Only now, so the proxy does not learn what is watched as long as
+        // a session of our own is ad-free; a held backup that is ad-free again still comes first.
+        if (!picks.length && (INIT.holdBackups || wantProxy)) {
+            const px = wantProxy ? askProxy() : null;
+            const held = INIT.holdBackups ? await recheckHeldBackups(ctx, want, curType) : [];
             held.forEach(function (b) { picks.push(b); });
-        }
-        // last resort before black: the playlist proxy (another country, usually without ads) - only now,
-        // so it does not learn what is watched as long as a session of our own is ad-free
-        if (!picks.length && proxyMode !== 'off' && ctx.login) {
-            const px = await within(backupPlaylist(ctx, 'proxy', want, true).catch(function () { return null; }), T.proxyWait);
-            if (px && !px.ads) picks.push(px);
+            if (!picks.length && px) {
+                const got = await within(px, T.proxyWait);
+                if (got && !got.ads) picks.push(got);
+            }
         }
         for (let i = 0; i < picks.length; i++) {
             const out = use(picks[i], false);  // null: nothing newer than what the player has yet
@@ -1901,8 +1963,7 @@
             try {
                 const m = await proxyMaster(usher.login, url);
                 registerMaster(usher, url, m.text, m.httpProxy);
-                const hostLabel = isHttpProxy(m.base) ? m.base.replace(/^httpproxy:\/\/([^@]+@)?/i, '').split('/')[0] : new URL(m.base).host;
-                report('proxy-master', {proxy: hostLabel, v2: !!m.httpProxy});
+                report('proxy-master', {proxy: proxyLabel(m.base), v2: !!m.httpProxy});
                 return new Response(m.text, {status: 200, headers: {'Content-Type': 'application/vnd.apple.mpegurl'}});
             } catch (e) {
                 report('backup-result', {type: 'proxy', result: 'fehler', error: String(e && e.message || e)});
@@ -1965,6 +2026,8 @@
         trustedMaster: trustedMaster,
         proxyMasterUrl: proxyMasterUrl,
         proxyMaster: proxyMaster,
+        proxyUrls: function () { return proxyUrls.slice(); },
+        proxyLabel: proxyLabel,
         viewer: viewer
     };
     report('worker-hooked');

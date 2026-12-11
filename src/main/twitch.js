@@ -657,8 +657,8 @@ const FORBIDDEN = {
 };
 
 /**
- * Adressmuster der Playlist-Proxys des Twitch-Werbeblockers (Einstellung twitchProxyUrl, leer = luminous.dev
- * und cdn-perfprod.com). httpproxy://-Adressen laufen über den Hauptprozess und brauchen keine CORS-Freigabe.
+ * Adressmuster der Playlist-Proxys des Twitch-Werbeblockers (Einstellung twitchProxyUrl, leer = luminous.dev;
+ * cdn-perfprod.com antwortet seit 12/2026 nur noch mit einer Cloudflare-Sperre). httpproxy://-Adressen laufen über den Hauptprozess und brauchen keine CORS-Freigabe.
  * Gleiche Zerlegung wie parseProxyUrls im Werbeblocker.
  */
 export function proxyPatterns(text) {
@@ -676,7 +676,7 @@ export function proxyPatterns(text) {
     .filter(Boolean);
   if (hosts.length) return [...new Set(hosts)];
   if (entries.some((s) => /^httpproxy:\/\/[^/\s]+/i.test(s))) return [];
-  return ['https://*.luminous.dev/*', 'https://*.cdn-perfprod.com/*'];
+  return ['https://*.luminous.dev/*'];
 }
 
 /**

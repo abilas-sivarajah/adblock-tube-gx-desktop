@@ -2588,7 +2588,7 @@ function proxyRows(s) {
   const urlLabel = el('div', 'label');
   urlLabel.append(
     el('b', null, 'Proxy-Adressen'),
-    el('span', null, 'Leer: luminous.dev & cdn-perfprod. Eigene mit Leerzeichen trennen: https://… (Playlist-Proxy, „{channel}“ für Kanal) oder httpproxy://[user:pass@]host:port (HTTP-Proxy für alle Playlists, z. B. TTV LOL PRO v2 / eigener Proxy – Video bleibt immer direkt)'),
+    el('span', null, 'Leer: luminous.dev. Eigene mit Leerzeichen trennen: https://… (Playlist-Proxy, „{channel}“ für Kanal) oder httpproxy://[user:pass@]host:port (HTTP-Proxy für alle Playlists, z. B. TTV LOL PRO v2 / eigener Proxy – Video bleibt immer direkt)'),
   );
   const input = el('input');
   input.type = 'text';
@@ -2722,6 +2722,23 @@ async function renderSettings() {
   f.append(adRow);
   f.append(toggleRow('Werbung als gesehen melden', 'Ad-Spoofing: meldet Twitch-Werbung sofort als angesehen, damit der Stream ohne Wechsel weiterläuft. Nutzt dein Konto, wenn du angemeldet bist – aus, wenn du das nicht willst; dann übernehmen allein die Ersatz-Sitzungen', 'twitchAdSpoofing'));
   f.append(proxyRows(s));
+  const logRow = el('div', 'set-row');
+  const logLabel = el('div', 'label');
+  logLabel.append(
+    el('b', null, 'Protokoll des Werbeblockers'),
+    el('span', null, 'Was der Werbeblocker in den letzten Werbepausen gemacht hat (Ersatz-Sitzungen, Proxy, schwarzes Bild) – zum Mitschicken, wenn trotzdem Werbung oder ein schwarzes Bild kommt. Ohne Konto, Playlists und Proxy-Zugangsdaten'),
+  );
+  const logBtn = el('button', 'pill small ghost', 'Kopieren');
+  logBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(adLogText());
+      toast(adLog.length ? `Protokoll kopiert (${adLog.length} Einträge)` : 'Protokoll kopiert – noch keine Werbepause seit dem Start');
+    } catch {
+      toast('Kopieren hat nicht geklappt');
+    }
+  });
+  logRow.append(logLabel, logBtn);
+  f.append(logRow);
   f.append(toggleRow('Live-Vorschau auf der Startseite', 'Das große Titelbild der Twitch-Startseite spielt den Stream stumm in niedriger Qualität ab – nur, solange sonst nichts läuft', 'twitchPreview'));
   f.append(toggleRow('Höhere Qualität (bis 1440p, HEVC/AV1)', 'Enhanced Broadcasting: Streams, die es anbieten, in besserer Qualität – braucht einen PC, der HEVC oder AV1 abspielen kann (sonst bleibt es bei H.264). Werbung wird dann verdeckt statt durch ein schwarzes Bild ersetzt. Gilt ab dem nächsten Stream', 'twitchEnhanced'));
 
@@ -3997,6 +4014,43 @@ function onTwitchAccount() {
 let adChannel = null;
 let adOverlayTimer = null;
 
+// Protokoll des Werbeblockers (Einstellungen → „Kopieren“): seine letzten Meldungen, gleiche hintereinander
+// zusammengefasst – ohne Playlists, Anfragen (Konto-Header) und Proxy-Zugangsdaten
+const adLog = [];
+const AD_LOG_MAX = 400;
+const AD_LOG_SKIP = new Set(['proxy-fetch', 'proxy-fetch-response', 'fetch-request', 'fetch-response', 'seen-master', 'seen-playlist', 'viewer', 'spoofing', 'proxy', 'stalled', 'page']);
+
+function logAdEvent(d) {
+  if (!d?.event || AD_LOG_SKIP.has(d.event)) return;
+  const { event, playlist: _playlist, headers: _headers, req: _req, init: _init, ...rest } = d;
+  const line = `${event}${Object.keys(rest).length ? ' ' + JSON.stringify(rest) : ''}`;
+  const prev = adLog.at(-1);
+  if (prev?.line === line) {
+    prev.n++;
+    prev.last = Date.now();
+    return;
+  }
+  adLog.push({ at: Date.now(), last: Date.now(), line, n: 1 });
+  if (adLog.length > AD_LOG_MAX) adLog.shift();
+}
+
+/** Proxy-Adressen ohne Zugangsdaten (httpproxy://user:pass@host → httpproxy://…@host). */
+function redactProxies(text) {
+  return String(text ?? '').replace(/(httpproxy:\/\/)[^\s,;/]*@/gi, '$1…@');
+}
+
+function adLogText() {
+  const s = state.settings ?? {};
+  const time = (ms) => new Date(ms).toLocaleTimeString('de-DE', { hour12: false }) + '.' + String(ms % 1000).padStart(3, '0');
+  const head = [
+    `GX Tube Desktop ${state.info?.version ?? '?'} – Protokoll des Twitch-Werbeblockers, ${new Date().toLocaleString('de-DE')}`,
+    `Proxy: ${s.twitchProxyMode ?? 'fallback'} ${redactProxies(s.twitchProxyUrl) || '(Standard: luminous.dev)'} · Ad-Spoofing: ${s.twitchAdSpoofing !== false ? 'an' : 'aus'} · HEVC/AV1: ${s.twitchEnhanced ? 'an' : 'aus'} · angemeldet: ${Twitch.account()?.loggedIn ? 'ja' : 'nein'}`,
+    isTwitch(state.video) ? `Twitch: ${state.video.channelLogin || state.video.id}` : 'Gerade kein Twitch-Stream offen',
+    '',
+  ];
+  return head.concat(adLog.map((e) => `${time(e.at)} ${e.line}${e.n > 1 ? ` (${e.n}×, bis ${time(e.last)})` : ''}`)).join('\n');
+}
+
 /** Einstellungen des Werbeblockers: Ad-Spoofing und Playlist-Proxy. */
 function syncAdBlock(s) {
   notifyAdBlock({ event: 'spoofing', enabled: s?.twitchAdSpoofing !== false });
@@ -4027,6 +4081,7 @@ function bindAdBlock() {
         .catch((err) => notifyAdBlock({ event: 'proxy-fetch-response', id: d.id, ok: false, status: 0, body: '', error: String(err?.message ?? err) }));
       return;
     }
+    logAdEvent(d);
     if (!isTwitch(state.video)) return;
     if (d.event === 'ad-start') state.ads = (state.ads ?? 0) + 1;
     // nur Werbung der eigenen Sitzung zählen – nicht die Start-Werbung der Ersatz-Sitzungen (auch außerhalb von Pausen)

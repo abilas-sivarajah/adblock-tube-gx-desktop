@@ -105,6 +105,11 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   Möglichkeit einen Playlist-Proxy in einem Land ohne Twitch-Werbung (Standard: luminous.dev, eigene Adressen
   möglich). Über ihn laufen **nur die Playlists** – das Video, dein Konto, Cookies und Geräte-IDs nie; er sieht aber,
   welchen Kanal du schaust. Einstellbar unter Einstellungen → Twitch: **Als Notlösung** (Standard), **Immer** oder **Aus**.
+  Es gewinnt der erste Proxy, dessen Playlist *gerade keine Werbung* hat; einer mit Werbung pausiert allein, die
+  anderen übernehmen sofort. Kam schon ein schwarzes Bild, wird der Proxy gleich bei der nächsten Abfrage mitgefragt.
+- **Protokoll des Werbeblockers:** Kommt trotzdem Werbung oder ein schwarzes Bild, unter Einstellungen → Twitch
+  **„Protokoll des Werbeblockers“ → Kopieren** und mitschicken: zeigt, welche Ersatz-Sitzungen und Proxys Werbung
+  hatten oder nicht antworteten (ohne Konto, Playlists und Proxy-Zugangsdaten).
 - **Höhere Qualität (bis 1440p, HEVC/AV1):** Schalter unter Einstellungen → Twitch (standardmäßig aus). Streams mit
   Enhanced Broadcasting kommen dann in besserer Qualität, wenn der PC HEVC oder AV1 abspielen kann.
 - **Alle Kanäle spielen:** Etwa jeder dritte große Kanal kommt bei Twitch inzwischen als fMP4 (Bild und Ton

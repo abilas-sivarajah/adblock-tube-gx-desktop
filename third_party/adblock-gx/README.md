@@ -105,3 +105,17 @@ verdecken statt schwarzes Bild). Getestet in `test/twitch-adblock.test.js` (Star
   das Wachhalten läuft nach einer Wiedergabe-Pause wieder an und endet sofort, wenn ein anderer Kanal startet.
 - `live-video.net` gilt als Twitch-Host (Master-Playlists der Proxys); der Hauptprozess tunnelt nur Proxys aus den
   Einstellungen, liest Port 80 richtig und beendet Antworten nach `Content-Length` bzw. dem letzten Chunk.
+
+**Proxy-Notlösung robuster (2026-12-11)**, ebenfalls beim Aktualisieren übernehmen:
+
+- `lb-as.cdn-perfprod.com` aus den Standard-Proxys entfernt: antwortet nur noch mit einer Cloudflare-Sperre
+  (HTTP 403 „Just a moment“). luminous.dev antwortet (eu/eu2, `as` steht in Kasachstan).
+- `proxyMaster(login, usherTemplate, want)`: in der Werbepause prüft jeder Proxy auch die Media-Playlist der
+  gewünschten Qualität – es gewinnt der erste **werbefreie**, nicht der erste, der antwortet. Jeder Proxy mit
+  Werbung oder Fehler pausiert allein (`T.proxyCooldown`) und landet mit Grund im Ereignis `backup-result`.
+- Ein Proxy mit Werbung sperrt nicht mehr die ganze Proxy-Notlösung für 20 s (`s.retryAt` 0 statt
+  `T.proxyCooldown`); bekommt der laufende Proxy mitten in der Pause Werbung, übernimmt in derselben Abfrage
+  der nächste (`askProxy`). Sind alle pausiert, wird wieder gefragt, sobald der erste darf (`proxyResumeAt`) –
+  keine von Fehler zu Fehler wachsende Wartezeit (bis 60 s schwarz) mehr.
+- Der Proxy läuft parallel zum erneuten Prüfen der gehaltenen Ersatz-Sitzungen statt danach, und gleich von
+  Anfang an, wenn der Player schon das schwarze Bild hat (`tl.source === 'hold'`).

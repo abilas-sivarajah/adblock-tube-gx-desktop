@@ -16,10 +16,10 @@ const TV_CLIENT = 'ue6666qo983tsx6so1t0vnawi233wa';
 function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof = false, slowSpoofMs = 0, clearAfterSpoofMs = 0, timing = undefined, fmp4 = false, adFmp4 = false,
   prod = false, init = {}, proxies = {}, rejectTemplate = false } = {}) {
   // prod: die Einstellungen der App (scripts/twitch-init.mjs) · init: weitere Einstellungen
-  // proxies: Adresse -> 'ok' | 'ads' | 'fail' | 'evil' (Playlist mit fremden Adressen) · rejectTemplate: Twitch nimmt nur die gespeicherte Abfrage
+  // proxies: Adresse -> 'ok' | 'ok:<Sitzung>' | 'ads' | 'fail' | 'evil' (Playlist mit fremden Adressen) · rejectTemplate: Twitch nimmt nur die gespeicherte Abfrage
   // slow: Sitzungen (playerType), deren Token-Anfrage hängt · tagsOnly: nur noch die Werbe-Markierung im Fenster
   // fmp4: Kanal in fMP4 (alle Stücke) · adFmp4: nur die Werbestücke in fMP4 (wie bei Twitch in MPEG-TS-Kanälen)
-  const tw = { head: 50, ads: new Set(), tailLive: new Set(), tagsOnly: new Set(), slow: new Map(), adDuration: 30, adStart: T0, lag: {}, adFromOf: {}, tokens: [], tokenCalls: [], spoofCalls: [], proxyCalls: [], usherCalls: 0, events: [], proxies };
+  const tw = { head: 50, ads: new Set(), tailLive: new Set(), tagsOnly: new Set(), slow: new Map(), adDuration: 30, adStart: T0, lag: {}, adFromOf: {}, tokens: [], tokenCalls: [], spoofCalls: [], proxyCalls: [], proxyCallTimes: [], usherCalls: 0, events: [], proxies };
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const offsetOf = (s) => [...s].reduce((a, c) => a + c.charCodeAt(0), 0) * 10; // jede Sitzung nummeriert anders
   tw.playlist = (session) => {
@@ -55,9 +55,11 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
     const proxy = Object.keys(tw.proxies).find((base) => url.startsWith(base));
     if (proxy) {
       tw.proxyCalls.push({ proxy, url, init });
+      tw.proxyCallTimes.push(Date.now());
       const how = tw.proxies[proxy];
       if (how === 'fail') return new Response('nope', { status: 502 });
       if (how === 'evil') return new Response(master('proxy').replace(/https:\/\/video-weaver\.example\.hls\.ttvnw\.net/g, 'https://evil.example'), { status: 200 });
+      if (how.startsWith('ok:')) return new Response(master(how.slice(3)), { status: 200 }); // eigene Sitzung je Proxy
       return new Response(master(how === 'ads' ? 'proxyads' : 'proxy'), { status: 200 });
     }
     if (url.startsWith('https://gql.twitch.tv/')) {
@@ -89,6 +91,7 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
     else if (url.includes('/v1/playlist/')) {
       const session = url.split('/').pop().replace(/-(720|480)\.m3u8$/, '');
       if (session === 'proxyads') tw.ads.add(session);
+      if (tw.slowPlaylist?.has(session)) await pause(tw.slowPlaylist.get(session));
       body = tw.playlist(session);
     }
     else throw new Error('unerwartet: ' + url);
@@ -630,6 +633,89 @@ test('Proxy mit Werbung: wird pausiert, schwarzes Ersatzbild', async () => {
   assert.ok(holds(p) > 0);
   assert.ok(!p.segs.some((s) => s.uri.includes('/proxyads/')));
   assert.ok(tw.testApi.proxyState.pausedUntil.get(PX1) > Date.now());
+});
+
+test('Proxy mit Werbung: der nächste werbefreie übernimmt noch in derselben Abfrage', async () => {
+  const tw = fakeTwitch({ init: { proxyMode: 'fallback', proxyUrl: `${PX1} ${PX2}` }, proxies: { [PX1]: 'ads', [PX2]: 'ok' } });
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++;
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0, 'kein schwarzes Bild, obwohl ein Proxy selbst Werbung hat');
+  assert.match(last(p).uri, /\/proxy\//);
+  // PX1 prüft im Hintergrund noch zu Ende (PX2 hat das Rennen schon gewonnen)
+  for (let i = 0; i < 100 && !(tw.testApi.proxyState.pausedUntil.get(PX1) > Date.now()); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(tw.testApi.proxyState.pausedUntil.get(PX1) > Date.now(), 'der Proxy mit Werbung pausiert');
+  assert.equal(tw.testApi.proxyState.good, PX2);
+  assert.ok(tw.events.some((e) => e.event === 'backup-result' && e.type === 'proxy' && e.proxy === 'px1.example' && e.error === 'Werbung'), 'im Protokoll');
+});
+
+test('Proxy bekommt mitten in der Pause Werbung: sofort der nächste, nicht 20 s schwarz', async () => {
+  const tw = fakeTwitch({ init: { proxyMode: 'fallback', proxyUrl: `${PX1} ${PX2}` }, proxies: { [PX1]: 'fail', [PX2]: 'ok' } });
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++;
+  assert.match(last(await tw.refresh()).uri, /\/proxy\//);
+  assert.equal(tw.testApi.proxyState.good, PX2);
+  // PX2 bekommt selbst Werbung, PX1 ist wieder da (eigene Sitzung)
+  tw.ads.add('proxy');
+  tw.proxies[PX1] = 'ok:proxy1';
+  tw.testApi.proxyState.pausedUntil.delete(PX1);
+  tw.head++;
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0);
+  assert.match(last(p).uri, /\/proxy1\//, 'gleich der andere Proxy');
+  assert.ok(tw.testApi.proxyState.pausedUntil.get(PX2) > Date.now());
+});
+
+test('Proxys alle pausiert: wieder gefragt, sobald der erste darf – keine wachsende Wartezeit', async () => {
+  const tw = fakeTwitch({ init: { proxyMode: 'fallback', proxyUrl: PX1 }, proxies: { [PX1]: 'fail' } });
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  for (let i = 0; i < 4; i++) {
+    tw.head++;
+    assert.ok(holds(await tw.refresh()) > 0);
+    // Pause vorbei: der Proxy darf sofort wieder (früher: 5, 10, 20, 40 … s Wartezeit obendrauf)
+    tw.testApi.proxyState.pausedUntil.clear();
+    const s = [...tw.testApi.contexts.values()][0].sessions.get('proxy');
+    assert.ok(s.retryAt <= Date.now() + 20_500, `Wartezeit nach ${i + 1} Fehlern: ${s.retryAt - Date.now()} ms`);
+    s.retryAt = 0;
+  }
+  tw.proxies[PX1] = 'ok';
+  tw.head++;
+  assert.match(last(await tw.refresh()).uri, /\/proxy\//);
+});
+
+test('Nach schwarzem Bild wird der Proxy gleich mitgefragt, nicht erst nach den langsamen Brücken', async () => {
+  const tw = fakeTwitch({ init: { proxyMode: 'fallback', proxyUrl: PX1 }, proxies: { [PX1]: 'fail' } });
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++;
+  assert.ok(holds(await tw.refresh()) > 0, 'schwarz: Proxy kaputt');
+  tw.proxies[PX1] = 'ok';
+  tw.testApi.proxyState.pausedUntil.clear();
+  [...tw.testApi.contexts.values()][0].sessions.get('proxy').retryAt = 0;
+  // die Ersatz-Sitzungen antworten langsam
+  tw.slowPlaylist = new Map([...ALL_HQ, 'autoplay', 'picture-by-picture'].map((s) => [s, 1500]));
+  for (const s of [...ALL_HQ, 'autoplay', 'picture-by-picture']) [...tw.testApi.contexts.values()][0].sessions.get(s).retryAt = 0;
+  tw.head++;
+  const t0 = Date.now();
+  const p = await tw.refresh();
+  assert.match(last(p).uri, /\/proxy\//);
+  assert.ok(tw.proxyCalls.length >= 2);
+  const askedAfter = tw.proxyCallTimes.at(-1) - t0;
+  assert.ok(askedAfter >= 0 && askedAfter < 400, `Proxy erst nach ${askedAfter} ms gefragt`);
+});
+
+test('Standard-Proxys: nur luminous.dev (cdn-perfprod antwortet nur noch mit Cloudflare-Sperre)', () => {
+  const tw = fakeTwitch({ init: { proxyMode: 'fallback' } });
+  assert.deepEqual([...tw.testApi.proxyUrls()], ['https://eu.luminous.dev', 'https://eu2.luminous.dev', 'https://as.luminous.dev']);
+  assert.equal(tw.testApi.proxyLabel('httpproxy://us:p@ss@px.example:2023'), 'px.example:2023', 'keine Zugangsdaten im Protokoll');
+  assert.equal(tw.testApi.proxyLabel('https://my.proxy/hls/{channel}.m3u8'), 'my.proxy');
 });
 
 test('Proxy immer: die Master-Playlist kommt vom Proxy, Twitch selbst wird dafür nicht gefragt', async () => {
