@@ -238,6 +238,7 @@ function onLoading({ token, video: v }) {
   state.segments = [];
   state.errorTwitch = null;
   state.ads = 0;
+  state.adsSpoofed = 0;
   state.sponsor = null;
   state.comments = null;
   state.votes = null;
@@ -2585,16 +2586,19 @@ function proxyRows(s) {
   if ((s.twitchProxyMode ?? 'fallback') === 'off') return frag;
   const urlRow = el('div', 'set-row');
   const urlLabel = el('div', 'label');
-  urlLabel.append(el('b', null, 'Proxy-Adressen'), el('span', null, 'Leer: luminous.dev (eu, eu2, eu3, as). Eigene mit Leerzeichen trennen; „{channel}“ steht für den Kanal, sonst …/live/<kanal>'));
+  urlLabel.append(
+    el('b', null, 'Proxy-Adressen'),
+    el('span', null, 'Leer: luminous.dev & cdn-perfprod. Eigene mit Leerzeichen trennen: https://… (Playlist-Proxy, „{channel}“ für Kanal) oder httpproxy://[user:pass@]host:port (HTTP-Proxy für alle Playlists, z. B. TTV LOL PRO v2 / eigener Proxy – Video bleibt immer direkt)'),
+  );
   const input = el('input');
   input.type = 'text';
   input.maxLength = 500;
-  input.placeholder = 'https://eu.luminous.dev';
+  input.placeholder = 'httpproxy://host:port oder https://eu.luminous.dev';
   input.spellcheck = false;
   input.value = s.twitchProxyUrl ?? '';
   input.addEventListener('change', async () => {
-    const bad = input.value.split(/[\s,;]+/).filter((x) => x && !/^https:\/\/[^/\s]+/i.test(x));
-    if (bad.length) toast(`Keine https-Adresse: ${bad[0]} – wird ignoriert`);
+    const bad = input.value.split(/[\s,;]+/).filter((x) => x && !/^(https|httpproxy):\/\/[^/\s]+/i.test(x));
+    if (bad.length) toast(`Ungültige Proxy-Adresse: ${bad[0]} – erwartet https://… oder httpproxy://…`);
     state.settings = await gx.setSettings({ twitchProxyUrl: input.value });
     input.value = state.settings.twitchProxyUrl;
     syncAdBlock(state.settings);
@@ -3157,7 +3161,10 @@ function twitchQualityItems() {
   const items = [{ label: 'Automatisch', checked: player.fixedHeight === 0, run: () => player.setQuality(0) }];
   for (const t of player.variants()) items.push({ label: variantLabel(t), checked: player.fixedHeight === t.height, run: () => player.setQuality(t.height) });
   const s = state.stream;
-  const lines = [`Werbeblocker aktiv${state.ads ? ` · ${state.ads} Werbepause${state.ads === 1 ? '' : 'n'} ausgeblendet` : ''}`, `Geladen über ${s?.client ?? 'Twitch'}${state.video?.id ? ` · ${state.video.id.replace(/^twitch(-vod)?:/, '')}` : ''}`];
+  const lines = [
+    `Werbeblocker aktiv${state.ads ? ` · ${state.ads} Werbepause${state.ads === 1 ? '' : 'n'} ausgeblendet` : ''}${state.adsSpoofed ? ` · ${state.adsSpoofed}× als gesehen gemeldet` : ''}`,
+    `Geladen über ${s?.client ?? 'Twitch'}${state.video?.id ? ` · ${state.video.id.replace(/^twitch(-vod)?:/, '')}` : ''}`,
+  ];
   items.push({ note: lines.join('\n'), small: true });
   return items;
 }
@@ -3988,6 +3995,7 @@ function onTwitchAccount() {
 
 // Werbeblocker: meldet Werbepausen über einen BroadcastChannel
 let adChannel = null;
+let adOverlayTimer = null;
 
 /** Einstellungen des Werbeblockers: Ad-Spoofing und Playlist-Proxy. */
 function syncAdBlock(s) {
@@ -4011,11 +4019,19 @@ function bindAdBlock() {
     return;
   }
   adChannel.addEventListener('message', (e) => {
-    if (!isTwitch(state.video)) return;
     const d = e.data ?? {};
+    // v2 httpproxy://-Anfragen über den Hauptprozess (Node) tunneln – unabhängig vom aktuellen Zustand
+    if (d.event === 'proxy-fetch' && d.id && d.req) {
+      gx.twitchProxyFetch(d.req)
+        .then((res) => notifyAdBlock({ event: 'proxy-fetch-response', id: d.id, ...(res ?? { ok: false, error: 'keine Antwort' }) }))
+        .catch((err) => notifyAdBlock({ event: 'proxy-fetch-response', id: d.id, ok: false, status: 0, body: '', error: String(err?.message ?? err) }));
+      return;
+    }
+    if (!isTwitch(state.video)) return;
     if (d.event === 'ad-start') state.ads = (state.ads ?? 0) + 1;
+    else if (d.event === 'ad-spoofed') state.adsSpoofed = (state.adsSpoofed ?? 0) + (Number(d.count) || 1);
     else if (d.event === 'ad-summary') console.info('[twitch-werbung]', JSON.stringify(d));
-    else if (d.event === 'masked') showAdOverlay(d.hold ? 'Twitch zeigt gerade überall Werbung – gleich geht\'s live weiter.' : 'Werbung läuft im Hintergrund stumm – gleich geht\'s weiter.', !d.hold);
+    else if (d.event === 'masked') showMaskedOverlay(Boolean(d.hold), Number(d.endsAt) || 0);
     else if (d.event === 'unmasked' || d.event === 'ad-end') hideAdOverlay();
     else if (d.event === 'bridge') {
       if (d.on) showAdOverlay('Werbepause übersprungen – kurz in niedrigerer Qualität.', false, true);
@@ -4024,7 +4040,33 @@ function bindAdBlock() {
   });
 }
 
+function showMaskedOverlay(hold, endsAt) {
+  const base = hold ? 'Twitch zeigt gerade überall Werbung' : 'Werbung läuft im Hintergrund stumm';
+  const renderText = () => {
+    const left = endsAt ? Math.ceil((endsAt - Date.now()) / 1000) : 0;
+    return left > 0 && left <= 600 ? `${base} – noch ca. ${left} s …` : `${base} – gleich geht's ${hold ? 'live ' : ''}weiter.`;
+  };
+  showAdOverlay(renderText(), !hold, false);
+  clearInterval(adOverlayTimer);
+  if (endsAt > Date.now()) {
+    adOverlayTimer = setInterval(() => {
+      if ($('adOverlay').hidden) {
+        clearInterval(adOverlayTimer);
+        adOverlayTimer = null;
+        return;
+      }
+      $('adText').textContent = renderText();
+      if (endsAt <= Date.now()) {
+        clearInterval(adOverlayTimer);
+        adOverlayTimer = null;
+      }
+    }, 1000);
+  }
+}
+
 function showAdOverlay(text, mute, small = false) {
+  clearInterval(adOverlayTimer);
+  adOverlayTimer = null;
   const o = $('adOverlay');
   $('adText').textContent = text;
   o.classList.toggle('small', small);
@@ -4034,6 +4076,8 @@ function showAdOverlay(text, mute, small = false) {
 }
 
 function hideAdOverlay() {
+  clearInterval(adOverlayTimer);
+  adOverlayTimer = null;
   $('adOverlay').hidden = true;
   player.forceMute('ad', false);
 }

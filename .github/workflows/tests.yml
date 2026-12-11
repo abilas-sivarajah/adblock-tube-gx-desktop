@@ -1,0 +1,29 @@
+name: Tests (Branches)
+
+# Schneller Test für Branches – ohne Installer und ohne Release (das macht build.yml nur auf main).
+on:
+  push:
+    branches-ignore: [main]
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Unit-Tests
+        run: npm test
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb > /dev/null
+      - name: App starten und wie das Handy fernsteuern (ohne YouTube)
+        env:
+          SMOKE_OFFLINE: '1'
+        run: xvfb-run -a -s "-screen 0 1280x800x24" npm run smoke

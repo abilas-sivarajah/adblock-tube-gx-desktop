@@ -13,6 +13,7 @@ import * as TW from './twitch.js';
 import * as TwitchAccount from './twitch-account.js';
 import * as TwChat from './twitch-extras.js';
 import { RaidWatcher } from './twitch-raid.js';
+import { twitchProxyFetch } from './twitch-proxy.js';
 import { CastServer } from './cast-server.js';
 import { powerAction } from './power.js';
 import { Session } from './session.js';
@@ -1290,6 +1291,10 @@ function setupIpc() {
   });
   ipcMain.handle('tw:chatCommand', (_e, name, args, ctx) => twitchChatAction(() => TwChat.runCommand(String(name), String(args ?? ''), chatContext(ctx))));
   ipcMain.handle('tw:chatDelete', (_e, id, ctx) => twitchChatAction(() => TwChat.deleteMessage(String(id), chatContext(ctx)).then(() => null)));
+  ipcMain.handle('tw:proxyFetch', (_e, req) => {
+    if (store.settings.twitchProxyMode === 'off') return { ok: false, status: 0, body: '', error: 'Proxy ist ausgeschaltet' };
+    return twitchProxyFetch(req && typeof req === 'object' ? req : {});
+  });
   ipcMain.handle('account:status', () => Account.status());
   ipcMain.handle('account:login', () => login());
   ipcMain.handle('account:logout', () => logout());
