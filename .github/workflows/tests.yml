@@ -28,7 +28,13 @@ jobs:
       - run: npm ci
       - name: Unit-Tests
         run: npm test
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb > /dev/null
+      - name: xvfb installieren
+        # Fremde Paketquellen des Runner-Images (Microsoft gibt es für Ubuntu 26.04 nicht: 403) dürfen das
+        # nicht verhindern – xvfb kommt aus Ubuntu selbst
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/*microsoft*
+          sudo apt-get update -qq || echo 'apt-get update mit Fehlern – es geht trotzdem weiter'
+          sudo apt-get install -y -qq xvfb > /dev/null
       - name: App starten und wie das Handy fernsteuern (ohne YouTube)
         env:
           SMOKE_OFFLINE: '1'
