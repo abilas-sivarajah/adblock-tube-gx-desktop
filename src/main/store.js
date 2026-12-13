@@ -32,6 +32,7 @@ export const DEFAULT_SETTINGS = {
   platform: 'youtube', // was beim Start offen ist: 'youtube' oder 'twitch'
   twitchLanguage: 'de', // beliebte Twitch-Streams: 'de', 'en' oder '' (alle Sprachen)
   twitchAdSpoofing: true, // Twitch-Werbung zuerst als gesehen melden (Ad-Spoofing), sonst nur Ersatz-Sitzungen
+  twitchArchive: true, // Werbung überall: zeitversetzt aus der laufenden Aufzeichnung weiter statt schwarzem Bild
   twitchChatOpen: false, // Chat neben Twitch-Live-Streams gleich zeigen (sonst ausgeblendet)
   // Playlist-Proxy gegen Werbung: 'off', 'fallback' (nur wenn keine eigene Sitzung werbefrei ist) oder 'always'
   twitchProxyMode: 'fallback',

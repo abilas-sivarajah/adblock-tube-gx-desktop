@@ -32,6 +32,13 @@
 //   ads (luminous.dev or the user's own). Only master playlists go through it - no login, no cookies,
 //   no IDs - and only playlists whose every address is Twitch's own are used. 'always': the player's
 //   master playlist comes from the proxy right away.
+// - Instead of black (INIT.archive / event 'archive-mode'): the broadcast's own recording - the archive
+//   VOD Twitch writes while the stream runs. It carries none of the ads stitched into the live playlists,
+//   runs on the live stream's clock (EXT-X-PROGRAM-DATE-TIME; fMP4 recordings: EXT-X-TWITCH-ELAPSED-SECS)
+//   and lags its edge by a few seconds in 10 s segments. The player continues with the first moment it
+//   has not seen (up to 10 s of it again, nothing skipped), a little behind live, and returns to live as
+//   soon as a live session is ad-free again. Only for channels that keep recordings, and only when the
+//   recording's format matches the stream's (MPEG-TS / fMP4).
 // - Backups ask anonymously with a device ID of their own (INIT.freshIdentity), the TV app's session
 //   ('tv') with its own Client-ID; Twitch's stored query when it does not take the query text.
 (function () {
@@ -95,8 +102,15 @@
         prewarmDelay: 1500,   // after a new stream: open the first backups this much later (INIT.prewarm)
         keepaliveInterval: 25000, // gentle poll of warmed backups before midrolls (INIT.keepalive)
         proxyCooldown: 20000, // a playlist proxy that failed or showed ads is asked again after this
-        proxyWait: 2500       // longest a player request waits for the proxy (else black now, the proxy next time)
+        proxyWait: 2500,      // longest a player request waits for the proxy (else black now, the proxy next time)
+        archiveWait: 2500,    // longest a player request waits for the broadcast's recording (INIT.archive)
+        archiveCooldown: 60000, // no recording (channel keeps none, other format) - asked again after this
+        archiveMaxBehind: 60000, // a recording further behind the live edge than this is not used
+        archiveRefresh: 500,  // a fetched recording playlist is used again for this long (requests at the same moment)
+        archiveKeep: 3000,    // recording not yet as far as the player: its playlist stays as it is this long (buffer)
+        archiveMaxDebt: 20000 // back to live after the recording: at most this much is skipped
     }, INIT.timing || {});
+    let archiveOn = !!INIT.archive;
     // Playlist proxies:
     // - v1 (https://...): luminous.dev (master playlist via another country; lb-as.cdn-perfprod.com answers
     //   only with a Cloudflare challenge since 12/2026)
@@ -170,6 +184,7 @@
             else if (d.event === 'page') pageIsVod = !!d.vod;
             else if (d.event === 'spoofing') adSpoofing = d.enabled !== false;
             else if (d.event === 'proxy') setProxy(d.mode, d.url);
+            else if (d.event === 'archive-mode') archiveOn = d.enabled !== false;
             else if (d.event === 'fetch-response' && relayed.has(d.id)) relayed.get(d.id)(d);
             else if (d.event === 'proxy-fetch-response' && proxyRelayed.has(d.id)) proxyRelayed.get(d.id)(d);
             else if (d.event === 'stalled') onStalled();
@@ -722,25 +737,45 @@
     // ---- one timeline for everything the player gets ----
     // lastEnd: end of the newest segment handed on, by the source's own time (aligns the next source).
     // outEnd: the same on the player's timeline; pdtShift: player's time minus the current source's.
+    // contentEnd: end of the newest real (not ad, not black) segment handed on, by the source's time -
+    // where the recording continues (lastEnd runs on with the ad's time while the player gets black).
     function newTimeline(source) {
         return {source: source, switched: false, epoch: 0, offset: 0, dsShift: 0, boundary: -Infinity,
                 lastOut: -1, lastDs: 0, lastEnd: 0, lastHoldAt: 0, holdSeq: 0, hist: new Map(),
-                pdtShift: 0, outEnd: 0, texts: new Map()};
+                pdtShift: 0, outEnd: 0, contentEnd: 0, debt: 0, texts: new Map()};
     }
 
     // The first segment of `segs` the player does not have yet (by time), or null if there is none.
-    function align(tl, segs) {
+    // overlap (the recording: 10 s segments, a few seconds behind live): the segment with the first moment
+    // the player has not had - it may begin up to 10 s earlier (that part comes twice, nothing is skipped).
+    // Not further back than the recording's second newest segment; nothing yet: null (wait).
+    // Back to live after the recording: what came twice or in black (tl.debt) is skipped - as far as the
+    // source reaches -, so every ad break does not leave the player a little further behind live.
+    function align(tl, segs, overlap) {
+        if (overlap && tl.lastOut >= 0) {
+            const seen = tl.contentEnd;
+            const floor = Math.max(0, segs.length - 2);
+            if (!seen) return segs[floor] || null;
+            const i = segs.findIndex(function (s) { return s.pdt !== null && s.pdt + s.dur * 1000 > seen + 250; });
+            return i < 0 ? null : segs[Math.max(i, floor)];
+        }
         if (tl.lastOut < 0) return segs[0] || null;
         if (tl.lastEnd && segs.some(function (s) { return s.pdt !== null; })) {
-            return segs.find(function (s) { return s.pdt !== null && s.pdt >= tl.lastEnd - 500; }) || null;
+            const from = tl.lastEnd - 500;
+            if (tl.debt > 0) {
+                const ahead = segs.filter(function (s) { return s.pdt !== null && s.pdt >= from; });
+                if (!ahead.length) return null;
+                return ahead.find(function (s) { return s.pdt >= from + tl.debt; }) || ahead[ahead.length - 1];
+            }
+            return segs.find(function (s) { return s.pdt !== null && s.pdt >= from; }) || null;
         }
         return segs[segs.length - 1] || null;
     }
 
     // Continue the player's timeline with source `id`: its next new segment gets the next number,
     // behind a discontinuity. false: the source has nothing newer yet (and `force` is not set).
-    function switchTo(tl, id, segs, force) {
-        let cand = align(tl, segs);
+    function switchTo(tl, id, segs, force, overlap) {
+        let cand = align(tl, segs, overlap);
         if (!cand) {
             if (!force || !segs.length) return false;
             cand = segs[segs.length - 1];
@@ -759,7 +794,16 @@
             tl.switched = true;
             // the player's time runs on where it stopped - also when the new source is a few seconds
             // behind (they come twice) or the ad's time is skipped
+            const shift = tl.pdtShift;
             if (cand.pdt !== null && tl.outEnd) tl.pdtShift = tl.outEnd - cand.pdt;
+            if (overlap) {
+                // the recording goes back in time: by the source's time the player's segments now end where
+                // it begins. What comes twice, and the black before, the player is now behind live in addition.
+                if (cand.pdt !== null) tl.lastEnd = cand.pdt;
+                tl.debt = Math.min(T.archiveMaxDebt, tl.debt + Math.max(0, tl.pdtShift - shift));
+            } else {
+                tl.debt = 0;  // made up by align
+            }
         }
         return true;
     }
@@ -779,15 +823,17 @@
 
     // The playlist for the player's request `url` from source `id` (null: source not usable yet).
     // strip: leave out ad segments and ad tags. force: switch even if the source has nothing newer.
+    // overlap: the recording (see align).
     function serve(ctx, url, id, src, opts) {
         opts = opts || {};
         const tl = ctx.tl;
         const segs = opts.strip ? liveRun(src.segs) : src.segs;
         if (!segs.length) return null;
         if (tl.source !== id) {
-            // a source that stays behind for long is taken anyway (a few seconds repeat)
-            const waited = ctx.wait && ctx.wait.id === id && Date.now() - ctx.wait.since > 6000;
-            if (!switchTo(tl, id, segs, opts.force || waited)) {
+            // a source that stays behind for long is taken anyway (a few seconds repeat) - not the
+            // recording: it would only repeat what the player has seen, then wait again
+            const waited = !opts.overlap && ctx.wait && ctx.wait.id === id && Date.now() - ctx.wait.since > 6000;
+            if (!switchTo(tl, id, segs, opts.force || waited, opts.overlap)) {
                 if (!ctx.wait || ctx.wait.id !== id) ctx.wait = {id: id, since: Date.now()};
                 return null;
             }
@@ -843,6 +889,11 @@
         }
         if (!entries.length) return null;
         tl.hist.set(url, entries);
+        for (let i = cur.length - 1; i >= 0; i--) {
+            if (cur[i].ad || cur[i].pdt === null) continue;
+            tl.contentEnd = Math.max(tl.contentEnd, cur[i].pdt + cur[i].dur * 1000);
+            break;
+        }
         const last = entries[entries.length - 1];
         if (last.out > tl.lastOut) {
             tl.lastOut = last.out;
@@ -885,6 +936,7 @@
         tl.source = 'hold';
         tl.switched = true;
         if (last.pdt !== null) tl.lastEnd = Math.max(tl.lastEnd, last.pdt + last.dur * 1000);
+        tl.debt = 0;  // after the black the player goes on at the live edge anyway
         tl.hist.set(url, entries);
         ctx.lagSince = 0;
         const td = Math.max(2, Math.ceil(parseFloat((src.header.find(function (l) {
@@ -1277,6 +1329,229 @@
         try { return new URL(base.split('{channel}').join('x')).host; } catch (e) { return '?'; }
     }
 
+    // ---- the broadcast's recording (INIT.archive / event 'archive-mode') ----
+    // Twitch records a live stream while it runs (the archive VOD, if the channel keeps recordings). Its
+    // playlist holds the whole broadcast in 10 s segments, a few seconds behind the live edge, without the
+    // ads stitched into the live playlists. Looked up anonymously, with a device ID of its own; with the
+    // viewer's login only if Twitch keeps the recording for subscribers.
+    const ARCHIVE_QUERY = 'query ArchiveVideo($login: String!) { user(login: $login) { stream { id archiveVideo { id } } } }';
+    const ARCHIVE_TAIL = 6;  // the recording's newest segments handed on
+
+    function archiveState(ctx) {
+        if (!ctx.archive) {
+            ctx.archive = {id: 'archive:' + (++sessionSeq), vod: null, variants: null, retryAt: 0, errors: 0,
+                           opening: null, texts: new Map(), last: null, pending: false};
+        }
+        return ctx.archive;
+    }
+
+    function noteArchive(a, result, extra) {
+        if (a.last === result) return;  // only changes
+        a.last = result;
+        report('backup-result', Object.assign({type: 'archive', result: result}, extra || {}));
+    }
+
+    async function archiveToken(ctx, vod, asViewer) {
+        const variables = {isLive: false, login: '', isVod: true, vodID: vod, playerType: 'site', platform: 'web'};
+        const opts = asViewer ? undefined : {ident: identityFor(ctx, 'archive')};
+        for (const persisted of [false, true]) {
+            const j = await gql(tokenBody(variables, persisted), asViewer, opts);
+            const t = j && j.data && j.data.videoPlaybackAccessToken;
+            if (t && t.value && t.signature) return t;
+        }
+        throw new Error('kein Token');
+    }
+
+    function archiveError(message, cooldown) {
+        const e = new Error(message);
+        e.cooldown = cooldown;
+        return e;
+    }
+
+    // Which recording, and its qualities (usher, with a token of its own)
+    async function openArchive(ctx) {
+        const j = await gql({operationName: 'ArchiveVideo', query: ARCHIVE_QUERY, variables: {login: ctx.login}}, false,
+                            {ident: identityFor(ctx, 'archive')});
+        const stream = j && j.data && j.data.user && j.data.user.stream;
+        if (!stream) throw archiveError(j && j.errors && j.errors.length ? String(j.errors[0].message || 'GQL') : 'offline');
+        const video = stream.archiveVideo;
+        if (!video || !/^\d{1,15}$/.test(String(video.id))) throw archiveError('keine Aufzeichnung', T.archiveCooldown);
+        const vod = String(video.id);
+        let codecs = 'h264';
+        try { codecs = new URL(ctx.usher).searchParams.get('supported_codecs') || codecs; } catch (e) {}
+        let error = 'keine Varianten';
+        for (const asViewer of [false, true]) {
+            if (asViewer && !viewer.Authorization) break;
+            const tok = await archiveToken(ctx, vod, asViewer);
+            const u = new URL('https://usher.ttvnw.net/vod/' + vod + '.m3u8');
+            const p = u.searchParams;
+            p.set('allow_source', 'true');
+            p.set('allow_audio_only', 'true');
+            p.set('player_backend', 'mediaplayer');
+            p.set('playlist_include_framerate', 'true');
+            p.set('supported_codecs', codecs);
+            p.set('sig', tok.signature);
+            p.set('token', tok.value);
+            p.set('p', String(Math.floor(Math.random() * 1e7)));
+            p.set('play_session_id', randomHex(32));
+            let master;
+            try {
+                master = await fetchText(u.href);
+            } catch (e) {
+                error = String(e && e.message || e);  // HTTP 403: for subscribers only - once more with the login
+                continue;
+            }
+            const variants = parseVariants(master, u.href);
+            if (variants.length) return {vod: vod, variants: variants};
+        }
+        throw archiveError(error, T.archiveCooldown);
+    }
+
+    function ensureArchive(ctx) {
+        const a = archiveState(ctx);
+        if (a.variants) return Promise.resolve(a);
+        if (!a.opening) {
+            a.opening = openArchive(ctx).then(function (o) {
+                if (a.vod !== o.vod) a.texts.clear();
+                a.vod = o.vod;
+                a.variants = o.variants;
+                return a;
+            }).finally(function () { a.opening = null; });
+        }
+        return a.opening;
+    }
+
+    // The recording's newest ARCHIVE_TAIL segments as a playlist of their own: numbered, discontinuities
+    // counted and with the init segment in effect, as in the whole recording; the target duration of the
+    // live playlist (Shaka refreshes by it). Each segment gets its time on the live stream's clock - TS
+    // recordings carry it (EXT-X-PROGRAM-DATE-TIME), for fMP4 ones it comes from the segment's place in
+    // the broadcast: the live playlist tells where broadcast second 0 lies (ctx.elapsedBase), else the
+    // time the recording was last written (ID3-EQUIV-TDTG, about the end of its newest segment).
+    function parseArchive(ctx, text, base) {
+        const lines = text.split(/\r?\n/);
+        const uris = [];
+        let firstSeg = -1;
+        for (let i = 0; i < lines.length; i++) {
+            const l = lines[i].trim();
+            if (!l) continue;
+            if (l.charAt(0) !== '#') uris.push(i);
+            if (firstSeg < 0 && (l.charAt(0) !== '#' || SEG_TAG.test(l))) firstSeg = i;
+        }
+        const drop = Math.max(0, uris.length - ARCHIVE_TAIL);
+        const cut = drop ? uris[drop - 1] + 1 : Math.max(0, firstSeg);
+        let seq = 0, ds = 0, map = null, key = null, version = '#EXT-X-VERSION:3', elapsed = 0, pos = 0, written = NaN;
+        for (let i = 0; i < cut; i++) {
+            const l = lines[i].trim();
+            if (l.startsWith('#EXT-X-VERSION:')) version = l;
+            else if (l.startsWith('#ID3-EQUIV-TDTG:')) {
+                const t = l.slice(16).trim();
+                written = Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(t) ? t : t + 'Z');
+            }
+            else if (l.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) elapsed = parseFloat(l.slice(27)) || 0;
+            else if (l.startsWith('#EXT-X-MEDIA-SEQUENCE:')) seq = parseInt(l.slice(22), 10) || 0;
+            else if (l.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) ds = parseInt(l.slice(30), 10) || 0;
+            else if (l === '#EXT-X-DISCONTINUITY') ds++;
+            else if (l.startsWith('#EXT-X-MAP:')) map = l;
+            else if (l.startsWith('#EXT-X-KEY:')) key = /METHOD=NONE/.test(l) ? null : l;
+            else if (l.startsWith('#EXTINF:')) pos += parseFloat(l.slice(8)) || 0;
+        }
+        const head = ['#EXTM3U', version, '#EXT-X-TARGETDURATION:' + Math.max(2, ctx.td || 6), '#EXT-X-MEDIA-SEQUENCE:' + (seq + drop)];
+        if (ds) head.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + ds);
+        if (map) head.push(map);
+        if (key) head.push(key);
+        const p = parseMedia(head.concat(lines.slice(cut)).join('\n'), base);
+        if (p.segs.length && p.segs.some(function (s) { return s.pdt === null; })) {
+            let at = elapsed + pos;  // where the first segment lies in the broadcast (s)
+            let zero = typeof ctx.elapsedBase === 'number' ? ctx.elapsedBase : null;
+            if (zero === null && isFinite(written)) {
+                const total = p.segs.reduce(function (n, s) { return n + s.dur; }, 0);
+                zero = written - (at + total) * 1000;
+            }
+            if (zero !== null) {
+                p.segs.forEach(function (s) {
+                    if (s.pdt === null) s.pdt = zero + at * 1000;
+                    at += s.dur;
+                });
+            }
+        }
+        return p;
+    }
+
+    // The recording's playlist for the variant the player plays: {id, parsed, res, behind} - null: not
+    // usable right now (the reason goes to the log; a recording that is missing or of another format is
+    // asked again after T.archiveCooldown).
+    async function archivePlaylist(ctx, want) {
+        if (!archiveOn || !ctx.login || ctx.vod) return null;
+        const a = archiveState(ctx);
+        if (a.retryAt > Date.now()) return null;
+        try {
+            await ensureArchive(ctx);
+            const v = pickVariant(a.variants || [], want);
+            if (!v) throw archiveError('kein passender Codec (' + want.family + ')', T.archiveCooldown);
+            const cached = a.texts.get(v.uri);
+            let text;
+            if (cached && Date.now() - cached.at < T.archiveRefresh) {
+                text = cached.text;
+            } else {
+                try {
+                    text = await fetchText(v.uri);
+                } catch (e) {
+                    a.variants = null;  // next time with a new token
+                    throw e;
+                }
+                a.texts.set(v.uri, {at: Date.now(), text: text});
+            }
+            const parsed = parseArchive(ctx, text, v.uri);
+            if (parsed.ended) {
+                a.variants = null;  // a new broadcast has a recording of its own
+                throw archiveError('beendet');
+            }
+            if (!parsed.segs.length) throw archiveError('leere Playlist');
+            if (parsed.segs.some(function (s) { return s.pdt === null; })) throw archiveError('ohne Zeitstempel');
+            if (hasAds(text) || parsed.segs.some(function (s) { return s.ad; })) throw archiveError('Werbung');
+            // the player's decoder: an MPEG-TS stream cannot take fMP4 segments, nor the other way round
+            const fmp4 = parsed.segs.some(isFmp4Seg);
+            const liveFmp4 = ctx.fmp4 !== undefined ? ctx.fmp4 : !!ctx.adFmp4;
+            if (fmp4 !== liveFmp4) throw archiveError('anderes Format (' + (fmp4 ? 'fMP4' : 'MPEG-TS') + ')', T.archiveCooldown);
+            const newest = parsed.segs[parsed.segs.length - 1];
+            const behind = ctx.liveEnd ? Math.max(0, ctx.liveEnd - (newest.pdt + newest.dur * 1000)) : 0;
+            if (behind > T.archiveMaxBehind) throw archiveError('zu weit hinter live (' + Math.round(behind / 1000) + ' s)');
+            a.errors = 0;
+            noteArchive(a, 'frei', {vod: a.vod, res: v.res, hinter: Math.round(behind / 1000)});
+            return {type: 'archive', id: a.id, parsed: parsed, res: v.res, behind: behind};
+        } catch (e) {
+            a.errors++;
+            a.retryAt = Date.now() + (e && e.cooldown || Math.min(T.archiveCooldown, 2500 * Math.pow(2, a.errors - 1)));
+            noteArchive(a, 'fehler', {error: String(e && e.message || e)});
+            return null;
+        }
+    }
+
+    // While the player is on the recording (event 'archive'): the page shows a hint instead of black
+    function setArchive(ctx, on, extra) {
+        if (!on) ctx.archiveKeepSince = 0;  // the next wait for the recording may keep the playlist again
+        if (!!ctx.archiveSince === on) return;
+        ctx.archiveSince = on ? Date.now() : 0;
+        report('archive', Object.assign({on: on}, extra || {}));
+    }
+
+    // What the recording needs from the live playlist: its target duration, its live edge, and where
+    // broadcast second 0 lies on the stream's clock (EXT-X-TWITCH-ELAPSED-SECS is the place of its first
+    // segment in the broadcast).
+    function noteLive(ctx, p) {
+        const tdLine = p.header.find(function (l) { return l.startsWith('#EXT-X-TARGETDURATION:'); });
+        const td = tdLine ? parseFloat(tdLine.slice(22)) : 0;
+        if (td > 0) ctx.td = Math.ceil(td);
+        const lastSeg = p.segs[p.segs.length - 1];
+        if (lastSeg && lastSeg.pdt !== null) ctx.liveEnd = lastSeg.pdt + lastSeg.dur * 1000;
+        const first = p.segs[0];
+        const el = p.header.find(function (l) { return l.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:'); });
+        if (el && first && first.pdt !== null && !first.ad) {
+            const secs = parseFloat(el.slice(27));
+            if (isFinite(secs)) ctx.elapsedBase = first.pdt - secs * 1000;
+        }
+    }
+
     async function openSession(ctx, type, old, want) {
         if (type === 'proxy') {
             const m = await proxyMaster(ctx.login, ctx.usher, want);
@@ -1478,6 +1753,7 @@
 
     function onStalled() {
         // the page sees the video stuck: put the backup in use aside, the next refresh takes another source
+        // (not the recording: stuck there, its next 10 s segment is late - the alternative would be black)
         contexts.forEach(function (ctx) {
             const type = ctx.tl && typeOf(ctx.tl.source);
             const s = type && ctx.sessions.get(type);
@@ -1502,6 +1778,7 @@
 
     function endAd(ctx) {
         unmask(ctx);
+        setArchive(ctx, false);
         if (!ctx.inAd) return;
         ctx.inAd = false;
         if (ctx.spoofedAdIds) ctx.spoofedAdIds.clear();
@@ -1520,7 +1797,8 @@
     function mask(ctx, out, adText, isHold) {
         if (ctx.adStats) ctx.adStats[isHold ? 'hold' : 'masked']++;
         ctx.masked = true;
-        report('masked', {endsAt: adEndsAt(adText), hold: !!isHold});
+        // archive: the recording is there, but not yet as far as what the player has seen - it takes over shortly
+        report('masked', {endsAt: adEndsAt(adText), hold: !!isHold, archive: !!(ctx.archive && ctx.archive.pending)});
         return out;
     }
 
@@ -1625,6 +1903,7 @@
         }
 
         trackNative(ctx, nat, natAds);
+        noteLive(ctx, nat);
         const nid = ctx.nativeId;
 
         // the player's own session, whenever it is (again) ad-free
@@ -1655,7 +1934,17 @@
 
         // 2. FALLBACK: Wenn die Werbung trotz Ad-Spoofing weiter in der eigenen Playlist steckt,
         // auf eine werbefreie Ersatz-Sitzung (360p-Brücke bzw. volle Qualität) ausweichen.
-        const curType = typeOf(tl.source);
+        // The recording is no session of that kind: on it, the live sources are looked through as on black.
+        const srcType = typeOf(tl.source);
+        const curType = srcType === 'archive' ? null : srcType;
+        // The broadcast's recording (instead of black): asked right away when the player is on black or on
+        // the recording already, else alongside the last live attempts below.
+        let arP = null;
+        function askArchive() {
+            if (!arP) arP = archivePlaylist(ctx, want);
+            return arP;
+        }
+        if (archiveOn && (tl.source === 'hold' || srcType === 'archive')) askArchive();
         // The proxy (last resort before black): is the player on black already - nothing of our own was
         // ad-free a moment ago -, it is asked right away, alongside the searches below; else only once
         // those are through, alongside the re-check of the held backups. Every second spent one after the
@@ -1680,7 +1969,7 @@
             // backup gone or with ads, own session ad-free: back to it
             const out = serve(ctx, url, nid, nat, {force: true});
             if (out) {
-                if (curType) report('native-back', {from: curType});
+                if (srcType) report('native-back', {from: srcType});
                 setBridge(ctx, false);
                 endAd(ctx);
                 return out;
@@ -1719,10 +2008,13 @@
             }
             b.session.trusted = true;
             countSource(ctx, b.type);
-            setBridge(ctx, b.lq);
+            // first the black / the recording away, then the bridge's hint (else 'unmasked' hid it again)
             unmask(ctx);
+            setArchive(ctx, false);
+            setBridge(ctx, b.lq);
             return out;
         }
+        if (!picks.length && archiveOn && tl.lastOut >= 0) askArchive();
         // Before falling back to black: re-poll already-open held backup sessions (no new tokens) in case
         // one of their short prerolls just finished - and, at the same time, the playlist proxy (another
         // country, usually without ads). Only now, so the proxy does not learn what is watched as long as
@@ -1771,11 +2063,13 @@
             const liveOnly = serve(ctx, url, nid, nat, {strip: true, force: true});
             if (liveOnly) {
                 unmask(ctx);
+                setArchive(ctx, false);
                 return liveOnly;
             }
         }
-        if (canHold(ctx, want)) {
-            // live segments of the player's playlist that are new, else black hold segments
+        const black = canHold(ctx, want);
+        if (black) {
+            // live segments of the player's playlist that are new
             const tl2 = ctx.tl;
             const fresh = liveRun(nat.segs).some(function (s) {
                 return tl2.lastOut < 0 || (tl2.source === nid ? s.seq + tl2.offset > tl2.lastOut
@@ -1784,10 +2078,43 @@
             const live = fresh && serve(ctx, url, nid, nat, {strip: true});
             if (live) {
                 unmask(ctx);  // the ad is over, only its tags are still in Twitch's window
+                setArchive(ctx, false);
                 return live;
             }
-            return mask(ctx, hold(ctx, url, nat), text, true);
         }
+        // The broadcast's recording instead of black (or the covered ad): the stream goes on a few seconds
+        // behind live. Not yet as far as what the player has (its segments are 10 s): the player still has
+        // a few seconds of the stream in its buffer, so its playlist stays as it is for a moment
+        // (T.archiveKeep) - mostly the recording has caught up by then. Black only after that.
+        if (archiveOn && ctx.tl.lastOut >= 0) {
+            const ar = await within(askArchive(), T.archiveWait);
+            const a = ctx.archive;
+            if (ar) {
+                const was = ctx.tl.source;
+                const out = serve(ctx, url, ar.id, ar.parsed, {overlap: true});
+                if (a) a.pending = !out;
+                if (out) {
+                    if (was !== ar.id) report('backup', {type: 'archive', res: ar.res, behind: Math.round(ar.behind / 1000)});
+                    countSource(ctx, 'archive');
+                    unmask(ctx);
+                    setArchive(ctx, true, {endsAt: adEndsAt(text)});
+                    ctx.archiveKeepSince = 0;
+                    return out;
+                }
+                const kept = ctx.tl.source !== 'hold' && T.archiveKeep > 0 ? ctx.tl.texts.get(url) : null;
+                if (kept && Date.now() - kept.at < 4000) {
+                    if (!ctx.archiveKeepSince) {
+                        ctx.archiveKeepSince = Date.now();
+                        report('archive-wait');
+                    }
+                    if (Date.now() - ctx.archiveKeepSince < T.archiveKeep) return kept.text;
+                }
+            } else if (a) {
+                a.pending = false;
+            }
+        }
+        setArchive(ctx, false);
+        if (black) return mask(ctx, hold(ctx, url, nat), text, true);
         // stay with what the player has and let the page cover the ad
         if (cur) {
             const out = serve(ctx, url, cur.id, cur.parsed);
@@ -1850,7 +2177,8 @@
             ctx = {key: u.key, login: u.login, vod: u.vod, sessions: new Map(), gen: 0, tl: null, inAd: false,
                    masked: false, bridgeSince: 0, scan: null, cleanStreak: 0, natLastSeq: null, fmp4: undefined,
                    wait: null, spoofedAdIds: new Set(), spoofedPods: new Map(), lastNativeAt: Date.now(),
-                   lastWant: null, keepaliveTimer: null, alwaysHttpProxy: null};
+                   lastWant: null, keepaliveTimer: null, alwaysHttpProxy: null,
+                   archive: null, archiveSince: 0, archiveKeepSince: 0, td: 0, liveEnd: 0, elapsedBase: null};
             contexts.set(u.key, ctx);
         }
         stopKeepalive(ctx);
@@ -1901,6 +2229,17 @@
                     }
                 }, function () {});
             });
+            // the broadcast's recording, too: which one and its qualities (then an ad break only needs its playlist)
+            if (archiveOn && ctx.login) {
+                const a = archiveState(ctx);
+                if (!a.variants && a.retryAt <= Date.now()) {
+                    ensureArchive(ctx).then(function (st) { noteArchive(st, 'bereit', {vod: st.vod}); }, function (e) {
+                        a.errors++;
+                        a.retryAt = Date.now() + (e && e.cooldown || Math.min(T.archiveCooldown, 2500 * Math.pow(2, a.errors - 1)));
+                        noteArchive(a, 'fehler', {error: String(e && e.message || e)});
+                    });
+                }
+            }
             ctx.prewarmed = gen;
             startKeepalive(ctx);
         }, T.prewarmDelay));
@@ -2028,6 +2367,8 @@
         proxyMaster: proxyMaster,
         proxyUrls: function () { return proxyUrls.slice(); },
         proxyLabel: proxyLabel,
+        parseArchive: parseArchive,
+        archiveOn: function () { return archiveOn; },
         viewer: viewer
     };
     report('worker-hooked');

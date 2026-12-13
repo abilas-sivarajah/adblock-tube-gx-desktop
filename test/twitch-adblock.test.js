@@ -14,12 +14,15 @@ const TV_CLIENT = 'ue6666qo983tsx6so1t0vnawi233wa';
 
 /** Nachgebautes Twitch: jede Sitzung (playerType) hat ihre eigene Playlist, mit oder ohne Werbung. */
 function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof = false, slowSpoofMs = 0, clearAfterSpoofMs = 0, timing = undefined, fmp4 = false, adFmp4 = false,
-  prod = false, init = {}, proxies = {}, rejectTemplate = false } = {}) {
+  prod = false, init = {}, proxies = {}, rejectTemplate = false, archive = null } = {}) {
   // prod: die Einstellungen der App (scripts/twitch-init.mjs) · init: weitere Einstellungen
   // proxies: Adresse -> 'ok' | 'ok:<Sitzung>' | 'ads' | 'fail' | 'evil' (Playlist mit fremden Adressen) · rejectTemplate: Twitch nimmt nur die gespeicherte Abfrage
   // slow: Sitzungen (playerType), deren Token-Anfrage hängt · tagsOnly: nur noch die Werbe-Markierung im Fenster
   // fmp4: Kanal in fMP4 (alle Stücke) · adFmp4: nur die Werbestücke in fMP4 (wie bei Twitch in MPEG-TS-Kanälen)
-  const tw = { head: 50, ads: new Set(), tailLive: new Set(), tagsOnly: new Set(), slow: new Map(), adDuration: 30, adStart: T0, lag: {}, adFromOf: {}, tokens: [], tokenCalls: [], spoofCalls: [], proxyCalls: [], proxyCallTimes: [], usherCalls: 0, events: [], proxies };
+  // archive: laufende Aufzeichnung (10-s-Stücke) { lag: ms hinter dem Live-Ende, fmp4, pdt (Zeitstempel, Standard: nur
+  //   MPEG-TS wie bei Twitch), none: Kanal zeichnet nicht auf, ended: Aufzeichnung beendet } – ohne: Kanal zeichnet nicht auf
+  const tw = { head: 50, ads: new Set(), tailLive: new Set(), tagsOnly: new Set(), slow: new Map(), adDuration: 30, adStart: T0, lag: {}, adFromOf: {}, tokens: [], tokenCalls: [], spoofCalls: [], proxyCalls: [], proxyCallTimes: [], usherCalls: 0, events: [], proxies,
+    archive, archiveCalls: 0, vodTokenCalls: [], vodUsherCalls: 0, archiveFetches: 0, channels: [] };
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const offsetOf = (s) => [...s].reduce((a, c) => a + c.charCodeAt(0), 0) * 10; // jede Sitzung nummeriert anders
   tw.playlist = (session) => {
@@ -28,7 +31,8 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
     // [adFrom]: Werbung erst ab diesem Stück (davor stehen noch Live-Stücke im Fenster, wie bei Twitch)
     const adFrom = tw.adFromOf[session] ?? tw.adFrom ?? -Infinity;
     const tailLive = tw.tailLive.has(session);
-    let b = `#EXTM3U\n#EXT-X-VERSION:${fmp4 ? 6 : 3}\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${end - 5 + offsetOf(session)}\n`;
+    // wie bei Twitch: ELAPSED-SECS ist die Stelle des ersten Stücks in der Sendung (Sekunde 0 = T0)
+    let b = `#EXTM3U\n#EXT-X-VERSION:${fmp4 ? 6 : 3}\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${end - 5 + offsetOf(session)}\n#EXT-X-TWITCH-ELAPSED-SECS:${((end - 5) * 2).toFixed(3)}\n`;
     if (ad || tailLive || tw.tagsOnly.has(session)) {
       b += `#EXT-X-DATERANGE:ID="stitched-ad-${tw.head}",CLASS="twitch-stitched-ad",START-DATE="${new Date(tw.adStart).toISOString()}",DURATION=${tw.adDuration.toFixed(1)},X-TV-TWITCH-AD-RADS-TOKEN="rads-tok-${tw.head}",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL",X-TV-TWITCH-AD-POD-POSITION="0",X-TV-TWITCH-AD-POD-LENGTH="1"\n`;
     }
@@ -45,6 +49,25 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
     }
     return b;
   };
+  // Die Aufzeichnung: 10-s-Stücke ab Sekunde 0 der Sendung (T0), so weit, wie sie [lag] ms hinter dem Live-Ende ist
+  const ARCHIVE_BASE = 'https://d1.cloudfront.example/abc_streamer_1/';
+  tw.archivePlaylist = (variant) => {
+    const a = tw.archive;
+    const mp4 = a.fmp4 ?? fmp4;
+    const count = Math.max(0, Math.floor((tw.head * 2000 - (a.lag ?? 3000)) / 10000));
+    let b = `#EXTM3U\n#EXT-X-VERSION:${mp4 ? 6 : 3}\n#EXT-X-TARGETDURATION:10\n#ID3-EQUIV-TDTG:${new Date(T0 + count * 10000).toISOString().slice(0, 19)}\n` +
+      `#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TWITCH-ELAPSED-SECS:0.000\n#EXT-X-TWITCH-TOTAL-SECS:${(count * 10).toFixed(3)}\n`;
+    if (mp4) b += '#EXT-X-MAP:URI="init-0.mp4"\n';
+    for (let k = 0; k < count; k++) {
+      if (a.pdt ?? !mp4) b += `#EXT-X-PROGRAM-DATE-TIME:${new Date(T0 + k * 10000).toISOString()}\n`;
+      b += `#EXTINF:10.000,\n${k}.${mp4 ? 'mp4' : 'ts'}\n`;
+    }
+    if (a.ended) b += '#EXT-X-ENDLIST\n';
+    return b;
+  };
+  const archiveMaster = () => '#EXTM3U\n' +
+    `#EXT-X-STREAM-INF:BANDWIDTH=3100000,CODECS="avc1.4D4020,mp4a.40.2",RESOLUTION=1280x720,VIDEO="720p60",FRAME-RATE=60.000\n${ARCHIVE_BASE}720p60/index-dvr.m3u8\n` +
+    `#EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS="avc1.4D401F,mp4a.40.2",RESOLUTION=852x480,VIDEO="480p30",FRAME-RATE=30.000\n${ARCHIVE_BASE}480p30/index-dvr.m3u8\n`;
   const master = (session) => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=60.000\n' +
     `https://video-weaver.example.hls.ttvnw.net/v1/playlist/${session}-720.m3u8\n` +
     '#EXT-X-STREAM-INF:BANDWIDTH=1427999,RESOLUTION=852x480,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="480p30",FRAME-RATE=30.000\n' +
@@ -75,6 +98,14 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
           tw.tailLive.add('native');
         }
         body = JSON.stringify(parsed.map(() => ({ data: { recordAdEvent: { __typename: 'RecordAdEventPayload' } } })));
+      } else if (parsed.query?.includes('archiveVideo')) {
+        tw.archiveCalls++;
+        tw.archiveHeaders = init.headers;
+        const has = tw.archive && !tw.archive.none;
+        body = JSON.stringify({ data: { user: { stream: { id: '1', archiveVideo: has ? { id: '777' } : null } } } });
+      } else if (parsed.variables?.isVod) {
+        tw.vodTokenCalls.push({ vod: parsed.variables.vodID, headers: init.headers });
+        body = JSON.stringify({ data: { videoPlaybackAccessToken: { value: 'vod', signature: 'sig' } } });
       } else {
         const v = parsed.variables;
         const type = init.headers['Client-ID'] === TV_CLIENT ? 'tv' : v.playerType;
@@ -84,9 +115,15 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
         if (tw.slow.has(type)) await pause(tw.slow.get(type));
         body = JSON.stringify({ data: { streamPlaybackAccessToken: { value: type, signature: 'sig', authorization: { isForbidden: false } } } });
       }
+    } else if (url.startsWith('https://usher.ttvnw.net/vod/777.m3u8')) {
+      tw.vodUsherCalls++;
+      body = archiveMaster();
     } else if (url.includes('usher.ttvnw.net/')) {
       tw.usherCalls++;
       body = master(new URL(url).searchParams.get('token'));
+    } else if (url.startsWith(ARCHIVE_BASE)) {
+      tw.archiveFetches++;
+      body = tw.archivePlaylist(url.slice(ARCHIVE_BASE.length).split('/')[0]);
     }
     else if (url.includes('/v1/playlist/')) {
       const session = url.split('/').pop().replace(/-(720|480)\.m3u8$/, '');
@@ -99,7 +136,10 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
   };
   let proxyFetchHandler = null;
   class Channel {
-    constructor() { this._listeners = []; }
+    constructor() {
+      this._listeners = [];
+      tw.channels.push(this);
+    }
     postMessage(m) {
       tw.events.push(m);
       if (m && m.event === 'proxy-fetch' && proxyFetchHandler) {
@@ -126,6 +166,8 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
   tw.refreshUrl = async (url) => self.__abTwitchTest.parseMedia(await (await self.fetch(url)).text(), url);
   tw.testApi = self.__abTwitchTest;
   tw.setProxyFetch = (fn) => { proxyFetchHandler = fn; };
+  // eine Meldung der App an den Werbeblocker (BroadcastChannel)
+  tw.send = (data) => { for (const c of tw.channels) for (const fn of c._listeners) fn({ data }); };
   return tw;
 }
 
@@ -741,6 +783,240 @@ test('Proxy umschalten über die Einstellung (Ereignis "proxy")', async () => {
   tw.testApi.setProxy('fallback', PX1);
   tw.head++;
   assert.match(last(await tw.refresh()).uri, /\/proxy\//);
+});
+
+// ---- Aufzeichnung statt schwarz: die laufende Aufzeichnung des Streams (Archiv-VOD) ----
+
+const HOLD_URI = 'https://www.twitch.tv/__adblock_gx_hold.ts';
+const archiveSegs = (p) => p.segs.filter((s) => s.uri.startsWith('https://d1.cloudfront.example/'));
+
+test('Werbung überall: der Stream läuft zeitversetzt aus der Aufzeichnung weiter statt schwarz', async () => {
+  // archiveRefresh 0: hier liegen zwischen zwei Abfragen nur Millisekunden statt der echten 1–2 s
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 3000 }, timing: { archiveRefresh: 0 } });
+  tw.head = 53; // der Player hat die Live-Stücke bis 106 s
+  await tw.start();
+  const seen = new Map();
+  const before = await tw.refresh();
+  assertSmoothTime(before, seen, 'vorher');
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++; // Live-Ende 108 s, die Aufzeichnung reicht bis 100 s: das Gesehene hat sie noch nicht eingeholt
+  let p = await tw.refresh();
+  assert.equal(holds(p), 0, 'nicht schwarz: der Player spielt erst seinen Puffer');
+  assert.equal(last(p).uri, last(before).uri, 'die Playlist bleibt, wie sie war – keine Werbung');
+  assert.ok(tw.events.some((e) => e.event === 'archive-wait'));
+  assert.ok(!tw.events.some((e) => e.event === 'masked'), 'nichts verdeckt');
+  assertSmoothTime(p, seen, 'Puffer');
+  tw.head = 57; // Live-Ende 114 s: das Stück 100–110 s der Aufzeichnung ist da
+  p = await tw.refresh();
+  const first = archiveSegs(p)[0];
+  assert.ok(first, 'Aufzeichnung übernimmt');
+  assert.match(first.uri, /\/720p60\/10\.ts$/, 'gleiche Qualität, ab dem Stück mit der ersten ungesehenen Sekunde (nichts verpasst)');
+  assert.ok(first.disc, 'Wechsel der Quelle als Bruch markiert');
+  assert.ok(!p.segs.some((s) => s.ad && !s.uri.startsWith(HOLD_URI)), 'nie die Werbung');
+  assertSmoothTime(p, seen, 'Wechsel zur Aufzeichnung');
+  assert.ok(tw.events.some((e) => e.event === 'archive' && e.on), 'die Seite zeigt den Hinweis statt des schwarzen Bilds');
+  assert.ok(tw.events.some((e) => e.event === 'backup' && e.type === 'archive'));
+  assert.ok(!tw.events.some((e) => e.event === 'masked'), 'nie schwarz oder verdeckt');
+  // läuft weiter: neue Stücke der Aufzeichnung, Nummern und Zeitstempel ohne Sprung
+  let seq = last(p).seq;
+  for (let i = 0; i < 6; i++) {
+    tw.head++;
+    p = await tw.refresh();
+    assertSmoothTime(p, seen, 'Aufzeichnung');
+    assert.ok(last(p).seq >= seq, 'Nummern steigen nur');
+    assert.equal(holds({ segs: p.segs.filter((s) => s.seq > seq) }), 0, 'kein schwarzes Bild mehr');
+    seq = last(p).seq;
+  }
+  assert.match(last(p).uri, /\/720p60\/11\.ts$/, 'das nächste Stück der Aufzeichnung');
+  assert.equal(tw.archiveCalls, 1, 'Aufzeichnung nur einmal gesucht');
+  // Werbung vorbei: zurück live auf die eigene Sitzung
+  tw.ads.clear();
+  let back = null;
+  for (let i = 0; i < 3; i++) {
+    tw.head++;
+    p = await tw.refresh();
+    assertSmoothTime(p, seen, 'zurück');
+    back ??= p.segs.find((s) => s.seq > seq && /\/native\//.test(s.uri));
+  }
+  // die Aufzeichnung kam bis 120 s; 100–106 s kamen doppelt: die eigene Sitzung geht bei 126 s weiter, nicht bei 120 s
+  assert.match(back?.uri ?? '', /\/native\/63\.ts$/, 'die doppelten Sekunden werden übersprungen – danach nicht weiter hinter live als vorher');
+  assert.match(last(await tw.refresh()).uri, /\/native\//, 'wieder live auf der eigenen Sitzung');
+  assert.ok(tw.events.some((e) => e.event === 'archive' && e.on === false), 'Hinweis wieder weg');
+  assert.ok(tw.events.some((e) => e.event === 'native-back' && e.from === 'archive'));
+  const sum = tw.events.find((e) => e.event === 'ad-summary');
+  assert.ok(sum?.sources.archive > 0, JSON.stringify(sum));
+});
+
+test('Aufzeichnung noch nicht so weit und der Puffer reicht nicht: kurz schwarz, dann die Aufzeichnung, danach live', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 3000 }, timing: { archiveRefresh: 0, archiveKeep: 30 } });
+  tw.head = 53;
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++;
+  assert.equal(holds(await tw.refresh()), 0, 'erst der Puffer');
+  await new Promise((r) => setTimeout(r, 40));
+  let p = await tw.refresh();
+  assert.ok(holds(p) > 0, 'Puffer aufgebraucht: kurz schwarz, bis die Aufzeichnung aufgeholt hat');
+  assert.ok(tw.events.some((e) => e.event === 'masked' && e.hold && e.archive), 'Hinweis: gleich geht es aus der Aufzeichnung weiter');
+  assertSmoothTime(p, seen, 'Ersatzbild');
+  tw.head = 57;
+  p = await tw.refresh();
+  assert.match(archiveSegs(p)[0]?.uri ?? '', /\/720p60\/10\.ts$/, 'ab dem Stück mit der ersten ungesehenen Sekunde');
+  assertSmoothTime(p, seen, 'Wechsel zur Aufzeichnung');
+  const seq = last(p).seq;
+  // schwarz und doppelt (gut 8 s): beim Zurück wird übersprungen, so weit die eigene Sitzung reicht
+  tw.ads.clear();
+  tw.head++;
+  p = await tw.refresh();
+  assertSmoothTime(p, seen, 'zurück');
+  const back = p.segs.filter((s) => s.seq > seq);
+  assert.match(back[0]?.uri ?? '', /\/native\/57\.ts$/, 'gleich das neueste Live-Stück (114 s) statt 110 s');
+  assert.ok(tw.events.some((e) => e.event === 'native-back' && e.from === 'archive'));
+});
+
+test('Aufzeichnung schon weit genug: sofort weiter, ohne schwarzes Bild', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 0 } });
+  tw.head = 54; // der Player hat bis 108 s, die Aufzeichnung bis 100 s – das Stück 100–110 s fehlt ihr noch
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head = 55; // Live-Ende 110 s: jetzt hat sie es
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0, 'kein schwarzes Bild');
+  assert.match(last(p).uri, /\/720p60\/10\.ts$/);
+  assertSmoothTime(p, seen, 'Wechsel');
+  assert.ok(!tw.events.some((e) => e.event === 'masked'), 'nichts verdeckt');
+});
+
+test('Aufzeichnung in fMP4 ohne Zeitstempel: die Zeit kommt aus EXT-X-TWITCH-ELAPSED-SECS der Live-Playlist', async () => {
+  const tw = fakeTwitch({ fmp4: true, init: { archive: true }, archive: { lag: 3000 } });
+  tw.head = 53;
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head = 57;
+  const p = await tw.refresh();
+  const first = archiveSegs(p)[0];
+  assert.ok(first, 'Aufzeichnung übernimmt (statt verdeckter Werbung)');
+  assert.match(first.uri, /\/720p60\/10\.mp4$/, 'das Stück mit der ersten ungesehenen Sekunde – richtig eingeordnet');
+  assert.match(first.map ?? '', /abc_streamer_1\/720p60\/init-0\.mp4/, 'mit dem Init-Stück der Aufzeichnung');
+  assertSmoothTime(p, seen, 'Wechsel');
+  assert.ok(!tw.events.some((e) => e.event === 'masked'), 'nichts verdeckt');
+  // die Zeit der Stücke selbst (vor dem Verschieben auf die Zeitleiste des Players)
+  const parsed = tw.testApi.parseArchive(tw.testApi.contexts.get('live:streamer'), tw.archivePlaylist('720p60'), 'https://d1.cloudfront.example/abc_streamer_1/720p60/index-dvr.m3u8');
+  assert.deepEqual(Array.from(parsed.segs, (s) => (s.pdt - T0) / 1000), [50, 60, 70, 80, 90, 100]);
+  assert.deepEqual(Array.from(parsed.segs, (s) => s.seq), [5, 6, 7, 8, 9, 10], 'nur die neuesten Stücke, Nummern wie in der ganzen Aufzeichnung');
+});
+
+test('Aufzeichnung: ohne Live-Angabe die Zeit des letzten Schreibens (ID3-EQUIV-TDTG)', () => {
+  const tw = fakeTwitch({ fmp4: true, init: { archive: true }, archive: { lag: 3000 } });
+  const parsed = tw.testApi.parseArchive({ td: 6 }, tw.archivePlaylist('720p60'), 'https://d1.cloudfront.example/abc_streamer_1/720p60/index-dvr.m3u8');
+  assert.equal(parsed.segs.length, 6);
+  assert.equal(last(parsed).pdt + last(parsed).dur * 1000, T0 + 90_000, 'Ende des neuesten Stücks = Zeit des letzten Schreibens');
+  assert.ok(parsed.header.includes('#EXT-X-TARGETDURATION:6'), 'Zieldauer der Live-Playlist');
+  assert.ok(!parsed.header.some((l) => /PLAYLIST-TYPE|ELAPSED|TOTAL-SECS|TDTG/.test(l)), parsed.header.join(' '));
+});
+
+test('Kanal ohne Aufzeichnung: schwarzes Ersatzbild wie bisher, Twitch wird nicht bei jeder Abfrage gefragt', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { none: true } });
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  for (let i = 0; i < 4; i++) {
+    tw.head++;
+    assert.ok(holds(await tw.refresh()) > 0);
+  }
+  assert.equal(tw.archiveCalls, 1, 'einmal gefragt, dann Pause');
+  assert.ok(tw.events.some((e) => e.event === 'backup-result' && e.type === 'archive' && e.error === 'keine Aufzeichnung'));
+  assert.ok(!tw.events.some((e) => e.event === 'archive'));
+});
+
+test('Aufzeichnung in anderem Format als der Stream: nie benutzt (Decoder), schwarzes Ersatzbild', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 0, fmp4: true, pdt: true } });
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head += 5;
+  const p = await tw.refresh();
+  assert.ok(holds(p) > 0);
+  assert.equal(archiveSegs(p).length, 0);
+  assert.ok(tw.events.some((e) => e.event === 'backup-result' && e.type === 'archive' && /anderes Format/.test(e.error)));
+});
+
+test('Aufzeichnung weit hinter live (hängt): nicht benutzt', async () => {
+  const tw = fakeTwitch({ init: { archive: true, timing: { archiveMaxBehind: 30_000 } }, archive: { lag: 45_000 } });
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++;
+  const p = await tw.refresh();
+  assert.ok(holds(p) > 0);
+  assert.equal(archiveSegs(p).length, 0);
+  assert.ok(tw.events.some((e) => e.event === 'backup-result' && e.type === 'archive' && /zu weit hinter live/.test(e.error)));
+});
+
+test('Aufzeichnung: eine werbefreie Live-Sitzung geht vor, auch mitten in der Pause', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 0 }, timing: { lqAdCooldown: 0 } });
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head = 60;
+  let p = await tw.refresh();
+  assert.ok(archiveSegs(p).length > 0, 'erst die Aufzeichnung');
+  tw.ads.delete('autoplay'); // die 360p-Brücke ist wieder werbefrei
+  tw.head++;
+  p = await tw.refresh();
+  assert.match(last(p).uri, /\/autoplay\//, 'live (360p) statt zeitversetzt');
+  assertSmoothTime(p, seen, 'Wechsel zur Brücke');
+  assert.ok(tw.events.some((e) => e.event === 'archive' && e.on === false));
+  assert.ok(tw.events.some((e) => e.event === 'bridge' && e.on));
+});
+
+test('Aufzeichnung abgeschaltet (Ereignis "archive-mode"): schwarzes Ersatzbild, Twitch wird nicht gefragt', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 0 } });
+  tw.send({ event: 'archive-mode', enabled: false });
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head += 5;
+  assert.ok(holds(await tw.refresh()) > 0);
+  assert.equal(tw.archiveCalls, 0);
+  tw.send({ event: 'archive-mode', enabled: true });
+  tw.head++;
+  assert.ok(archiveSegs(await tw.refresh()).length > 0, 'wieder an: die Aufzeichnung übernimmt');
+});
+
+test('Aufzeichnung: anonym mit eigener Geräte-ID gesucht, Token für das VOD, ohne Konto', async () => {
+  const tw = fakeTwitch({ init: { archive: true, freshIdentity: true, authHeader: 'OAuth secret' }, archive: { lag: 0 } });
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head += 5;
+  await tw.refresh();
+  assert.equal(tw.archiveHeaders.Authorization, undefined, 'ohne Anmeldung');
+  assert.equal(tw.vodTokenCalls[0]?.vod, '777');
+  assert.equal(tw.vodTokenCalls[0].headers.Authorization, undefined);
+  assert.notEqual(tw.archiveHeaders['X-Device-Id'], tw.testApi.viewer['X-Device-Id'], 'eigene Geräte-ID');
+});
+
+test('App-Einstellungen: Aufzeichnung an, schon beim Start gesucht (Vorwärmen)', async () => {
+  assert.equal(TWITCH_INIT.archive, true);
+  const tw = fakeTwitch({ prod: true, archive: { lag: 0 }, timing: { prewarmDelay: 5, keepaliveInterval: 60_000 } });
+  await tw.start();
+  await tw.refresh();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(tw.archiveCalls, 1, 'beim Start gesucht');
+  assert.equal(tw.vodUsherCalls, 1, 'Qualitäten der Aufzeichnung schon bekannt');
+  for (const s of PROD_ALL) tw.ads.add(s);
+  tw.head += 5;
+  const p = await tw.refresh();
+  assert.ok(archiveSegs(p).length > 0, 'Aufzeichnung statt schwarz');
+  assert.equal(tw.archiveCalls, 1, 'nicht noch einmal gesucht');
 });
 
 // ---- Token: andere Player-Typen, eigene Geräte-ID, gespeicherte Abfrage ----

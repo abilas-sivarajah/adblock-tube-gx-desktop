@@ -10,6 +10,7 @@ export const TWITCH_INIT = {
   keepalive: true, // vorgewärmte Sitzungen außerhalb von Werbepausen sanft wachhalten (Start-Werbung brennt vor Midrolls ab)
   holdBackups: true, // Ersatz-Sitzungen mit kurzer Start-Werbung offen halten und erneut prüfen statt sofort wegzuwerfen
   freshIdentity: true, // anonyme Ersatz-Sitzungen mit eigener Geräte-ID, nach langer Werbung eine neue
+  archive: true, // statt schwarz: die laufende Aufzeichnung des Streams (werbefrei, ein paar Sekunden hinter live); die App meldet die Einstellung ('archive-mode')
   // Ersatz-Sitzungen (Stand 12/2026): die saubersten Typen zuerst; embed / picture-by-picture tragen oft Werbung
   backupTypes: [
     'channel_home_live',

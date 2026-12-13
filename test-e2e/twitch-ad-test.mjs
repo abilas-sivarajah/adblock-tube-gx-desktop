@@ -134,7 +134,9 @@ const describe = (e, t0) => {
   const at = `+${((e.t - t0) / 1000).toFixed(1).padStart(5)} s`;
   switch (e.event) {
     case 'ad-start': return `${at}  Werbung erkannt`;
-    case 'backup': return `${at}  Ersatz-Sitzung: ${e.type} ${e.res ?? ''}${e.lq ? ' (360p-Brücke)' : ''}${e.forced ? ' – lag zurück, trotzdem genommen' : ''}`;
+    case 'backup': return `${at}  Ersatz-Sitzung: ${e.type} ${e.res ?? ''}${e.lq ? ' (360p-Brücke)' : ''}${e.forced ? ' – lag zurück, trotzdem genommen' : ''}${e.type === 'archive' ? ` (${e.behind} s hinter live)` : ''}`;
+    case 'archive': return e.on ? `${at}  zeitversetzt aus der Aufzeichnung` : `${at}  Aufzeichnung beendet`;
+    case 'archive-wait': return `${at}  Aufzeichnung noch nicht so weit – der Player spielt seinen Puffer`;
     case 'masked': return e.hold ? `${at}  schwarzes Ersatzbild` : `${at}  Werbung verdeckt und stumm`;
     case 'unmasked': return `${at}  Ersatzbild weg`;
     case 'native-back': return `${at}  zurück zur eigenen Sitzung (von ${e.from})`;
@@ -241,6 +243,7 @@ try {
     // Hänger: Zeit, in der das Bild stand, obwohl nicht pausiert
     let stalled = 0;
     let longest = 0;
+    let longestAt = 0;
     let streak = 0;
     let lowMs = 0;
     for (let i = 1; i < samples.length; i++) {
@@ -250,7 +253,10 @@ try {
       if (!b.paused && b.ct - a.ct < 0.02) {
         stalled += dt;
         streak += dt;
-        longest = Math.max(longest, streak);
+        if (streak > longest) {
+          longest = streak;
+          longestAt = i;
+        }
       } else streak = 0;
       if (b.h > 0 && b.h <= 360) lowMs += dt;
     }
@@ -259,6 +265,13 @@ try {
     const real = (last.t - samples[0].t) / 1000;
     console.log(`  Bild stand insgesamt ${(stalled / 1000).toFixed(1)} s (längster Hänger ${(longest / 1000).toFixed(1)} s) · in 360p ${(lowMs / 1000).toFixed(0)} s · gespielt ${played.toFixed(0)} von ${real.toFixed(0)} s`);
     console.log(`  eigene Sitzung wieder ${back.toFixed(0)} s nach Ende der Werbung · Abstand zu live vorher ${from.latency?.toFixed(1)} s, nachher ${last.latency?.toFixed(1)} s · danach ${last.source.replace(/:.*/, '')} ${last.h}p`);
+    if (longest > expect.maxStallMs) {
+      // was der Player rund um den längsten Hänger hatte (alle 0,5 s)
+      const end = samples[longestAt].t;
+      const near = samples.filter((x, i) => i % 2 === 0 && x.t >= end - longest - 3000 && x.t <= end + 2000);
+      console.log('  Hänger im Detail (Zeit · Position · Puffer · Höhe · Quelle):');
+      for (const x of near) console.log(`    +${((x.t - t0) / 1000).toFixed(1).padStart(5)} s  ${x.ct.toFixed(2).padStart(8)}  ${x.ahead.toFixed(1).padStart(5)} s  ${String(x.h).padStart(4)}p  ${x.source.replace(/:.*/, '')}${x.inAd ? ' (Werbung)' : ''} ${x.ranges} Bereich(e)`);
+    }
     const has = (ev, f = () => true) => events.some((e) => e.event === ev && f(e));
     check(has('ad-start'), 'Werbung wurde erkannt');
     check(ended, 'nach der Werbepause läuft wieder die eigene Sitzung');
@@ -268,6 +281,16 @@ try {
     if (expect.hold === true) check(has('masked', (e) => e.hold), 'schwarzes Ersatzbild statt Werbung');
     if (expect.hold === false) check(!has('masked'), 'kein schwarzes Bild, nichts verdeckt');
     if (expect.masked) check(has('masked'), 'Werbung wird verdeckt und stumm geschaltet');
+    if (expect.archive) {
+      // Aufzeichnung des Streams vorhanden: sie trägt die Pause (zeitversetzt) – sonst bleibt nur das Ersatzbild
+      const viaArchive = has('archive', (e) => e.on);
+      const black = expect.archive === 'hold';
+      check(
+        viaArchive || has('masked', (e) => !black || e.hold),
+        viaArchive ? 'die Aufzeichnung übernimmt (zeitversetzt, ohne Werbung)' : `keine Aufzeichnung – ${black ? 'schwarzes Ersatzbild' : 'Werbung verdeckt und stumm'}`,
+      );
+      if (viaArchive) check(has('archive', (e) => !e.on), 'die Aufzeichnung endet mit der Werbepause');
+    }
     if (expect.proxy) {
       // Proxy erreichbar: er übernimmt ohne Werbung – sonst bleibt nur das Ersatzbild
       const viaProxy = has('backup', (e) => e.type === 'proxy');
@@ -305,8 +328,9 @@ try {
       bruecke: () => run('Werbung in allen Sitzungen mit voller Qualität', 'hq', 30, { maxStallMs: 3000, hold: false, backup: true, maxBackSec: 20 }),
       // Alle Twitch-Sitzungen zeigen Werbung: der Proxy (Notlösung) übernimmt
       notloesung: () => run('Werbung bei Twitch überall – Proxy als Notlösung', 'twitch', 24, { maxStallMs: 3500, proxy: true, maxBackSec: 20 }),
-      // Überall Werbung, auch beim Proxy: schwarzes Ersatzbild (MPEG-TS) bzw. verdeckt und stumm (fMP4), danach live weiter
-      ueberall: () => run('Werbung überall', 'all', 24, format === 'mp4' ? { maxStallMs: 3500, masked: true, maxBackSec: 20 } : { maxStallMs: 3500, hold: true, maxBackSec: 20 }),
+      // Überall Werbung, auch beim Proxy: zeitversetzt aus der Aufzeichnung des Streams (werbefrei) – ohne
+      // Aufzeichnung schwarzes Ersatzbild (MPEG-TS) bzw. verdeckt und stumm (fMP4); danach live weiter
+      ueberall: () => run('Werbung überall', 'all', 24, { maxStallMs: 3500, archive: format === 'mp4' ? 'masked' : 'hold', maxBackSec: 20 }),
     };
     for (const name of wantCases) {
       assert.ok(cases[name], `unbekannter Fall: ${name}`);

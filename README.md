@@ -94,8 +94,11 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   anderen Kanal weiter – wie auf twitch.tv (abschaltbar unter Einstellungen → Twitch).
 - **Ohne Werbung:** Der Werbeblocker aus Adblock GX überspringt Werbepausen: Der Stream läuft über eine
   zweite, werbefreie Twitch-Sitzung weiter (sofort in 360p – zwei getrennte Sitzungen als Android- und
-  iOS-App –, dann wieder in voller Qualität). Nur wenn Twitch überall Werbung zeigt, kommt für die Dauer
-  der Werbung ein schwarzes Bild. Zuerst wird die Werbung per Ad-Spoofing als „gesehen“ gemeldet – oft endet
+  iOS-App –, dann wieder in voller Qualität). Zeigt Twitch überall Werbung, läuft der Stream für die Dauer
+  der Werbung **zeitversetzt aus der laufenden Aufzeichnung** weiter – werbefrei, ein paar Sekunden hinter live,
+  danach wieder live (abschaltbar unter Einstellungen → Twitch: „Zeitversetzt weiter statt schwarzem Bild“).
+  Nur wenn der Kanal keine Aufzeichnung hat, kommt ein schwarzes Bild. Zuerst wird die Werbung per
+  Ad-Spoofing als „gesehen“ gemeldet – oft endet
   die Pause dann sofort ohne Wechsel. Abschaltbar unter Einstellungen → Twitch („Werbung als gesehen melden“).
   Ist die Werbung vorbei, geht es **sofort** auf die eigene Sitzung in voller Qualität zurück – auch wenn
   Twitch die Werbestücke noch minutenlang in der Playlist stehen lässt (nach Start-Werbung üblich).

@@ -160,7 +160,8 @@ export class Player {
         bufferBehind: 30,
         retryParameters: { maxAttempts: 3, baseDelay: 400, backoffFactor: 2, timeout: 20000 },
       },
-      manifest: { retryParameters: { maxAttempts: 2, baseDelay: 500, timeout: 20000 } },
+      // updatePeriod: -1 = wie die Playlist es sagt (Dauer ihres letzten Stücks), siehe setUpdatePeriod
+      manifest: { retryParameters: { maxAttempts: 2, baseDelay: 500, timeout: 20000 }, updatePeriod: this.updatePeriod ?? -1 },
       abr: {
         enabled: this.fixedHeight === 0,
         // Gleich in guter Qualität starten (Standard: 1 Mbit/s ≈ 480p); ist die Leitung langsamer, schaltet Shaka herunter
@@ -337,6 +338,7 @@ export class Player {
     this.isLive = stream.kind === 'hls' || (stream.kind === 'twitch' && stream.isLive);
     this.fixedHeight = 0;
     this.maxQuality = maxQuality || 1080;
+    this.updatePeriod = -1;
     this.#configure();
     const speed = this.video.playbackRate;
     this.#dropSabr();
@@ -723,6 +725,18 @@ export class Player {
 
   setMaxQuality(height) {
     this.maxQuality = height;
+    this.#configure();
+  }
+
+  /**
+   * Live-Playlist alle [seconds] s neu laden (-1: so oft, wie es ihr letztes Stück sagt). Für die Aufzeichnung,
+   * aus der der Twitch-Werbeblocker während einer Werbepause liefert: deren Stücke sind 10 s lang – Shaka fragte
+   * dann nur alle 10 s nach und der Puffer liefe zwischendurch leer. Gilt bis zum nächsten Video.
+   */
+  setUpdatePeriod(seconds) {
+    const next = seconds > 0 ? seconds : -1;
+    if (next === (this.updatePeriod ?? -1)) return;
+    this.updatePeriod = next;
     this.#configure();
   }
 }

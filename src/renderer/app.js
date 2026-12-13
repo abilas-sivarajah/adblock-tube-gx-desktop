@@ -2553,7 +2553,7 @@ function toggleRow(label, hint, key) {
     if (key === 'ambientMode') updateAmbient();
     if (key === 'castBanner') renderHero();
     if (key === 'showShorts') renderGuide();
-    if (key === 'twitchAdSpoofing') syncAdBlock(state.settings);
+    if (key === 'twitchAdSpoofing' || key === 'twitchArchive') syncAdBlock(state.settings);
   });
   t.append(input, el('span', 'track'));
   row.append(l, t);
@@ -2717,10 +2717,11 @@ async function renderSettings() {
   f.append(toggleRow('Uhrzeit im Chat', 'Vor jeder Chat-Nachricht die Uhrzeit zeigen (bei vergangenen Streams die Stelle im Video)', 'twitchChatTimestamps'));
   const adRow = el('div', 'set-row');
   const adLabel = el('div', 'label');
-  adLabel.append(el('b', null, 'Twitch-Werbeblocker'), el('span', null, 'Aus Adblock GX: überspringt Werbepausen – der Stream läuft über eine werbefreie zweite Sitzung weiter. Nur wenn Twitch überall Werbung zeigt, kommt so lange ein schwarzes Bild. Immer an.'));
+  adLabel.append(el('b', null, 'Twitch-Werbeblocker'), el('span', null, 'Aus Adblock GX: überspringt Werbepausen – der Stream läuft über eine werbefreie zweite Sitzung weiter. Zeigt Twitch überall Werbung, läuft er zeitversetzt aus der Aufzeichnung weiter (siehe unten), sonst kommt so lange ein schwarzes Bild. Immer an.'));
   adRow.append(adLabel, el('span', 'chip', 'Aktiv'));
   f.append(adRow);
   f.append(toggleRow('Werbung als gesehen melden', 'Ad-Spoofing: meldet Twitch-Werbung sofort als angesehen, damit der Stream ohne Wechsel weiterläuft. Nutzt dein Konto, wenn du angemeldet bist – aus, wenn du das nicht willst; dann übernehmen allein die Ersatz-Sitzungen', 'twitchAdSpoofing'));
+  f.append(toggleRow('Zeitversetzt weiter statt schwarzem Bild', 'Zeigt Twitch überall Werbung, läuft der Stream aus seiner laufenden Aufzeichnung weiter – ohne Werbung, nur ein paar Sekunden hinter live; nach der Werbepause geht es wieder live weiter. Nur bei Kanälen, die ihre Streams aufzeichnen', 'twitchArchive'));
   f.append(proxyRows(s));
   const logRow = el('div', 'set-row');
   const logLabel = el('div', 'label');
@@ -4018,7 +4019,7 @@ let adOverlayTimer = null;
 // zusammengefasst – ohne Playlists, Anfragen (Konto-Header) und Proxy-Zugangsdaten
 const adLog = [];
 const AD_LOG_MAX = 400;
-const AD_LOG_SKIP = new Set(['proxy-fetch', 'proxy-fetch-response', 'fetch-request', 'fetch-response', 'seen-master', 'seen-playlist', 'viewer', 'spoofing', 'proxy', 'stalled', 'page']);
+const AD_LOG_SKIP = new Set(['proxy-fetch', 'proxy-fetch-response', 'fetch-request', 'fetch-response', 'seen-master', 'seen-playlist', 'viewer', 'spoofing', 'archive-mode', 'proxy', 'stalled', 'page']);
 
 function logAdEvent(d) {
   if (!d?.event || AD_LOG_SKIP.has(d.event)) return;
@@ -4044,16 +4045,17 @@ function adLogText() {
   const time = (ms) => new Date(ms).toLocaleTimeString('de-DE', { hour12: false }) + '.' + String(ms % 1000).padStart(3, '0');
   const head = [
     `GX Tube Desktop ${state.info?.version ?? '?'} – Protokoll des Twitch-Werbeblockers, ${new Date().toLocaleString('de-DE')}`,
-    `Proxy: ${s.twitchProxyMode ?? 'fallback'} ${redactProxies(s.twitchProxyUrl) || '(Standard: luminous.dev)'} · Ad-Spoofing: ${s.twitchAdSpoofing !== false ? 'an' : 'aus'} · HEVC/AV1: ${s.twitchEnhanced ? 'an' : 'aus'} · angemeldet: ${Twitch.account()?.loggedIn ? 'ja' : 'nein'}`,
+    `Proxy: ${s.twitchProxyMode ?? 'fallback'} ${redactProxies(s.twitchProxyUrl) || '(Standard: luminous.dev)'} · Ad-Spoofing: ${s.twitchAdSpoofing !== false ? 'an' : 'aus'} · Aufzeichnung: ${s.twitchArchive !== false ? 'an' : 'aus'} · HEVC/AV1: ${s.twitchEnhanced ? 'an' : 'aus'} · angemeldet: ${Twitch.account()?.loggedIn ? 'ja' : 'nein'}`,
     isTwitch(state.video) ? `Twitch: ${state.video.channelLogin || state.video.id}` : 'Gerade kein Twitch-Stream offen',
     '',
   ];
   return head.concat(adLog.map((e) => `${time(e.at)} ${e.line}${e.n > 1 ? ` (${e.n}×, bis ${time(e.last)})` : ''}`)).join('\n');
 }
 
-/** Einstellungen des Werbeblockers: Ad-Spoofing und Playlist-Proxy. */
+/** Einstellungen des Werbeblockers: Ad-Spoofing, Aufzeichnung statt schwarz und Playlist-Proxy. */
 function syncAdBlock(s) {
   notifyAdBlock({ event: 'spoofing', enabled: s?.twitchAdSpoofing !== false });
+  notifyAdBlock({ event: 'archive-mode', enabled: s?.twitchArchive !== false });
   notifyAdBlock({ event: 'proxy', mode: s?.twitchProxyMode ?? 'fallback', url: s?.twitchProxyUrl ?? '' });
 }
 
@@ -4087,23 +4089,23 @@ function bindAdBlock() {
     // nur Werbung der eigenen Sitzung zählen – nicht die Start-Werbung der Ersatz-Sitzungen (auch außerhalb von Pausen)
     else if (d.event === 'ad-spoofed' && !d.backup) state.adsSpoofed = (state.adsSpoofed ?? 0) + (Number(d.count) || 1);
     else if (d.event === 'ad-summary') console.info('[twitch-werbung]', JSON.stringify(d));
-    else if (d.event === 'masked') showMaskedOverlay(Boolean(d.hold), Number(d.endsAt) || 0);
+    else if (d.event === 'masked') showMaskedOverlay(Boolean(d.hold), Number(d.endsAt) || 0, Boolean(d.archive));
     else if (d.event === 'unmasked' || d.event === 'ad-end') hideAdOverlay();
     else if (d.event === 'bridge') {
       if (d.on) showAdOverlay('Werbepause übersprungen – kurz in niedrigerer Qualität.', false, true);
+      else hideAdOverlay();
+    } else if (d.event === 'archive') {
+      // Aufzeichnung: 10-s-Stücke – Shaka würde die Playlist sonst nur alle 10 s neu laden und der Puffer liefe leer
+      player.setUpdatePeriod(d.on ? 2 : -1);
+      if (d.on) showArchiveOverlay(Number(d.endsAt) || 0);
       else hideAdOverlay();
     }
   });
 }
 
-function showMaskedOverlay(hold, endsAt) {
-  const base = hold ? 'Twitch zeigt gerade überall Werbung' : 'Werbung läuft im Hintergrund stumm';
-  const renderText = () => {
-    const left = endsAt ? Math.ceil((endsAt - Date.now()) / 1000) : 0;
-    return left > 0 && left <= 600 ? `${base} – noch ca. ${left} s …` : `${base} – gleich geht's ${hold ? 'live ' : ''}weiter.`;
-  };
-  showAdOverlay(renderText(), !hold, false);
-  clearInterval(adOverlayTimer);
+/** Text mit Countdown bis [endsAt] (Ende der Werbepause laut Twitch), jede Sekunde neu. */
+function countdownOverlay(renderText, endsAt, mute, small) {
+  showAdOverlay(renderText(), mute, small);
   if (endsAt > Date.now()) {
     adOverlayTimer = setInterval(() => {
       if ($('adOverlay').hidden) {
@@ -4118,6 +4120,31 @@ function showMaskedOverlay(hold, endsAt) {
       }
     }, 1000);
   }
+}
+
+const secondsLeft = (endsAt) => {
+  const left = endsAt ? Math.ceil((endsAt - Date.now()) / 1000) : 0;
+  return left > 0 && left <= 600 ? left : 0;
+};
+
+/** [archive]: die Aufzeichnung ist schon da, hat aber noch nicht aufgeholt – gleich geht es zeitversetzt weiter. */
+function showMaskedOverlay(hold, endsAt, archive = false) {
+  const base = hold ? 'Twitch zeigt gerade überall Werbung' : 'Werbung läuft im Hintergrund stumm';
+  const next = archive ? "gleich geht's zeitversetzt aus der Aufzeichnung weiter." : `gleich geht's ${hold ? 'live ' : ''}weiter.`;
+  const renderText = () => {
+    const left = secondsLeft(endsAt);
+    return left && !archive ? `${base} – noch ca. ${left} s …` : `${base} – ${next}`;
+  };
+  countdownOverlay(renderText, endsAt, !hold, false);
+}
+
+/** Werbung überall: der Stream läuft aus der laufenden Aufzeichnung weiter – kleiner Hinweis, das Bild bleibt frei. */
+function showArchiveOverlay(endsAt) {
+  const renderText = () => {
+    const left = secondsLeft(endsAt);
+    return `Werbepause${left ? ` (noch ca. ${left} s)` : ''} – der Stream läuft so lange zeitversetzt aus der Aufzeichnung.`;
+  };
+  countdownOverlay(renderText, endsAt, false, true);
 }
 
 function showAdOverlay(text, mute, small = false) {
