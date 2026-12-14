@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { createHash } from 'node:crypto';
 import { TWITCH_INIT } from '../scripts/twitch-init.mjs';
 
 const SRC = fs.readFileSync(new URL('../third_party/adblock-gx/twitch_worker.js', import.meta.url), 'utf8');
@@ -11,6 +12,12 @@ const HOLD = fs.readFileSync(new URL('../third_party/adblock-gx/twitch_hold.ts',
 const T0 = 1_792_872_000_000;
 const ALL_HQ = ['popout', 'frontpage', 'mobile_web', 'site'];
 const TV_CLIENT = 'ue6666qo983tsx6so1t0vnawi233wa';
+// die laufende Aufzeichnung auf dem VOD-CDN, wie Twitch sie ablegt: <sha1(Name), 20 Zeichen>_<Name>, Name = Login_Sendung_Startsekunde
+const CDN_HOST = 'dvod0test.cloudfront.net';
+const cdnDir = (offset = 0) => {
+  const name = `streamer_1_${T0 / 1000 + offset}`;
+  return `${createHash('sha1').update(name).digest('hex').slice(0, 20)}_${name}`;
+};
 
 /** Nachgebautes Twitch: jede Sitzung (playerType) hat ihre eigene Playlist, mit oder ohne Werbung. */
 function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof = false, slowSpoofMs = 0, clearAfterSpoofMs = 0, timing = undefined, fmp4 = false, adFmp4 = false,
@@ -20,9 +27,10 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
   // slow: Sitzungen (playerType), deren Token-Anfrage hängt · tagsOnly: nur noch die Werbe-Markierung im Fenster
   // fmp4: Kanal in fMP4 (alle Stücke) · adFmp4: nur die Werbestücke in fMP4 (wie bei Twitch in MPEG-TS-Kanälen)
   // archive: laufende Aufzeichnung (10-s-Stücke) { lag: ms hinter dem Live-Ende, fmp4, pdt (Zeitstempel, Standard: nur
-  //   MPEG-TS wie bei Twitch), none: Kanal zeichnet nicht auf, ended: Aufzeichnung beendet } – ohne: Kanal zeichnet nicht auf
+  //   MPEG-TS wie bei Twitch), none: Kanal zeichnet nicht auf, ended: Aufzeichnung beendet, hidden: Twitch verlinkt sie nicht
+  //   (kein archiveVideo), sie liegt nur auf dem CDN – cdnOffset: s Versatz ihres Startzeitpunkts, cdnMissing: Qualitäten, die ihr fehlen } – ohne: Kanal zeichnet nicht auf
   const tw = { head: 50, ads: new Set(), tailLive: new Set(), tagsOnly: new Set(), slow: new Map(), adDuration: 30, adStart: T0, lag: {}, adFromOf: {}, tokens: [], tokenCalls: [], spoofCalls: [], proxyCalls: [], proxyCallTimes: [], usherCalls: 0, events: [], proxies,
-    archive, archiveCalls: 0, vodTokenCalls: [], vodUsherCalls: 0, archiveFetches: 0, channels: [] };
+    archive, archiveCalls: 0, vodTokenCalls: [], vodUsherCalls: 0, archiveFetches: 0, cdnFetches: [], channels: [] };
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const offsetOf = (s) => [...s].reduce((a, c) => a + c.charCodeAt(0), 0) * 10; // jede Sitzung nummeriert anders
   tw.playlist = (session) => {
@@ -101,8 +109,10 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
       } else if (parsed.query?.includes('archiveVideo')) {
         tw.archiveCalls++;
         tw.archiveHeaders = init.headers;
-        const has = tw.archive && !tw.archive.none;
-        body = JSON.stringify({ data: { user: { stream: { id: '1', archiveVideo: has ? { id: '777' } : null } } } });
+        const has = tw.archive && !tw.archive.none && !tw.archive.hidden;
+        // die letzte Aufzeichnung des Kanals verrät den CDN-Host
+        const videos = { edges: tw.archive?.hidden ? [{ node: { seekPreviewsURL: `https://${CDN_HOST}/0123456789abcdef0123_streamer_0_1792000000/storyboards/5-info.json` } }] : [] };
+        body = JSON.stringify({ data: { user: { stream: { id: '1', createdAt: new Date(T0).toISOString(), archiveVideo: has ? { id: '777' } : null }, videos } } });
       } else if (parsed.variables?.isVod) {
         tw.vodTokenCalls.push({ vod: parsed.variables.vodID, headers: init.headers });
         body = JSON.stringify({ data: { videoPlaybackAccessToken: { value: 'vod', signature: 'sig' } } });
@@ -124,6 +134,16 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
     } else if (url.startsWith(ARCHIVE_BASE)) {
       tw.archiveFetches++;
       body = tw.archivePlaylist(url.slice(ARCHIVE_BASE.length).split('/')[0]);
+    } else if (/^https:\/\/[a-z0-9-]+\.cloudfront\.net\//.test(url)) {
+      // der VOD-CDN: nur unter dem richtigen Pfad, sonst 403 wie bei Twitch
+      tw.cdnFetches.push(url);
+      const m = url.match(/^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/index-dvr\.m3u8$/);
+      const a = tw.archive;
+      if (!a?.hidden || !m || m[1] !== CDN_HOST || m[2] !== cdnDir(a.cdnOffset ?? 0) || (a.cdnMissing ?? []).includes(m[3])) {
+        return new Response('<Error>AccessDenied</Error>', { status: 403 });
+      }
+      tw.archiveFetches++;
+      body = tw.archivePlaylist(m[3]);
     }
     else if (url.includes('/v1/playlist/')) {
       const session = url.split('/').pop().replace(/-(720|480)\.m3u8$/, '');
@@ -847,6 +867,75 @@ test('Werbung überall: der Stream läuft zeitversetzt aus der Aufzeichnung weit
   assert.ok(sum?.sources.archive > 0, JSON.stringify(sum));
 });
 
+test('Nach der Aufzeichnung erst eine Sitzung, die selbst hinter live liegt: der Rest der doppelten Sekunden beim Wechsel zurück', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 3000 }, timing: { archiveRefresh: 0, lqAdCooldown: 0 } });
+  tw.head = 53;
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++;
+  await tw.refresh();
+  tw.head = 57;
+  let p = await tw.refresh();
+  assert.ok(archiveSegs(p).length > 0, 'Aufzeichnung übernimmt');
+  let seq = last(p).seq;
+  // die 360p-Brücke wird werbefrei, liegt aber selbst 2 s hinter live: sie reicht nur bis 112 s
+  tw.lag.autoplay = 1;
+  tw.ads.delete('autoplay');
+  tw.head++;
+  p = await tw.refresh();
+  assertSmoothTime(p, seen, 'Brücke');
+  const tl = tw.testApi.contexts.get('live:streamer').tl;
+  // die Aufzeichnung kam bis 110 s, 6 s davon doppelt: die Brücke springt nur 2 s vor (ihr neuestes Stück)
+  assert.match(p.segs.find((s) => s.seq > seq)?.uri ?? '', /\/autoplay\/56\.ts$/);
+  assert.equal(tl.debt, 4000, 'der Rest bleibt gemerkt');
+  seq = last(p).seq;
+  tw.ads.clear();
+  let back = null, before = null;
+  for (let i = 0; i < 3 && !back; i++) {
+    tw.head++;
+    p = await tw.refresh();
+    assertSmoothTime(p, seen, 'zurück');
+    back = p.segs.find((s) => s.seq > seq && /\/native\//.test(s.uri));
+    before = p.segs.filter((s) => s.seq > seq && s !== back && (!back || s.seq < back.seq)).at(-1) ?? before;
+    seq = back ? seq : last(p).seq;
+  }
+  // die Brücke kam bis 118 s, 4 s Rest: die eigene Sitzung (bis 122 s) geht bei 120 s weiter statt bei 118 s
+  assert.match(before?.uri ?? '', /\/autoplay\/58\.ts$/);
+  assert.match(back?.uri ?? '', /\/native\/60\.ts$/, 'der Rest wird beim Wechsel zurück übersprungen, so weit sie reicht');
+  assert.equal(tl.debt, 0, 'die eigene Sitzung ist am Live-Ende: weiter vor geht es nicht, nichts mehr nachzuholen');
+});
+
+test('Werbung schon beim Öffnen (Preroll), überall: erst kurz schwarz, dann die Aufzeichnung, danach live am Live-Ende', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 3000 }, timing: { archiveRefresh: 0 } });
+  tw.head = 53;
+  for (const s of EVERYONE) tw.ads.add(s);
+  await tw.start();
+  const seen = new Map();
+  let p = await tw.refresh();
+  assert.ok(holds(p) > 0, 'die Aufzeichnung wird erst gesucht: schwarz');
+  assertSmoothTime(p, seen, 'Start');
+  tw.head = 55;
+  p = await tw.refresh();
+  // noch nichts gesehen: ab dem zweitneuesten Stück der Aufzeichnung (80 s, Live-Ende 110 s) – Vorlauf, damit sie nicht gleich leerläuft
+  assert.match(archiveSegs(p)[0]?.uri ?? '', /\/720p60\/8\.ts$/);
+  assertSmoothTime(p, seen, 'Aufzeichnung');
+  assert.ok(tw.events.some((e) => e.event === 'archive' && e.on));
+  for (let i = 0; i < 3; i++) {
+    tw.head += 2;
+    assertSmoothTime(await tw.refresh(), seen, 'Aufzeichnung');
+  }
+  const seq = last(p).seq;
+  tw.ads.clear();
+  tw.head = 63;
+  p = await tw.refresh();
+  assertSmoothTime(p, seen, 'zurück');
+  assert.equal(p.segs.find((s) => s.seq > seq && /\/native\//.test(s.uri))?.uri, 'https://video-edge.example/native/62.ts', 'gleich ans Live-Ende');
+  assert.equal(tw.testApi.contexts.get('live:streamer').tl.debt, 0, 'am Live-Ende bleibt nichts nachzuholen');
+  assert.ok(tw.events.some((e) => e.event === 'native-back' && e.from === 'archive'));
+});
+
 test('Aufzeichnung noch nicht so weit und der Puffer reicht nicht: kurz schwarz, dann die Aufzeichnung, danach live', async () => {
   const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 3000 }, timing: { archiveRefresh: 0, archiveKeep: 30 } });
   tw.head = 53;
@@ -933,6 +1022,46 @@ test('Kanal ohne Aufzeichnung: schwarzes Ersatzbild wie bisher, Twitch wird nich
   assert.equal(tw.archiveCalls, 1, 'einmal gefragt, dann Pause');
   assert.ok(tw.events.some((e) => e.event === 'backup-result' && e.type === 'archive' && e.error === 'keine Aufzeichnung'));
   assert.ok(!tw.events.some((e) => e.event === 'archive'));
+  const probes = tw.cdnFetches.length;
+  assert.ok(probes > 0 && probes <= 6, `auf dem CDN nur kurz nachgesehen (${probes})`);
+  tw.head++;
+  await tw.refresh();
+  assert.equal(tw.cdnFetches.length, probes, 'und nicht bei jeder Abfrage wieder');
+});
+
+test('Twitch verlinkt die laufende Aufzeichnung nicht (kein archiveVideo): sie kommt direkt vom VOD-CDN', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 0, hidden: true, cdnOffset: -1 }, timing: { archiveRefresh: 0 } });
+  tw.head = 54;
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, 'vorher');
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head = 55;
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0, 'kein schwarzes Bild');
+  assert.equal(last(p).uri, `https://${CDN_HOST}/${cdnDir(-1)}/720p60/10.ts`, 'Host der letzten Aufzeichnung, Startsekunde eine daneben gefunden, gleiche Qualität');
+  assert.ok(!p.segs.some((s) => s.ad && !s.uri.startsWith(HOLD_URI)), 'nie die Werbung');
+  assertSmoothTime(p, seen, 'Wechsel');
+  assert.ok(tw.events.some((e) => e.event === 'archive' && e.on));
+  assert.ok(tw.events.some((e) => e.event === 'backup-result' && e.type === 'archive' && e.result === 'frei' && e.cdn), 'im Protokoll: vom CDN');
+  assert.equal(tw.vodTokenCalls.length, 0, 'ohne VOD-Token');
+  assert.ok(tw.cdnFetches.every((u) => u.startsWith(`https://${CDN_HOST}/`)), 'nur beim Host des Kanals gesucht');
+  // läuft weiter, ohne neu zu suchen
+  tw.head += 5;
+  assert.match(last(await tw.refresh()).uri, /\/720p60\/11\.ts$/);
+  assert.equal(tw.archiveCalls, 1);
+});
+
+test('Aufzeichnung vom CDN ohne die Qualität des Players: gleich die nächstniedrigere', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 0, hidden: true, cdnMissing: ['720p60'] } });
+  tw.head = 54;
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head = 55;
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0, 'kein schwarzes Bild');
+  assert.equal(last(p).uri, `https://${CDN_HOST}/${cdnDir(0)}/480p30/10.ts`);
 });
 
 test('Aufzeichnung in anderem Format als der Stream: nie benutzt (Decoder), schwarzes Ersatzbild', async () => {

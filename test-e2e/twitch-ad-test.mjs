@@ -9,7 +9,7 @@
 //
 //   npm run test:twitch-ads                 beide Formate, alle Fälle
 //   AD_FORMAT=mp4 npm run test:twitch-ads   nur ein Format (ts | mp4)
-//   AD_CASES=bruecke,ueberall npm run …     nur einzelne Fälle (eigene | bruecke | notloesung | ueberall)
+//   AD_CASES=bruecke,ueberall npm run …     nur einzelne Fälle (eigene | bruecke | notloesung | ueberall | oeffnen)
 //   AD_CHANNEL=<login>                      bestimmter Kanal statt der meistgesehenen
 //
 // Das Fenster bleibt unsichtbar und ohne Ton.
@@ -126,7 +126,8 @@ function installProbe() {
     const c = [...(window.__abTwitchTest?.contexts.values() ?? [])].findLast((x) => x.tl);
     // Abstand zu live: Zeitstempel des letzten Stücks, das der Player bekam, minus was noch im Puffer liegt
     const latency = c?.tl?.lastEnd ? (Date.now() - (c.tl.lastEnd - ahead * 1000)) / 1000 : null;
-    window.__samples.push({ t: Date.now(), ct: v.currentTime, h: v.videoHeight, paused: v.paused, ahead, latency, source: c?.tl?.source ?? '', inAd: Boolean(c?.inAd), ranges: v.buffered.length });
+    window.__samples.push({ t: Date.now(), ct: v.currentTime, h: v.videoHeight, paused: v.paused, ahead, latency, source: c?.tl?.source ?? '', inAd: Boolean(c?.inAd), ranges: v.buffered.length,
+      rs: v.readyState, rate: v.playbackRate, list: Array.from({ length: v.buffered.length }, (_, i) => v.buffered.start(i).toFixed(2) + '–' + v.buffered.end(i).toFixed(2)).join(' ') });
   }, 250);
 }
 
@@ -221,7 +222,11 @@ try {
     const from = await state();
     const t0 = Date.now();
     const until = t0 + adSec * 1000;
-    await win.evaluate((x) => Object.assign(window.__adSim, { ads: window.__adSim.ads + 1, ...x }), { mode, since: t0, until });
+    // reopen: Werbung schon beim Öffnen (Preroll) – alle Stücke im Fenster sind Werbung, dann den Stream neu öffnen
+    await win.evaluate((x) => Object.assign(window.__adSim, { ads: window.__adSim.ads + 1, ...x }), { mode, since: expect.reopen ? t0 - 60_000 : t0, until });
+    if (expect.reopen) {
+      await win.evaluate((channel) => window.gx.play({ id: `twitch:${channel}`, title: '', channelName: channel, channelLogin: channel, isLive: true, durationSec: -1 }), expect.reopen);
+    }
     // bis die Werbepause vorbei ist und der Player wieder die eigene Sitzung hat
     const deadline = Date.now() + (adSec + 80) * 1000;
     let ended = false;
@@ -246,11 +251,16 @@ try {
     let longestAt = 0;
     let streak = 0;
     let lowMs = 0;
+    const bySource = new Map(); // Quelle -> { real, stalled } in ms
     for (let i = 1; i < samples.length; i++) {
       const a = samples[i - 1];
       const b = samples[i];
       const dt = b.t - a.t;
+      const src = bySource.get(b.source.replace(/:.*/, '')) ?? { real: 0, stalled: 0 };
+      bySource.set(b.source.replace(/:.*/, ''), src);
+      src.real += dt;
       if (!b.paused && b.ct - a.ct < 0.02) {
+        src.stalled += dt;
         stalled += dt;
         streak += dt;
         if (streak > longest) {
@@ -265,12 +275,13 @@ try {
     const real = (last.t - samples[0].t) / 1000;
     console.log(`  Bild stand insgesamt ${(stalled / 1000).toFixed(1)} s (längster Hänger ${(longest / 1000).toFixed(1)} s) · in 360p ${(lowMs / 1000).toFixed(0)} s · gespielt ${played.toFixed(0)} von ${real.toFixed(0)} s`);
     console.log(`  eigene Sitzung wieder ${back.toFixed(0)} s nach Ende der Werbung · Abstand zu live vorher ${from.latency?.toFixed(1)} s, nachher ${last.latency?.toFixed(1)} s · danach ${last.source.replace(/:.*/, '')} ${last.h}p`);
+    console.log('  nach Quelle: ' + [...bySource].map(([k, v]) => `${k || '?'} ${(v.real / 1000).toFixed(1)} s (stand ${(v.stalled / 1000).toFixed(1)} s)`).join(' · '));
     if (longest > expect.maxStallMs) {
       // was der Player rund um den längsten Hänger hatte (alle 0,5 s)
       const end = samples[longestAt].t;
       const near = samples.filter((x, i) => i % 2 === 0 && x.t >= end - longest - 3000 && x.t <= end + 2000);
       console.log('  Hänger im Detail (Zeit · Position · Puffer · Höhe · Quelle):');
-      for (const x of near) console.log(`    +${((x.t - t0) / 1000).toFixed(1).padStart(5)} s  ${x.ct.toFixed(2).padStart(8)}  ${x.ahead.toFixed(1).padStart(5)} s  ${String(x.h).padStart(4)}p  ${x.source.replace(/:.*/, '')}${x.inAd ? ' (Werbung)' : ''} ${x.ranges} Bereich(e)`);
+      for (const x of near) console.log(`    +${((x.t - t0) / 1000).toFixed(1).padStart(5)} s  ${x.ct.toFixed(2).padStart(8)}  ${x.ahead.toFixed(1).padStart(5)} s  ${String(x.h).padStart(4)}p  ${x.source.replace(/:.*/, '')}${x.inAd ? ' (Werbung)' : ''} ${x.ranges} Bereich(e) · readyState ${x.rs} · Rate ${x.rate}${x.paused ? ' · pausiert' : ''} · ${x.list}`);
     }
     const has = (ev, f = () => true) => events.some((e) => e.event === ev && f(e));
     check(has('ad-start'), 'Werbung wurde erkannt');
@@ -297,14 +308,15 @@ try {
       check(viaProxy ? !has('masked') : has('masked'), viaProxy ? 'Notlösung: der Proxy übernimmt, nichts verdeckt' : 'Proxy nicht erreichbar – Werbung verdeckt');
     }
     if (expect.maxBackSec !== undefined) check(ended && back <= expect.maxBackSec, `zügig zurück zur eigenen Sitzung (${back.toFixed(0)} s nach Ende der Werbung, erlaubt ${expect.maxBackSec} s)`);
-    if (from.latency != null && last.latency != null) check(last.latency - from.latency <= 5, `nicht weiter hinter live als vorher (${(last.latency - from.latency).toFixed(1)} s dazu, erlaubt 5 s)`);
+    // neu geöffnet: kein Vorher zum Vergleichen
+    if (!expect.reopen && from.latency != null && last.latency != null) check(last.latency - from.latency <= 5, `nicht weiter hinter live als vorher (${(last.latency - from.latency).toFixed(1)} s dazu, erlaubt 5 s)`);
   }
 
   // Kanäle: die meistgesehenen (stabile Quellen), je einer pro Format
   const wantFormats = (process.env.AD_FORMAT ?? 'ts,mp4').split(',').map((s) => s.trim()).filter(Boolean);
   const candidates = process.env.AD_CHANNEL ? [process.env.AD_CHANNEL] : (await win.evaluate(() => window.gx.twitchStreams(''))).items.slice(0, 14).map((s) => s.channelLogin);
   assert.ok(candidates.length, 'kein Live-Kanal gefunden');
-  const wantCases = (process.env.AD_CASES ?? 'eigene,bruecke,notloesung,ueberall').split(',').map((s) => s.trim()).filter(Boolean);
+  const wantCases = (process.env.AD_CASES ?? 'eigene,bruecke,notloesung,ueberall,oeffnen').split(',').map((s) => s.trim()).filter(Boolean);
   const done = new Set();
   let n = 0;
   for (const login of candidates) {
@@ -331,6 +343,8 @@ try {
       // Überall Werbung, auch beim Proxy: zeitversetzt aus der Aufzeichnung des Streams (werbefrei) – ohne
       // Aufzeichnung schwarzes Ersatzbild (MPEG-TS) bzw. verdeckt und stumm (fMP4); danach live weiter
       ueberall: () => run('Werbung überall', 'all', 24, { maxStallMs: 3500, archive: format === 'mp4' ? 'masked' : 'hold', maxBackSec: 20 }),
+      // Dasselbe schon beim Öffnen des Streams (Preroll); das Laden selbst zählt mit, daher mehr Zeit bis zum ersten Bild
+      oeffnen: () => run('Werbung schon beim Öffnen, überall', 'all', 24, { maxStallMs: 6000, archive: format === 'mp4' ? 'masked' : 'hold', maxBackSec: 20, reopen: login }),
     };
     for (const name of wantCases) {
       assert.ok(cases[name], `unbekannter Fall: ${name}`);

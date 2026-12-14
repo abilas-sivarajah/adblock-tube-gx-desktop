@@ -97,7 +97,8 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   iOS-App –, dann wieder in voller Qualität). Zeigt Twitch überall Werbung, läuft der Stream für die Dauer
   der Werbung **zeitversetzt aus der laufenden Aufzeichnung** weiter – werbefrei, ein paar Sekunden hinter live,
   danach wieder live (abschaltbar unter Einstellungen → Twitch: „Zeitversetzt weiter statt schwarzem Bild“).
-  Nur wenn der Kanal keine Aufzeichnung hat, kommt ein schwarzes Bild. Zuerst wird die Werbung per
+  Das klappt auch bei Kanälen, bei denen Twitch die Aufzeichnung während des Streams versteckt. Nur wenn der
+  Kanal gar keine Aufzeichnung speichert, kommt ein schwarzes Bild. Zuerst wird die Werbung per
   Ad-Spoofing als „gesehen“ gemeldet – oft endet
   die Pause dann sofort ohne Wechsel. Abschaltbar unter Einstellungen → Twitch („Werbung als gesehen melden“).
   Ist die Werbung vorbei, geht es **sofort** auf die eigene Sitzung in voller Qualität zurück – auch wenn

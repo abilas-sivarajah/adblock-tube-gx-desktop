@@ -7,6 +7,7 @@ import { attachSabr } from './sabr.js';
 import { videoTrackId, videoTrafFirst } from './mp4-fix.js';
 import { parseEmsgSegmentMetadata } from './vendor/googlevideo.js';
 import { audioRenditions, firstSegment, isPackedAdts, markPackedAudio, unmarkSegmentUrl } from './packed-audio.js';
+import { bufferedRanges, smallGapTarget } from './gap-jump.js';
 
 // Ist die Tonspur (Playlist-Adresse) "packed audio"? Einmal je Tonspur anhand des ersten Stücks geprüft
 const packedAudio = new Map();
@@ -77,6 +78,7 @@ export class Player {
     this.shaka = null;
     this.sabr = null; // SABR-Adapter des aktuellen Videos (nur bei kind 'sabr')
     this.stallTimer = null;
+    this.gapAt = { t: -1, since: 0 }; // wo und seit wann das Bild vor einer kleinen Lücke steht (#jumpSmallGap)
     this.videoId = null;
     this.mutedBySponsor = false; // ein SponsorBlock-Abschnitt ist gerade stumm geschaltet
     this.forcedMute = new Set(); // Gründe, aus denen das Video stumm bleibt ('ad', 'sponsor')
@@ -147,6 +149,7 @@ export class Player {
       if (now - this.lastReport >= REPORT_EVERY_MS) this.report();
     });
     v.addEventListener('volumechange', () => this.report(true));
+    setInterval(() => this.#jumpSmallGap(), 250);
     v.addEventListener('ratechange', () => this.report(true));
     v.addEventListener('seeked', () => this.report(true));
     v.addEventListener('durationchange', () => this.report(true));
@@ -726,6 +729,24 @@ export class Player {
   setMaxQuality(height) {
     this.maxQuality = height;
     this.#configure();
+  }
+
+  /**
+   * Twitch live: steht das Bild länger als einen Moment vor einer kleinen Lücke im Puffer, über sie springen –
+   * Shaka tut das nahe am Live-Ende nicht (siehe gap-jump.js), etwa während der Aufzeichnung in einer Werbepause.
+   */
+  #jumpSmallGap() {
+    const v = this.video;
+    const stuck = this.kind === 'twitch' && this.isLive && Boolean(this.token) && !v.paused && !v.seeking && v.readyState > 0 && v.readyState <= 2;
+    if (!stuck || v.currentTime !== this.gapAt.t) {
+      this.gapAt = { t: stuck ? v.currentTime : -1, since: Date.now() };
+      return;
+    }
+    if (Date.now() - this.gapAt.since < 750) return; // Shaka zuerst
+    const to = smallGapTarget(bufferedRanges(v.buffered), v.currentTime);
+    if (to === null) return;
+    this.gapAt = { t: -1, since: 0 };
+    v.currentTime = to;
   }
 
   /**

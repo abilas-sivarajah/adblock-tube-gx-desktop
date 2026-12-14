@@ -589,7 +589,8 @@
                        fps: parseFloat(attr(lines[i], 'FRAME-RATE')) || 0,
                        height: parseInt(res.split('x')[1] || '0', 10),
                        family: codecFamily(attr(lines[i], 'CODECS')),
-                       name: attr(lines[i], 'IVS-NAME') || attr(lines[i], 'STABLE-VARIANT-ID')});
+                       name: attr(lines[i], 'IVS-NAME') || attr(lines[i], 'STABLE-VARIANT-ID'),
+                       group: attr(lines[i], 'VIDEO')});
         }
         return list;
     }
@@ -742,7 +743,7 @@
     function newTimeline(source) {
         return {source: source, switched: false, epoch: 0, offset: 0, dsShift: 0, boundary: -Infinity,
                 lastOut: -1, lastDs: 0, lastEnd: 0, lastHoldAt: 0, holdSeq: 0, hist: new Map(),
-                pdtShift: 0, outEnd: 0, contentEnd: 0, debt: 0, texts: new Map()};
+                pdtShift: 0, outEnd: 0, contentEnd: 0, debt: 0, liveEnd: 0, texts: new Map()};
     }
 
     // The first segment of `segs` the player does not have yet (by time), or null if there is none.
@@ -801,8 +802,16 @@
                 // it begins. What comes twice, and the black before, the player is now behind live in addition.
                 if (cand.pdt !== null) tl.lastEnd = cand.pdt;
                 tl.debt = Math.min(T.archiveMaxDebt, tl.debt + Math.max(0, tl.pdtShift - shift));
+            } else if (tl.debt > 0 && cand.pdt !== null && tl.lastEnd) {
+                // made up by align as far as this source reaches. One behind live itself (e.g. a proxy) may not
+                // reach far enough: the rest at the next change, mostly back to the player's own session. At
+                // the live edge there is nothing left to make up.
+                const newest = segs[segs.length - 1];
+                const behind = newest.pdt !== null && tl.liveEnd > 0 && newest.pdt + newest.dur * 1000 < tl.liveEnd - 1000;
+                tl.debt = behind ? Math.max(0, tl.debt - Math.max(0, cand.pdt - tl.lastEnd)) : 0;
+                if (tl.debt < 1000) tl.debt = 0;
             } else {
-                tl.debt = 0;  // made up by align
+                tl.debt = 0;
             }
         }
         return true;
@@ -1333,14 +1342,22 @@
     // Twitch records a live stream while it runs (the archive VOD, if the channel keeps recordings). Its
     // playlist holds the whole broadcast in 10 s segments, a few seconds behind the live edge, without the
     // ads stitched into the live playlists. Looked up anonymously, with a device ID of its own; with the
-    // viewer's login only if Twitch keeps the recording for subscribers.
-    const ARCHIVE_QUERY = 'query ArchiveVideo($login: String!) { user(login: $login) { stream { id archiveVideo { id } } } }';
+    // viewer's login only if Twitch keeps the recording for subscribers. Some channels have Twitch hide
+    // the recording while they are live (no archiveVideo, Dec 2026) - it is written all the same, on the
+    // VOD CDN under a path of login, broadcast ID and start time; the host is that of the channel's last
+    // recording. Only its newest segments are ever handed on: what is live right now.
+    const ARCHIVE_QUERY = 'query ArchiveVideo($login: String!) { user(login: $login) { stream { id createdAt archiveVideo { id } } ' +
+                          'videos(first: 1, type: ARCHIVE, sort: TIME) { edges { node { seekPreviewsURL } } } } }';
     const ARCHIVE_TAIL = 6;  // the recording's newest segments handed on
+    // VOD CDN hosts seen in Dec 2026, for a channel without a recording of its own to tell its host
+    const ARCHIVE_HOSTS = ['d2nvs31859zcd8.cloudfront.net', 'd2vi6trrdongqn.cloudfront.net', 'd3fi1amfgojobc.cloudfront.net',
+                           'd3stzm2eumvgb4.cloudfront.net', 'd1m7jfoe9zdc1j.cloudfront.net', 'dgeft87wbj63p.cloudfront.net'];
+    const ARCHIVE_HOST = /^[a-z0-9-]+\.cloudfront\.net$/i;  // the app lets the player read these (CORS)
 
     function archiveState(ctx) {
         if (!ctx.archive) {
-            ctx.archive = {id: 'archive:' + (++sessionSeq), vod: null, variants: null, retryAt: 0, errors: 0,
-                           opening: null, texts: new Map(), last: null, pending: false};
+            ctx.archive = {id: 'archive:' + (++sessionSeq), key: null, vod: null, cdn: false, variants: null, retryAt: 0,
+                           errors: 0, opening: null, texts: new Map(), last: null, pending: false};
         }
         return ctx.archive;
     }
@@ -1349,6 +1366,11 @@
         if (a.last === result) return;  // only changes
         a.last = result;
         report('backup-result', Object.assign({type: 'archive', result: result}, extra || {}));
+    }
+
+    // what the log tells about the recording: Twitch's video ID, or that it was found on the CDN
+    function archiveInfo(a, extra) {
+        return Object.assign(a.cdn ? {cdn: true} : {vod: a.vod}, extra || {});
     }
 
     async function archiveToken(ctx, vod, asViewer) {
@@ -1368,43 +1390,103 @@
         return e;
     }
 
-    // Which recording, and its qualities (usher, with a token of its own)
+    // The recording's qualities through usher, with a token of its own: [] - none (the reason in out.error)
+    async function usherArchive(ctx, vod, out) {
+        let codecs = 'h264';
+        try { codecs = new URL(ctx.usher).searchParams.get('supported_codecs') || codecs; } catch (e) {}
+        out.error = 'keine Varianten';
+        for (const asViewer of [false, true]) {
+            if (asViewer && !viewer.Authorization) break;
+            try {
+                const tok = await archiveToken(ctx, vod, asViewer);
+                const u = new URL('https://usher.ttvnw.net/vod/' + vod + '.m3u8');
+                const p = u.searchParams;
+                p.set('allow_source', 'true');
+                p.set('allow_audio_only', 'true');
+                p.set('player_backend', 'mediaplayer');
+                p.set('playlist_include_framerate', 'true');
+                p.set('supported_codecs', codecs);
+                p.set('sig', tok.signature);
+                p.set('token', tok.value);
+                p.set('p', String(Math.floor(Math.random() * 1e7)));
+                p.set('play_session_id', randomHex(32));
+                const variants = parseVariants(await fetchText(u.href), u.href);
+                if (variants.length) return variants;
+            } catch (e) {
+                out.error = String(e && e.message || e);  // HTTP 403: for subscribers only - once more with the login
+            }
+        }
+        return [];
+    }
+
+    async function sha1Hex(text) {
+        const subtle = typeof crypto !== 'undefined' && crypto && crypto.subtle;
+        if (!subtle) return '';
+        const bytes = new Uint8Array(await subtle.digest('SHA-1', new TextEncoder().encode(text)));
+        let hex = '';
+        for (let i = 0; i < bytes.length; i++) hex += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+        return hex;
+    }
+
+    // The running recording on the VOD CDN, without Twitch's link to it: https://<host>/<first 20 hex of
+    // sha1(name)>_<name>/<quality>/index-dvr.m3u8, name = <login>_<broadcast ID>_<start in Unix seconds>
+    // (createdAt of the broadcast, a second or two off at times). Its qualities are the live stream's (the
+    // folders are named as VIDEO in the live master playlist). null: not found.
+    async function cdnArchive(ctx, user, stream) {
+        const id = String(stream.id || '');
+        const start = Date.parse(stream.createdAt || '');
+        const login = String(ctx.login || '').toLowerCase();
+        if (!/^\d{1,20}$/.test(id) || !isFinite(start) || !/^[a-z0-9_]{1,40}$/.test(login)) return null;
+        let host = '';
+        try { host = new URL(user.videos.edges[0].node.seekPreviewsURL).hostname; } catch (e) {}
+        const t0 = Math.floor(start / 1000);
+        const rounds = [];
+        if (ARCHIVE_HOST.test(host)) rounds.push([0, -1, 1, -2, 2].map(function (d) { return {host: host, ts: t0 + d}; }));
+        rounds.push(ARCHIVE_HOSTS.filter(function (h) { return h !== host; }).map(function (h) { return {host: h, ts: t0}; }));
+        for (const round of rounds) {
+            const found = await Promise.all(round.map(async function (c) {
+                const name = login + '_' + id + '_' + c.ts;
+                const hash = (await sha1Hex(name)).slice(0, 20);
+                if (!hash) return null;
+                const base = 'https://' + c.host + '/' + hash + '_' + name + '/';
+                try {
+                    return /^#EXTM3U/.test(await fetchText(base + 'chunked/index-dvr.m3u8')) ? base : null;
+                } catch (e) {
+                    return null;
+                }
+            }));
+            const base = found.find(Boolean);
+            if (base) return {key: base, vod: null, cdn: true, variants: cdnVariants(ctx, base)};
+        }
+        return null;
+    }
+
+    function cdnVariants(ctx, base) {
+        const live = (ctx.liveVariants || []).filter(function (v) { return /^[a-z0-9_]{1,40}$/i.test(v.group || ''); });
+        const list = live.length ? live : [{res: '', fps: 0, height: 0, family: '', name: '', group: 'chunked'}];
+        return list.map(function (v) {
+            const uri = base + v.group + '/index-dvr.m3u8';
+            return {uri: uri, raw: uri, res: v.res, fps: v.fps, height: v.height, family: v.family, name: v.name, group: v.group};
+        });
+    }
+
+    // Which recording, and its qualities: Twitch's own (usher), else the one on the CDN
     async function openArchive(ctx) {
         const j = await gql({operationName: 'ArchiveVideo', query: ARCHIVE_QUERY, variables: {login: ctx.login}}, false,
                             {ident: identityFor(ctx, 'archive')});
-        const stream = j && j.data && j.data.user && j.data.user.stream;
+        const user = j && j.data && j.data.user;
+        const stream = user && user.stream;
         if (!stream) throw archiveError(j && j.errors && j.errors.length ? String(j.errors[0].message || 'GQL') : 'offline');
         const video = stream.archiveVideo;
-        if (!video || !/^\d{1,15}$/.test(String(video.id))) throw archiveError('keine Aufzeichnung', T.archiveCooldown);
-        const vod = String(video.id);
-        let codecs = 'h264';
-        try { codecs = new URL(ctx.usher).searchParams.get('supported_codecs') || codecs; } catch (e) {}
-        let error = 'keine Varianten';
-        for (const asViewer of [false, true]) {
-            if (asViewer && !viewer.Authorization) break;
-            const tok = await archiveToken(ctx, vod, asViewer);
-            const u = new URL('https://usher.ttvnw.net/vod/' + vod + '.m3u8');
-            const p = u.searchParams;
-            p.set('allow_source', 'true');
-            p.set('allow_audio_only', 'true');
-            p.set('player_backend', 'mediaplayer');
-            p.set('playlist_include_framerate', 'true');
-            p.set('supported_codecs', codecs);
-            p.set('sig', tok.signature);
-            p.set('token', tok.value);
-            p.set('p', String(Math.floor(Math.random() * 1e7)));
-            p.set('play_session_id', randomHex(32));
-            let master;
-            try {
-                master = await fetchText(u.href);
-            } catch (e) {
-                error = String(e && e.message || e);  // HTTP 403: for subscribers only - once more with the login
-                continue;
-            }
-            const variants = parseVariants(master, u.href);
-            if (variants.length) return {vod: vod, variants: variants};
+        const out = {error: 'keine Aufzeichnung'};
+        if (video && /^\d{1,15}$/.test(String(video.id))) {
+            const vod = String(video.id);
+            const variants = await usherArchive(ctx, vod, out);
+            if (variants.length) return {key: 'vod:' + vod, vod: vod, cdn: false, variants: variants};
         }
-        throw archiveError(error, T.archiveCooldown);
+        const cdn = await cdnArchive(ctx, user, stream);
+        if (cdn) return cdn;
+        throw archiveError(out.error, T.archiveCooldown);
     }
 
     function ensureArchive(ctx) {
@@ -1412,8 +1494,10 @@
         if (a.variants) return Promise.resolve(a);
         if (!a.opening) {
             a.opening = openArchive(ctx).then(function (o) {
-                if (a.vod !== o.vod) a.texts.clear();
+                if (a.key !== o.key) a.texts.clear();
+                a.key = o.key;
                 a.vod = o.vod;
+                a.cdn = o.cdn;
                 a.variants = o.variants;
                 return a;
             }).finally(function () { a.opening = null; });
@@ -1486,20 +1570,28 @@
         if (a.retryAt > Date.now()) return null;
         try {
             await ensureArchive(ctx);
-            const v = pickVariant(a.variants || [], want);
-            if (!v) throw archiveError('kein passender Codec (' + want.family + ')', T.archiveCooldown);
-            const cached = a.texts.get(v.uri);
-            let text;
-            if (cached && Date.now() - cached.at < T.archiveRefresh) {
-                text = cached.text;
-            } else {
+            let v, text;
+            for (;;) {
+                v = pickVariant(a.variants || [], want);
+                if (!v) throw archiveError('kein passender Codec (' + want.family + ')', T.archiveCooldown);
+                const cached = a.texts.get(v.uri);
+                if (cached && Date.now() - cached.at < T.archiveRefresh) {
+                    text = cached.text;
+                    break;
+                }
                 try {
                     text = await fetchText(v.uri);
                 } catch (e) {
+                    // a quality the recording found on the CDN lacks (they come from the live stream): the next one
+                    if (a.cdn && a.variants && a.variants.length > 1 && /^HTTP 40[34]$/.test(String(e && e.message))) {
+                        a.variants = a.variants.filter(function (x) { return x !== v; });
+                        continue;
+                    }
                     a.variants = null;  // next time with a new token
                     throw e;
                 }
                 a.texts.set(v.uri, {at: Date.now(), text: text});
+                break;
             }
             const parsed = parseArchive(ctx, text, v.uri);
             if (parsed.ended) {
@@ -1517,7 +1609,7 @@
             const behind = ctx.liveEnd ? Math.max(0, ctx.liveEnd - (newest.pdt + newest.dur * 1000)) : 0;
             if (behind > T.archiveMaxBehind) throw archiveError('zu weit hinter live (' + Math.round(behind / 1000) + ' s)');
             a.errors = 0;
-            noteArchive(a, 'frei', {vod: a.vod, res: v.res, hinter: Math.round(behind / 1000)});
+            noteArchive(a, 'frei', archiveInfo(a, {res: v.res, hinter: Math.round(behind / 1000)}));
             return {type: 'archive', id: a.id, parsed: parsed, res: v.res, behind: behind};
         } catch (e) {
             a.errors++;
@@ -1544,6 +1636,7 @@
         if (td > 0) ctx.td = Math.ceil(td);
         const lastSeg = p.segs[p.segs.length - 1];
         if (lastSeg && lastSeg.pdt !== null) ctx.liveEnd = lastSeg.pdt + lastSeg.dur * 1000;
+        if (ctx.tl) ctx.tl.liveEnd = ctx.liveEnd;  // switchTo: is a source behind live itself?
         const first = p.segs[0];
         const el = p.header.find(function (l) { return l.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:'); });
         if (el && first && first.pdt !== null && !first.ad) {
@@ -2194,6 +2287,7 @@
         // the timeline continues (its own segments get aligned like any other source).
         if (!ctx.tl || !ctx.tl.switched) ctx.tl = newTimeline(ctx.nativeId);
         const variants = parseVariants(text, url);
+        if (variants.length) ctx.liveVariants = variants;  // the qualities of a recording found on the CDN
         variants.forEach(function (v) {
             variantIndex.set(v.uri, {ctx: ctx, want: v});
             if (v.raw !== v.uri) variantIndex.set(v.raw, {ctx: ctx, want: v});
@@ -2233,7 +2327,7 @@
             if (archiveOn && ctx.login) {
                 const a = archiveState(ctx);
                 if (!a.variants && a.retryAt <= Date.now()) {
-                    ensureArchive(ctx).then(function (st) { noteArchive(st, 'bereit', {vod: st.vod}); }, function (e) {
+                    ensureArchive(ctx).then(function (st) { noteArchive(st, 'bereit', archiveInfo(st)); }, function (e) {
                         a.errors++;
                         a.retryAt = Date.now() + (e && e.cooldown || Math.min(T.archiveCooldown, 2500 * Math.pow(2, a.errors - 1)));
                         noteArchive(a, 'fehler', {error: String(e && e.message || e)});

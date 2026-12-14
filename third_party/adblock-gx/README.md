@@ -130,6 +130,15 @@ verdecken statt schwarzes Bild). Getestet in `test/twitch-adblock.test.js` (Star
   Zugangs-Token `isVod`, Master über usher `/vod/<id>.m3u8`; erst anonym, bei Fehler als angemeldeter Zuschauer.
   Wird schon beim Vorwärmen (`prewarm`) geöffnet; Fehler pausieren mit wachsender Wartezeit (bis
   `T.archiveCooldown`), „offline“/„keine Aufzeichnung“ gleich für `T.archiveCooldown`.
+- Ohne `archiveVideo` (manche Kanäle lassen Twitch die Aufzeichnung verstecken, solange sie live sind – z. B.
+  mingo, Dez. 2026) oder wenn usher sie nicht herausgibt: `cdnArchive` sucht sie direkt auf dem VOD-CDN unter
+  `https://<Host>/<sha1(Name), erste 20 Hex-Zeichen>_<Name>/<Qualität>/index-dvr.m3u8` mit
+  Name = `<login>_<stream.id>_<stream.createdAt in Unix-Sekunden>` (±2 s). Host: der von `seekPreviewsURL` der
+  letzten Aufzeichnung des Kanals (gleiche GQL-Abfrage), sonst die Liste `ARCHIVE_HOSTS` (nur
+  `*.cloudfront.net`, die App gibt dort CORS frei). Die Qualitäten kommen aus der Live-Master-Playlist (Ordner =
+  `VIDEO`-Gruppe, `ctx.liveVariants`); fehlt eine (HTTP 403/404), wird gleich die nächste genommen. Im
+  Protokoll `backup-result` mit `cdn: true` statt `vod`. Wie sonst auch werden nur die neuesten Stücke
+  weitergegeben (höchstens `T.archiveMaxBehind` hinter live) – also nur, was gerade live läuft.
 - `parseArchive`: nur die letzten `ARCHIVE_TAIL` Stücke, MAP/KEY/DISCONTINUITY bleiben erhalten. Zeitstempel:
   MPEG-TS-Aufzeichnungen haben `EXT-X-PROGRAM-DATE-TIME` auf derselben Uhr wie live; fMP4-Aufzeichnungen
   nicht – dann aus `EXT-X-TWITCH-ELAPSED-SECS` der Live-Playlist (`noteLive`: Uhrzeit von Sendesekunde 0)
@@ -143,12 +152,16 @@ verdecken statt schwarzes Bild). Getestet in `test/twitch-adblock.test.js` (Star
   Playlist und spielt seinen Puffer (Ereignis `archive-wait`), erst danach kommt das schwarze Ersatz-Stück.
 - Zurück auf live (`tl.debt`): was doppelt kam und die Zeit in Schwarz merkt sich die Zeitleiste beim Wechsel zur
   Aufzeichnung (Zuwachs von `tl.pdtShift`, höchstens `T.archiveMaxDebt`); beim nächsten Wechsel auf eine
-  Live-Quelle wird so viel übersprungen, wie sie reicht. Sonst läge der Player nach jeder Werbepause ein paar
-  Sekunden weiter hinter live (im Praxistest +6 bis +9 s).
+  Live-Quelle wird so viel übersprungen, wie sie reicht; was eine Quelle, die selbst hinter live liegt (z. B. ein
+  Proxy), nicht schafft, beim Wechsel danach (meist zurück zur eigenen Sitzung). Sonst läge der Player nach jeder
+  Werbepause ein paar Sekunden weiter hinter live (im Praxistest +6 bis +9 s).
 - Ereignisse: `archive` (`{on, endsAt}`) beim Ein- und Ausschalten, `backup` mit `type: 'archive'` (`res`,
   `behind` in s), `backup-result` mit `type: 'archive'`; `masked` meldet `archive: true`, solange die
   Aufzeichnung noch geholt wird. Die App setzt im Aufzeichnungs-Modus Shakas `manifest.updatePeriod` auf 2 s
   (sonst fragte Shaka wegen der 10-s-Stücke nur alle 10 s nach) und zeigt einen kleinen Hinweis mit Countdown.
+- Kleine Lücken im Puffer zwischen zwei Stücken der Aufzeichnung (Praxistest: 0,07 s) überspringt Shaka nur, wenn
+  sie vor dem Ende des Suchbereichs liegen – in der Aufzeichnung spielt der Player aber nah am Live-Ende, das Bild
+  stand dann bis zum nächsten 10-s-Stück. Die App springt solche Lücken (bis 0,5 s) selbst: `src/renderer/gap-jump.js`.
 - Kommt die Aufzeichnung nicht rechtzeitig (`T.archiveWait`) oder passt nicht, bleibt es beim schwarzen
   Ersatz-Stück (MPEG-TS) bzw. dem Verdecken (fMP4/HEVC/AV1). Getestet in `test/twitch-adblock.test.js`
   („Aufzeichnung statt schwarz“).
