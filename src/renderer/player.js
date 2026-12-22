@@ -109,7 +109,10 @@ export class Player {
     this.shaka.getNetworkingEngine().registerResponseFilter((type, response) => this.#fixMuxedMp4(type, response));
     this.shaka.getNetworkingEngine().registerResponseFilter((type, response) => this.#fixLiveAudio(type, response));
     this.shaka.getNetworkingEngine().registerResponseFilter((type, response, context) => this.#detectStitchedAd(type, response, context));
-    this.shaka.addEventListener('error', (e) => this.#onShakaError(e.detail));
+    this.shaka.addEventListener('error', (e) => {
+      // OPERATION_ABORTED: beim Wechsel der Quelle abgebrochener Abruf des alten Streams – kein Fehler des neuen
+      if (e.detail?.code !== shaka.util.Error.Code.OPERATION_ABORTED) this.#onShakaError(e.detail);
+    });
     this.shaka.addEventListener('adaptation', () => this.onTracks());
     this.shaka.addEventListener('variantchanged', () => this.onTracks());
     this.shaka.addEventListener('trackschanged', () => this.onTracks());

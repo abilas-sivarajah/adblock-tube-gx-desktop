@@ -4,6 +4,7 @@
 // Shaka folgt dem Beispiel aus LuanRT/googlevideo (examples/sabr-shaka-example, MIT-Lizenz).
 
 import { SabrStreamingAdapter, SabrUmpProcessor, createSegmentCacheKeyFromMetadata, getUniqueFormatId } from './vendor/googlevideo.js';
+import { isWrongSegment } from './sabr-check.js';
 
 const shaka = window.shaka;
 const UMP_TYPE = 'application/vnd.yt-ump';
@@ -56,6 +57,8 @@ class ShakaSabrAdapter {
   abortController = null;
   requestFilter = null;
   responseFilter = null;
+  originals = new WeakMap(); // Anfrage → { uri, range }, bevor der Filter sie umgeschrieben hat
+  forgetFormat = () => {}; // vergisst, welches Stück einer Spur zuletzt kam (setzt attachSabr)
 
   initialize(player, requestMetadataManager, cacheManager) {
     this.player = player;
@@ -174,6 +177,10 @@ class ShakaSabrAdapter {
         }
         if (result) {
           controller.abort();
+          if (result.data && isWrongSegment(meta.expected, meta.streamInfo?.mediaHeader)) {
+            console.info(`[sabr] falsches Stück: ab ${meta.expected.startMs} ms angefragt, ab ${meta.streamInfo.mediaHeader.startMs} ms bekommen – neuer Versuch`);
+            throw recoverable('Wrong segment', meta);
+          }
           return respond(result.data);
         }
       }
@@ -233,6 +240,19 @@ class ShakaSabrAdapter {
     if (!engine) return;
     this.requestFilter = async (type, request, context) => {
       if (type !== shaka.net.NetworkingEngine.RequestType.SEGMENT || !isGoogleVideoURL(request.uris[0])) return;
+      // Shaka ruft den Filter bei jeder Wiederholung mit derselben Anfrage auf – dann steht dort schon die
+      // umgeschriebene Adresse, und daraus entstünde eine kaputte Anfrage ("sabr.malformed_config")
+      const original = this.originals.get(request);
+      if (original) {
+        request.uris = [original.uri];
+        if (original.range) request.headers.Range = original.range;
+        request.method = 'GET';
+        request.body = null;
+        // Ohne "zuletzt bekommen: Stück N" richtet sich der Server allein nach der angefragten Zeit
+        this.forgetFormat(new URL(original.uri).searchParams.get('key') || '');
+      } else if (request.uris[0].startsWith('sabr:')) {
+        this.originals.set(request, { uri: request.uris[0], range: request.headers.Range });
+      }
       const modified = await interceptor({
         headers: request.headers,
         url: request.uris[0],
@@ -248,6 +268,9 @@ class ShakaSabrAdapter {
         request.method = modified.method || request.method;
         request.headers = modified.headers || request.headers;
         request.body = modified.body || request.body;
+        const meta = this.requestMetadataManager.getRequestMetadata(request.uris[0]);
+        const segment = context?.segment;
+        if (meta?.isSABR && segment) meta.expected = { startMs: Math.round(segment.getStartTime() * 1000), endMs: Math.round(segment.getEndTime() * 1000) };
       }
     };
     engine.registerRequestFilter(this.requestFilter);
@@ -304,7 +327,9 @@ class ShakaSabrAdapter {
  * [mintPoToken] liefert das PO-Token fürs Video, [reload] holt neue Adressen, wenn YouTube das verlangt.
  */
 export function attachSabr(player, sabr, { mintPoToken, reload }) {
-  const adapter = new SabrStreamingAdapter({ playerAdapter: new ShakaSabrAdapter(), clientInfo: sabr.clientInfo });
+  const playerAdapter = new ShakaSabrAdapter();
+  const adapter = new SabrStreamingAdapter({ playerAdapter, clientInfo: sabr.clientInfo });
+  playerAdapter.forgetFormat = (key) => adapter.initializedFormats.delete(key);
   // PO-Token nur für Web-Clients (mit Konto über TV gibt es keins)
   if (!sabr.noPoToken) {
     let token = sabr.poToken || '';
