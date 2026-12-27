@@ -86,6 +86,22 @@ test('Abos: abonnieren, beenden, aus dem Konto dazunehmen, bleiben gespeichert',
   assert.deepEqual(again.subscriptions.map((c) => c.name).sort(), ['Rick Astley', 'Zwei (neu)']);
 });
 
+test('Später ansehen: merken, nach vorn holen, entfernen, gespeichert', () => {
+  const dir = tmp();
+  const s = new Store(dir);
+  s.setWatchLater(video('eins_______'), true);
+  s.setWatchLater(video('zwei_______'), true);
+  s.setWatchLater(video('eins_______'), true);
+  assert.deepEqual(s.watchLater.map((w) => w.video.id), ['eins_______', 'zwei_______'], 'nichts doppelt, neueste zuerst');
+  s.setWatchLater({ id: 'zwei_______' }, false);
+  s.setWatchLater(null, true);
+  s.saveLibraryNow();
+  assert.deepEqual(new Store(dir).watchLater.map((w) => w.video.id), ['eins_______']);
+  // Kaputte Einträge aus der Datei stören nicht
+  fs.writeFileSync(path.join(dir, 'library.json'), JSON.stringify({ watchLater: [null, {}, { video: video('drei_______') }] }));
+  assert.deepEqual(new Store(dir).watchLater.map((w) => w.video.id), ['drei_______']);
+});
+
 test('Twitch-Favoriten: setzen, entfernen, auffrischen, gespeichert', () => {
   const dir = tmp();
   const s = new Store(dir);

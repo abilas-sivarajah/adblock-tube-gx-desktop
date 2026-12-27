@@ -2,6 +2,7 @@
 // empfohlenen Kanälen, oben "Startseite | Folge ich | Durchsuchen", Kanalseite mit Reitern.
 // Der Player ist derselbe wie für YouTube (app.js), der Chat steckt in twitch-chat.js.
 
+import { showLoading, skeletons } from './skeleton.js';
 import { icon } from './icons.js';
 import { count, duration, el, relativeTime } from './format.js';
 import { previewPlaying, showPreview, stopPreview } from './live-preview.js';
@@ -668,7 +669,9 @@ export async function renderHome({ force = false } = {}) {
   renderContinue();
   const seq = ++homeSeq;
   const lang = language();
-  $('twHomeStatus').textContent = $('twPopularGrid').childElementCount && !force ? '' : 'Lädt …';
+  $('twHomeStatus').textContent = '';
+  if (!$('twPopularGrid').childElementCount || force) $('twPopularGrid').replaceChildren(...skeletons('tw', 8));
+  if (!$('twGamesGrid').childElementCount) $('twGamesGrid').replaceChildren(...skeletons('game', 8));
   $('twPopularHead').replaceChildren(el('h2', null, lang === 'de' ? 'Live-Kanäle, die wir dir empfehlen – auf Deutsch' : lang === 'en' ? 'Live-Kanäle, die wir dir empfehlen – auf Englisch' : 'Live-Kanäle, die wir dir empfehlen'), languageChips(() => renderHome({ force: true }).then(() => renderSidebar())));
   try {
     const h = await homeData({ force });
@@ -686,7 +689,9 @@ export async function renderHome({ force = false } = {}) {
     $('twTopGrid').replaceChildren(...top.slice(0, 8).map((v) => streamCard(v)));
     $('twHomeStatus').textContent = h.streams.length ? '' : 'Gerade keine Streams in dieser Sprache';
   } catch (err) {
-    if (seq === homeSeq) $('twHomeStatus').textContent = 'Twitch konnte nicht geladen werden: ' + ctx.cleanError(err);
+    if (seq !== homeSeq) return;
+    for (const s of $('view-twhome').querySelectorAll('.skel')) s.remove();
+    $('twHomeStatus').textContent = 'Twitch konnte nicht geladen werden: ' + ctx.cleanError(err);
   }
 }
 
@@ -947,7 +952,7 @@ export async function renderBrowse() {
   grid.className = b.tab === 'live' ? 'grid tw-grid' : 'tw-games';
   grid.replaceChildren();
   b.shown = 0;
-  $('twBrowseStatus').textContent = 'Lädt …';
+  showLoading($('twBrowseStatus'), b.tab === 'live' ? 'tw' : 'game', b.tab === 'live' ? 12 : 16);
   try {
     if (b.tab === 'categories') {
       b.games ??= (await gx.twitchGames()).items;
@@ -988,7 +993,7 @@ export async function search(q) {
     $(`twSearch${name}Head`).hidden = true;
   }
   for (const name of SEARCH_SECTIONS) $(`twSearch${name}More`).hidden = true;
-  $('twSearchStatus').textContent = 'Suche läuft …';
+  showLoading($('twSearchStatus'), 'tw', 8);
   $('view-twsearch').scrollTop = 0;
   try {
     const res = await gx.twitchSearch(q);
@@ -1174,7 +1179,7 @@ async function loadCategoryTab() {
   c.items = [];
   c.shown = 0;
   $('twCategoryGrid').replaceChildren();
-  $('twCategoryStatus').textContent = 'Lädt …';
+  showLoading($('twCategoryStatus'), 'tw', 12);
   try {
     let items;
     if (c.tab === 'videos') items = (await gx.twitchCategoryVideos(c.name, language())).items;
@@ -1252,7 +1257,7 @@ export async function openChannel(login, name = '', tab = 'home') {
     clips: { period: 'week', items: null, loading: false },
   };
   renderChannel();
-  $('twChannelStatus').textContent = 'Lädt …';
+  showLoading($('twChannelStatus'), 'tw', 8);
   $('view-twchannel').scrollTop = 0;
   try {
     const data = await gx.twitchChannel(login);
@@ -1443,12 +1448,14 @@ function renderChannel() {
   if (c.tab === 'videos') {
     const v = c.videos;
     grid.append(...v.items.map((x) => streamCard(x, { showChannel: false })));
-    $('twChannelStatus').textContent = v.loading && !v.items.length ? 'Lädt …' : v.items.length ? '' : 'Keine Videos (Twitch löscht vergangene Streams meist nach einigen Tagen)';
+    if (v.loading && !v.items.length) showLoading($('twChannelStatus'), 'tw', 8);
+    else $('twChannelStatus').textContent = v.items.length ? '' : 'Keine Videos (Twitch löscht vergangene Streams meist nach einigen Tagen)';
   }
   if (c.tab === 'clips') {
     const k = c.clips;
     grid.append(...(k.items ?? []).map((x) => streamCard(x, { showChannel: false })));
-    $('twChannelStatus').textContent = k.loading ? 'Lädt …' : k.error ? `Clips konnten nicht geladen werden: ${k.error}` : k.items?.length ? '' : 'Keine Clips in diesem Zeitraum';
+    if (k.loading) showLoading($('twChannelStatus'), 'tw', 8);
+    else $('twChannelStatus').textContent = k.error ? `Clips konnten nicht geladen werden: ${k.error}` : k.items?.length ? '' : 'Keine Clips in diesem Zeitraum';
   }
   if (c.tab === 'about') {
     const box = el('div', 'tw-about');

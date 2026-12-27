@@ -2,6 +2,7 @@
 // Empfänger für die Android-App. Der Player selbst läuft im Fenster (renderer/).
 
 import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeImage, net, powerSaveBlocker, screen, session as electronSession, shell } from 'electron';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as YT from './youtube.js';
@@ -1076,6 +1077,21 @@ function appInfo() {
   };
 }
 
+/** Videotitel als Dateiname: ohne Zeichen, die Windows nicht erlaubt. */
+const fileTitle = (t) => String(t ?? '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80).replace(/[. ]+$/, '') || 'Standbild';
+
+/** Standbild aus dem Player als PNG in den Bilder-Ordner (GX Tube) legen. */
+async function saveFrame(png, title) {
+  const data = Buffer.from(png instanceof Uint8Array || png instanceof ArrayBuffer ? png : []);
+  if (data.length < 8 || data.length > 80 * 1024 * 1024 || data.readUInt32BE(0) !== 0x89504e47) throw new Error('kein Bild');
+  const dir = path.join(app.getPath('pictures'), 'GX Tube');
+  await fs.promises.mkdir(dir, { recursive: true });
+  const stamp = new Date().toLocaleString('sv-SE').replace(' ', '_').replaceAll(':', '-');
+  const file = path.join(dir, `${fileTitle(title)} ${stamp}.png`);
+  await fs.promises.writeFile(file, data);
+  return file;
+}
+
 function setupIpc() {
   ipcMain.handle('yt:search', async (_e, q, filters) => {
     store.addSearch(q);
@@ -1106,6 +1122,17 @@ function setupIpc() {
   // Seite "Verlauf": mehr Einträge als die Startseite braucht
   ipcMain.handle('library:history', () => store.history.slice(0, 300));
   ipcMain.handle('library:savePlaylist', (_e, playlist, on) => store.setPlaylistSaved(playlist, on === true));
+  // "Später ansehen" – mit dem Stand aus dem Verlauf (wie weit gesehen)
+  ipcMain.handle('library:watchLater', () => {
+    const seen = new Map(store.history.map((h) => [h.video.id, h]));
+    return store.watchLater.map((w) => ({ ...w, positionMs: seen.get(w.video.id)?.positionMs ?? 0, durationMs: seen.get(w.video.id)?.durationMs ?? 0 }));
+  });
+  ipcMain.handle('library:setWatchLater', (_e, video, on) => {
+    const v = safeVideo(video);
+    if (v) store.setWatchLater(v, on === true);
+    return store.watchLater.map((w) => w.video.id);
+  });
+  ipcMain.handle('frame:save', (_e, png, title) => saveFrame(png, title));
   ipcMain.handle('library:removeHistory', (_e, id) => {
     store.removeHistory(typeof id === 'string' ? id : null);
     return true;
@@ -1162,11 +1189,12 @@ function setupIpc() {
     if (report.save) saveProgress();
     broadcastState();
   });
-  ipcMain.on('player:ended', (_e, token) => {
+  // stay: der Schlaf-Timer steht auf "Ende des Videos" – kein nächstes Video
+  ipcMain.on('player:ended', (_e, token, stay) => {
     if (!current || token !== current.token) return;
     saveProgress();
     if (current.video.durationSec > 0) store.updateProgress(current.video.id, current.video.durationSec * 1000, current.video.durationSec * 1000);
-    if (!session.ended()) {
+    if (stay === true || !session.ended()) {
       playback = { ...playback, status: 'ended' };
       broadcastState();
       setPowerBlock(false);

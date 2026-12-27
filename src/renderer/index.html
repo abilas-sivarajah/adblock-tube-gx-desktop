@@ -253,6 +253,7 @@
     <section id="view-history" class="view">
       <div class="page-head">
         <h1 class="page-title">Verlauf</h1>
+        <input id="historySearch" class="page-search" type="search" placeholder="Im Verlauf suchen" spellcheck="false" hidden>
         <button id="btnHistoryClear" class="pill small ghost" hidden>Gesamten Verlauf löschen</button>
       </div>
       <div class="grid" id="historyGrid"></div>
@@ -263,6 +264,18 @@
       <h1 class="page-title">Playlists</h1>
       <div class="grid" id="playlistsGrid"></div>
       <div id="playlistsStatus" class="status"></div>
+    </section>
+
+    <section id="view-later" class="view">
+      <div class="page-head">
+        <h1 class="page-title">Später ansehen</h1><span class="hint" id="laterHint"></span>
+        <div class="page-actions">
+          <button id="btnLaterSeen" class="pill small ghost" hidden>Gesehene entfernen</button>
+          <button id="btnLaterPlay" class="pill small" hidden>Alle abspielen</button>
+        </div>
+      </div>
+      <div class="grid" id="laterGrid"></div>
+      <div id="laterStatus" class="status"></div>
     </section>
 
     <section id="view-settings" class="view">
@@ -290,6 +303,7 @@
         <ul id="errorReasons" class="error-reasons" hidden></ul>
       </div>
       <div id="centerFlash" class="center-flash"></div>
+      <div id="boost" class="boost" hidden></div>
       <div id="stats" class="stats" hidden></div>
       <div id="controls" class="controls">
         <div class="ctl-top">

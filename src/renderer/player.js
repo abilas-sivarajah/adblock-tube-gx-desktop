@@ -60,13 +60,14 @@ export function stripAudioOnly(text) {
 }
 
 export class Player {
-  constructor(video, { onStatus, onSkip, onTracks, onStalled, isCovered } = {}) {
+  constructor(video, { onStatus, onSkip, onTracks, onStalled, isCovered, stayAtEnd } = {}) {
     this.video = video;
     this.onStatus = onStatus ?? (() => {});
     this.onSkip = onSkip ?? (() => {});
     this.onTracks = onTracks ?? (() => {});
     this.onStalled = onStalled ?? (() => {});
     this.isCovered = isCovered ?? (() => false); // Adresse eines Stücks, das verdeckt werden muss (Twitch-Werbung)
+    this.stayAtEnd = stayAtEnd ?? (() => false); // Schlaf-Timer: nach diesem Video kein nächstes
     this.token = null;
     this.status = 'idle';
     this.segments = [];
@@ -149,7 +150,7 @@ export class Player {
     v.addEventListener('ended', () => {
       if (!this.token) return;
       this.#setStatus('ended');
-      window.gx.ended(this.token);
+      window.gx.ended(this.token, this.stayAtEnd());
     });
     v.addEventListener('timeupdate', () => {
       this.#skipSponsors();
