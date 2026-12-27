@@ -6,6 +6,7 @@ import { count, duration, durationMs, el, qualityLabel, relativeTime, speedLabel
 import * as Twitch from './twitch-ui.js';
 import { TwitchChat, fragments as fragmentsOf, thirdPartyEmotes } from './twitch-chat.js';
 import { COMMANDS, allowed, commandSuggestions, findCommand, parseCommand } from './chat-commands.js';
+import { AdCover } from './ad-cover.js';
 import { chapterAt, createBrandingLoader, startFromUrl, storyboardFrame, textParts, videoIdFromUrl } from './yt-extras.js';
 
 const gx = window.gx;
@@ -169,7 +170,7 @@ function bindEvents() {
     state.details = null;
     player.stop();
     stopChat();
-    hideAdOverlay();
+    resetAdOverlay();
     toggleStats(false);
     document.body.classList.remove('tw-watching');
     setWatch('hidden');
@@ -257,7 +258,7 @@ function onLoading({ token, video: v }) {
   if (state.watch === 'hidden') setWatch('full');
   else renderMiniInfo();
   $('coverImg').src = v.thumbnail || (isTwitch(v) ? '' : `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`);
-  hideAdOverlay();
+  resetAdOverlay();
   renderTwitchControls();
   if (twitchLive(v)) startChat(v.channelLogin || v.id.slice(7));
   else if (twitchVod(v)) startReplay(v.id.slice(11), v.channelLogin ?? null);
@@ -4013,7 +4014,8 @@ function onTwitchAccount() {
 
 // Werbeblocker: meldet Werbepausen über einen BroadcastChannel
 let adChannel = null;
-let adOverlayTimer = null;
+// Werbepause: was verdeckt werden muss (AdCover), kurz in 360p, zeitversetzt aus der Aufzeichnung
+const ad = { cover: new AdCover(), bridge: false, archive: null, timer: null };
 
 // Protokoll des Werbeblockers (Einstellungen → „Kopieren“): seine letzten Meldungen, gleiche hintereinander
 // zusammengefasst – ohne Playlists, Anfragen (Konto-Header) und Proxy-Zugangsdaten
@@ -4089,37 +4091,20 @@ function bindAdBlock() {
     // nur Werbung der eigenen Sitzung zählen – nicht die Start-Werbung der Ersatz-Sitzungen (auch außerhalb von Pausen)
     else if (d.event === 'ad-spoofed' && !d.backup) state.adsSpoofed = (state.adsSpoofed ?? 0) + (Number(d.count) || 1);
     else if (d.event === 'ad-summary') console.info('[twitch-werbung]', JSON.stringify(d));
-    else if (d.event === 'masked') showMaskedOverlay(Boolean(d.hold), Number(d.endsAt) || 0, Boolean(d.archive));
-    else if (d.event === 'unmasked' || d.event === 'ad-end') hideAdOverlay();
-    else if (d.event === 'bridge') {
-      if (d.on) showAdOverlay('Werbepause übersprungen – kurz in niedrigerer Qualität.', false, true);
-      else hideAdOverlay();
-    } else if (d.event === 'archive') {
+    else if (d.event === 'masked') ad.cover.mask(d);
+    else if (d.event === 'unmasked') ad.cover.unmask();
+    else if (d.event === 'ad-end') {
+      ad.cover.unmask();
+      ad.bridge = false;
+      ad.archive = null;
+    } else if (d.event === 'bridge') ad.bridge = Boolean(d.on);
+    else if (d.event === 'archive') {
       // Aufzeichnung: 10-s-Stücke – Shaka würde die Playlist sonst nur alle 10 s neu laden und der Puffer liefe leer
       player.setUpdatePeriod(d.on ? 2 : -1);
-      if (d.on) showArchiveOverlay(Number(d.endsAt) || 0);
-      else hideAdOverlay();
+      ad.archive = d.on ? { endsAt: Number(d.endsAt) || 0 } : null;
     }
+    updateAdOverlay();
   });
-}
-
-/** Text mit Countdown bis [endsAt] (Ende der Werbepause laut Twitch), jede Sekunde neu. */
-function countdownOverlay(renderText, endsAt, mute, small) {
-  showAdOverlay(renderText(), mute, small);
-  if (endsAt > Date.now()) {
-    adOverlayTimer = setInterval(() => {
-      if ($('adOverlay').hidden) {
-        clearInterval(adOverlayTimer);
-        adOverlayTimer = null;
-        return;
-      }
-      $('adText').textContent = renderText();
-      if (endsAt <= Date.now()) {
-        clearInterval(adOverlayTimer);
-        adOverlayTimer = null;
-      }
-    }, 1000);
-  }
 }
 
 const secondsLeft = (endsAt) => {
@@ -4127,42 +4112,45 @@ const secondsLeft = (endsAt) => {
   return left > 0 && left <= 600 ? left : 0;
 };
 
-/** [archive]: die Aufzeichnung ist schon da, hat aber noch nicht aufgeholt – gleich geht es zeitversetzt weiter. */
-function showMaskedOverlay(hold, endsAt, archive = false) {
+/** Verdeckt: [hold] schwarzes Ersatzbild, sonst Werbung · [archive]: gleich übernimmt die Aufzeichnung, sie holt noch auf. */
+function coveredText({ hold, endsAt = 0, archive = false }) {
   const base = hold ? 'Twitch zeigt gerade überall Werbung' : 'Werbung läuft im Hintergrund stumm';
-  const next = archive ? "gleich geht's zeitversetzt aus der Aufzeichnung weiter." : `gleich geht's ${hold ? 'live ' : ''}weiter.`;
-  const renderText = () => {
-    const left = secondsLeft(endsAt);
-    return left && !archive ? `${base} – noch ca. ${left} s …` : `${base} – ${next}`;
-  };
-  countdownOverlay(renderText, endsAt, !hold, false);
+  const left = secondsLeft(endsAt);
+  if (archive) return `${base} – gleich geht's zeitversetzt aus der Aufzeichnung weiter.`;
+  return left ? `${base} – noch ca. ${left} s …` : `${base} – gleich geht's ${hold ? 'live ' : ''}weiter.`;
 }
 
-/** Werbung überall: der Stream läuft aus der laufenden Aufzeichnung weiter – kleiner Hinweis, das Bild bleibt frei. */
-function showArchiveOverlay(endsAt) {
-  const renderText = () => {
-    const left = secondsLeft(endsAt);
-    return `Werbepause${left ? ` (noch ca. ${left} s)` : ''} – der Stream läuft so lange zeitversetzt aus der Aufzeichnung.`;
-  };
-  countdownOverlay(renderText, endsAt, false, true);
-}
-
-function showAdOverlay(text, mute, small = false) {
-  clearInterval(adOverlayTimer);
-  adOverlayTimer = null;
+/**
+ * Einblendung und Stummschaltung nach dem, was der Player gerade zeigt ([AdCover]) – läuft mit, solange noch etwas zu
+ * verdecken ist oder ein Countdown steht. Sonst ein kleiner Hinweis in der Ecke, das Bild bleibt frei.
+ */
+function updateAdOverlay() {
+  clearTimeout(ad.timer);
+  ad.timer = null;
+  const clock = player.clock;
+  const cover = ad.cover.at(clock);
+  let text = '';
+  if (cover) text = coveredText({ ...ad.cover.masked, hold: cover.hold });
+  else if (ad.archive) {
+    const left = secondsLeft(ad.archive.endsAt);
+    text = `Werbepause${left ? ` (noch ca. ${left} s)` : ''} – der Stream läuft so lange zeitversetzt aus der Aufzeichnung.`;
+  } else if (ad.bridge) text = 'Werbepause übersprungen – kurz in niedrigerer Qualität.';
   const o = $('adOverlay');
-  $('adText').textContent = text;
-  o.classList.toggle('small', small);
-  o.hidden = false;
+  if (text && $('adText').textContent !== text) $('adText').textContent = text;
+  o.classList.toggle('small', !cover);
+  o.hidden = !text;
   // stumm, bis die Werbung vorbei ist – auch wenn währenddessen die Lautstärke geändert wird
-  if (mute) player.forceMute('ad', true);
+  player.forceMute('ad', Boolean(cover && !cover.hold));
+  if (ad.cover.pending(clock)) ad.timer = setTimeout(updateAdOverlay, 100);
+  else if (ad.archive) ad.timer = setTimeout(updateAdOverlay, 1000);
 }
 
-function hideAdOverlay() {
-  clearInterval(adOverlayTimer);
-  adOverlayTimer = null;
-  $('adOverlay').hidden = true;
-  player.forceMute('ad', false);
+/** Neues Video oder Player zu: alles vergessen. */
+function resetAdOverlay() {
+  ad.cover.reset();
+  ad.bridge = false;
+  ad.archive = null;
+  updateAdOverlay();
 }
 
 // ------------------------------------------------------------------ Hinweise

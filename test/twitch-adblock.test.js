@@ -487,6 +487,33 @@ test('Brücke liegt ein paar Sekunden zurück: die Zeitstempel laufen trotzdem o
   assert.match(last(await tw.refresh()).uri, /\/native\//, 'wieder auf der eigenen Sitzung');
 });
 
+test('„Verdecken“ sagt, von wo bis wo der Player Schwarz bzw. Werbung sieht (seine Uhr)', async () => {
+  for (const fmp4 of [false, true]) {
+    const tw = fakeTwitch({ fmp4 });
+    await tw.start();
+    const before = last(await tw.refresh());
+    const end = before.pdt + before.dur * 1000;
+    for (const s of EVERYONE) tw.ads.add(s);
+    if (fmp4) tw.adFrom = tw.head; // davor stehen noch Live-Stücke im Fenster
+    for (let i = 0; i < 3; i++) {
+      tw.head++;
+      await tw.refresh();
+    }
+    const masked = tw.events.filter((e) => e.event === 'masked');
+    assert.equal(masked.length, 3);
+    assert.ok(masked.every((e) => e.hold === !fmp4 && e.from === end), `ab dem Ende des Live-Bilds, nicht ab der Playlist: ${JSON.stringify(masked)}`);
+    assert.ok(masked[0].until > end && masked[2].until > masked[0].until, 'wird mit jeder Abfrage länger');
+  }
+});
+
+test('Ein Kanalname mit „stitched“ im Pfad der Aufzeichnung ist keine Werbung', () => {
+  const tw = fakeTwitch();
+  const parse = (uri) => tw.testApi.parseMedia(`#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:10.000,\n${uri}\n`,
+    `https://${CDN_HOST}/0123456789abcdef0123_stitched_girl_123456_1792000000/chunked/index-dvr.m3u8`).segs[0].ad;
+  assert.equal(parse('5.ts'), false);
+  assert.equal(parse('https://video-edge.example/stitched-ad/5.ts'), true);
+});
+
 test('Schwarzes Ersatzbild: die Zeitstempel laufen durch, danach geht es live ohne Sprung weiter', async () => {
   const tw = fakeTwitch();
   await tw.start();
@@ -1023,7 +1050,7 @@ test('Kanal ohne Aufzeichnung: schwarzes Ersatzbild wie bisher, Twitch wird nich
   assert.ok(tw.events.some((e) => e.event === 'backup-result' && e.type === 'archive' && e.error === 'keine Aufzeichnung'));
   assert.ok(!tw.events.some((e) => e.event === 'archive'));
   const probes = tw.cdnFetches.length;
-  assert.ok(probes > 0 && probes <= 6, `auf dem CDN nur kurz nachgesehen (${probes})`);
+  assert.ok(probes > 0 && probes <= 7, `auf dem CDN nur kurz nachgesehen (${probes})`);
   tw.head++;
   await tw.refresh();
   assert.equal(tw.cdnFetches.length, probes, 'und nicht bei jeder Abfrage wieder');

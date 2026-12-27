@@ -278,7 +278,9 @@
     }
 
     function isAdUri(uri) {
-        return /stitched|\/adsquared\/|\/_404\/|edge\.ads\.twitch\.tv|amazon-adsystem/i.test(uri);
+        const ad = /stitched|\/adsquared\/|\/_404\/|edge\.ads\.twitch\.tv|amazon-adsystem/i;
+        // a recording's folder holds the login, which may well be "stitched...": <sha1, 20>_<login>_<stream>_<start>
+        return ad.test(uri) && ad.test(uri.replace(/\/[0-9a-f]{20}_[a-z0-9_]+_\d+_\d+\//i, '/'));
     }
 
     function isAdMarker(line) {
@@ -743,7 +745,23 @@
     function newTimeline(source) {
         return {source: source, switched: false, epoch: 0, offset: 0, dsShift: 0, boundary: -Infinity,
                 lastOut: -1, lastDs: 0, lastEnd: 0, lastHoldAt: 0, holdSeq: 0, hist: new Map(),
-                pdtShift: 0, outEnd: 0, contentEnd: 0, debt: 0, liveEnd: 0, texts: new Map()};
+                pdtShift: 0, outEnd: 0, contentEnd: 0, debt: 0, liveEnd: 0, texts: new Map(),
+                coverFrom: 0, coverUntil: 0};
+    }
+
+    // From where to where the player gets ads or black, on its own timeline - it shows them a few seconds
+    // after the playlist, so the page covers (and mutes) by this, not by when 'masked' arrives.
+    // Stretches with less than 1.5 s in between count as one; one further on starts anew.
+    function cover(tl, from, ms) {
+        if (!from) return;
+        const until = from + ms;
+        if (!tl.coverFrom || from > tl.coverUntil + 1500) {
+            tl.coverFrom = from;
+            tl.coverUntil = until;
+        } else if (until >= tl.coverFrom - 1500) {  // else: an earlier stretch, still in the playlist
+            tl.coverFrom = Math.min(tl.coverFrom, from);
+            tl.coverUntil = Math.max(tl.coverUntil, until);
+        }
     }
 
     // The first segment of `segs` the player does not have yet (by time), or null if there is none.
@@ -898,6 +916,7 @@
         }
         if (!entries.length) return null;
         tl.hist.set(url, entries);
+        cur.forEach(function (e) { if (e.ad) cover(tl, e.opdt, e.dur * 1000); });
         for (let i = cur.length - 1; i >= 0; i--) {
             if (cur[i].ad || cur[i].pdt === null) continue;
             tl.contentEnd = Math.max(tl.contentEnd, cur[i].pdt + cur[i].dur * 1000);
@@ -940,6 +959,7 @@
             entries.push({out: tl.lastOut, ds: tl.lastDs, disc: true, map: null, key: null, seq: tl.lastOut,
                           tags: ['#EXTINF:1.024,live'], uri: HOLD_URL + '?n=' + tl.holdSeq, dur: 1.024, pdt: null,
                           ad: true, epoch: tl.epoch, opdt: tl.outEnd || null});
+            cover(tl, tl.outEnd, 1024);
             if (tl.outEnd) tl.outEnd += 1024;
         }
         tl.source = 'hold';
@@ -1351,7 +1371,8 @@
     const ARCHIVE_TAIL = 6;  // the recording's newest segments handed on
     // VOD CDN hosts seen in Dec 2026, for a channel without a recording of its own to tell its host
     const ARCHIVE_HOSTS = ['d2nvs31859zcd8.cloudfront.net', 'd2vi6trrdongqn.cloudfront.net', 'd3fi1amfgojobc.cloudfront.net',
-                           'd3stzm2eumvgb4.cloudfront.net', 'd1m7jfoe9zdc1j.cloudfront.net', 'dgeft87wbj63p.cloudfront.net'];
+                           'd3stzm2eumvgb4.cloudfront.net', 'd1m7jfoe9zdc1j.cloudfront.net', 'dgeft87wbj63p.cloudfront.net',
+                           'd3vd9lfkzbru3h.cloudfront.net'];
     const ARCHIVE_HOST = /^[a-z0-9-]+\.cloudfront\.net$/i;  // the app lets the player read these (CORS)
 
     function archiveState(ctx) {
@@ -1863,6 +1884,7 @@
         countAdSeconds(text);
         if (ctx.inAd) return;
         ctx.inAd = true;
+        ctx.tl.coverFrom = ctx.tl.coverUntil = 0;
         // for the summary at its end: how long, from where (refreshes per source), how often black / covered
         ctx.adStats = {start: Date.now(), sources: {}, hold: 0, masked: 0, spoofed: false};
         ctx.sessions.forEach(function (s) { if (s.last === 'werbung') s.retryAt = 0; });  // new ad break: ask again
@@ -1891,7 +1913,8 @@
         if (ctx.adStats) ctx.adStats[isHold ? 'hold' : 'masked']++;
         ctx.masked = true;
         // archive: the recording is there, but not yet as far as what the player has seen - it takes over shortly
-        report('masked', {endsAt: adEndsAt(adText), hold: !!isHold, archive: !!(ctx.archive && ctx.archive.pending)});
+        report('masked', {endsAt: adEndsAt(adText), hold: !!isHold, archive: !!(ctx.archive && ctx.archive.pending),
+                          from: ctx.tl.coverFrom, until: ctx.tl.coverUntil});
         return out;
     }
 

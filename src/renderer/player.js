@@ -655,6 +655,13 @@ export class Player {
     }
   }
 
+  /** Uhrzeit des Streams, die der Player gerade zeigt (ms, aus EXT-X-PROGRAM-DATE-TIME) – null: unbekannt. */
+  get clock() {
+    if (!this.isLive || !this.shaka) return null;
+    const t = this.shaka.getPlayheadTimeAsDate?.()?.getTime();
+    return Number.isFinite(t) && t > 1e12 ? t : null; // ohne Zeitstempel im Stream zählt Shaka ab 0
+  }
+
   setSpeed(value) {
     if (!this.isLive) this.video.playbackRate = value;
   }
