@@ -4,19 +4,23 @@
 // bis zum nächsten Stück wartet – im Praxistest stand das Bild 7 s vor einer Lücke von 0,07 s, obwohl
 // dahinter 10 s im Puffer lagen. Shakas Stall-Erkennung hilft dort nicht: an einer Lücke fragt Shaka sie nicht.
 
-export const MAX_GAP = 0.5; // s: nur so kleine Lücken – größere bleiben Shaka überlassen
+export const MAX_GAP = 0.5; // s: nur so kleine Lücken sofort – größere sind zuerst Shakas Sache
+export const ANY_GAP = 60; // s: steht das Bild trotzdem noch davor, über jede Lücke
 const NEAR_END = 0.3; // s: so nah am Ende seines Bereichs steht der Abspielpunkt „vor der Lücke“
 
 /**
  * Wohin springen, wenn der Abspielpunkt [t] vor einer kleinen Lücke festhängt: knapp hinter den Anfang des
- * nächsten Bereichs, sonst null. [ranges]: [{ start, end }] in s, aufsteigend wie video.buffered.
+ * nächsten Bereichs, sonst null. [ranges]: [{ start, end }] in s, aufsteigend wie video.buffered · [nearEnd]: so nah
+ * davor (s) gilt als „vor der Lücke“.
  */
-export function smallGapTarget(ranges, t, maxGap = MAX_GAP) {
+export function smallGapTarget(ranges, t, maxGap = MAX_GAP, nearEnd = NEAR_END) {
+  // noch vor allem, was im Puffer liegt (die Stücke davor gibt es nicht mehr)
+  if (ranges.length && t < ranges[0].start - 0.01) return ranges[0].start - t > maxGap ? null : ranges[0].start + 0.02;
   for (let i = 0; i < ranges.length - 1; i++) {
     const { start, end } = ranges[i];
     const next = ranges[i + 1].start;
-    if (t < start - 0.01 || t >= next) continue;
-    if (end - t > NEAR_END) return null; // noch genug Bild vor der Lücke
+    if (t >= next) continue;
+    if (end - t > nearEnd) return null; // noch genug Bild vor der Lücke
     if (next <= end || next - end > maxGap) return null;
     return next + 0.02;
   }

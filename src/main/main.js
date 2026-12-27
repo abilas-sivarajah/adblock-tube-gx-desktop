@@ -483,14 +483,39 @@ async function loadTwitch(token, video, resume, again) {
   }
   watchRaids(video, info.status === 'fulfilled' ? info.value : null);
   const p = play.value;
-  // Clips sind eine MP4-Datei mit Bild und Ton (ohne Werbung) – die spielt der Player direkt
-  current.stream = p.clip
-    ? { kind: 'progressive', url: p.url, isLive: false, clip: p.clip, maxHeight: p.height || null, client: 'Twitch-Clip' }
-    : { kind: 'twitch', url: p.url, isLive: p.isLive, login: p.login, vod: p.vod, client: p.account ? 'Twitch (Konto)' : 'Twitch', account: p.account, viewer: p.viewer ?? null, storyboard: storyboard ? await storyboard : null };
+  current.stream = twitchStream(p, storyboard ? await storyboard : null);
   if (token !== loadToken) return;
   current.resolvedAt = Date.now();
   console.info(`[twitch] ${video.id}${p.account ? ' mit Konto' : ''}${again ? ' (neu geladen)' : ''}`);
   send('player:source', { token, video: current.video, stream: current.stream, startMs: p.isLive ? null : resume, maxQuality: store.settings.maxQuality });
+}
+
+/** Antwort von TW.playback → Stream für den Player. */
+function twitchStream(p, storyboard = null) {
+  // Clips sind eine MP4-Datei mit Bild und Ton (ohne Werbung) – die spielt der Player direkt
+  return p.clip
+    ? { kind: 'progressive', url: p.url, isLive: false, clip: p.clip, maxHeight: p.height || null, client: 'Twitch-Clip' }
+    : { kind: 'twitch', url: p.url, isLive: p.isLive, login: p.login, vod: p.vod, client: p.account ? 'Twitch (Konto)' : 'Twitch', account: p.account, viewer: p.viewer ?? null, storyboard };
+}
+
+/**
+ * Der Player hängt in einem Twitch-Live-Stream fest (#watchLive in player.js): frische Adresse holen und neu ansetzen,
+ * wie „neu laden“ von Hand. Klappt das nicht (Netz weg), bleibt alles, wie es ist – dann läuft es womöglich von selbst weiter.
+ */
+async function restartTwitch(token) {
+  const c = current;
+  if (!c || token !== c.token || c.stream?.kind !== 'twitch' || !c.stream.isLive) return;
+  console.warn(`[twitch] ${c.video.id}: Bild steht – neu laden`);
+  const [p, offline] = await Promise.all([
+    TW.playback(c.video.id, { maxHeight: store.settings.maxQuality, enhanced: store.settings.twitchEnhanced }).catch(() => null),
+    TW.watchInfo(c.video.id).then(() => false, (err) => err?.code === 'offline'),
+  ]);
+  if (current !== c || token !== loadToken) return;
+  // Der Stream ist zu Ende: das sagen (mit den Vorschlägen wie beim Öffnen), statt weiter zu laden
+  if (offline) return void loadVideo({ video: c.video, fallback: true, notes: c.notes ?? [] });
+  if (!p?.url) return;
+  c.stream = twitchStream(p);
+  send('player:source', { token, video: c.video, stream: c.stream, startMs: null, maxQuality: store.settings.maxQuality, restart: true });
 }
 
 /**
@@ -1245,6 +1270,8 @@ function setupIpc() {
     send('player:error', { token, message: current.error, details: notes });
     broadcastState();
   });
+
+  ipcMain.on('player:stuck', (_e, { token }) => restartTwitch(token));
 
   ipcMain.on('window:fullscreen', (_e, on) => win?.setFullScreen(Boolean(on)));
   ipcMain.on('chat:visible', (_e, on) => {

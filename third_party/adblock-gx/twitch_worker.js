@@ -81,6 +81,7 @@
     const GQL_URL = 'https://gql.twitch.tv/gql';
     const GQL_QUERY = 'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!, $platform: String!) {  streamPlaybackAccessToken(channelName: $login, params: {platform: $platform, playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {    value    signature   authorization { isForbidden forbiddenReasonCode }   __typename  }  videoPlaybackAccessToken(id: $vodID, params: {platform: $platform, playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) {    value    signature   __typename  }}';
     const HOLD_URL = 'https://www.twitch.tv/__adblock_gx_hold.ts';
+    function isHoldUri(uri) { return uri.indexOf(HOLD_URL) === 0; }
     const T = Object.assign({
         fetch: 3500,          // any single request
         search: 1500,         // longest a player request waits for the full-quality search
@@ -107,7 +108,10 @@
         archiveCooldown: 60000, // no recording (channel keeps none, other format) - asked again after this
         archiveMaxBehind: 60000, // a recording further behind the live edge than this is not used
         archiveRefresh: 500,  // a fetched recording playlist is used again for this long (requests at the same moment)
-        archiveKeep: 3000,    // recording not yet as far as the player: its playlist stays as it is this long (buffer)
+        archiveKeep: 3000,    // recording not yet as far as the player: its playlist stays as it is this long after its last
+                              // new segment (while the page does not tell how much the player has left, event 'ahead')
+        archiveLead: 4000,    // ... the page does: until this much is left (the recording's next segment has to load)
+        liveTry: 1200,        // the recording is ready: longest a player request looks for an ad-free live source
         archiveMaxDebt: 20000, // back to live after the recording: at most this much is skipped
         failKeep: 1500        // the ad-free source just failed (network): the player's playlist stays this long (buffer)
     }, INIT.timing || {});
@@ -172,6 +176,13 @@
     let sessionSeq = 0;
     let fallbackMasked = false;
 
+    // how much the player has left in its buffer (event 'ahead', every second or so while an ad runs); null: not told
+    let playerAhead = null;
+    function aheadLeft() {
+        const age = playerAhead ? Date.now() - playerAhead.at : Infinity;
+        return age < 3000 ? Math.max(0, playerAhead.ms - age) : null;
+    }
+
     let channel = null;
     try { channel = new BroadcastChannel(INIT.channel); } catch (e) {}
     if (channel) {
@@ -189,6 +200,7 @@
             else if (d.event === 'fetch-response' && relayed.has(d.id)) relayed.get(d.id)(d);
             else if (d.event === 'proxy-fetch-response' && proxyRelayed.has(d.id)) proxyRelayed.get(d.id)(d);
             else if (d.event === 'stalled') onStalled();
+            else if (d.event === 'ahead') playerAhead = {at: Date.now(), ms: Number(d.ms) || 0};
         });
     }
 
@@ -747,13 +759,14 @@
         return {source: source, switched: false, epoch: 0, offset: 0, dsShift: 0, boundary: -Infinity,
                 lastOut: -1, lastDs: 0, lastEnd: 0, lastHoldAt: 0, holdSeq: 0, hist: new Map(),
                 pdtShift: 0, outEnd: 0, contentEnd: 0, debt: 0, liveEnd: 0, texts: new Map(),
-                adUris: []};
+                adUris: [], fedAt: 0};
     }
 
     // The first segment of `segs` the player does not have yet (by time), or null if there is none.
     // overlap (the recording: 10 s segments, a few seconds behind live): the segment with the first moment
     // the player has not had - it may begin up to 10 s earlier (that part comes twice, nothing is skipped).
-    // Not further back than the recording's second newest segment; nothing yet: null (wait).
+    // Not further back than the recording's second newest segment; nothing yet: null (wait) - or, with
+    // overlap 'again', its newest one: up to 20 s come twice, but the picture goes on instead of black.
     // Back to live after the recording: what came twice or in black (tl.debt) is skipped - as far as the
     // source reaches -, so every ad break does not leave the player a little further behind live.
     function align(tl, segs, overlap) {
@@ -762,7 +775,7 @@
             const floor = Math.max(0, segs.length - 2);
             if (!seen) return segs[floor] || null;
             const i = segs.findIndex(function (s) { return s.pdt !== null && s.pdt + s.dur * 1000 > seen + 250; });
-            return i < 0 ? null : segs[Math.max(i, floor)];
+            return i < 0 ? (overlap === 'again' ? segs[segs.length - 1] : null) : segs[Math.max(i, floor)];
         }
         if (tl.lastOut < 0) return segs[0] || null;
         if (tl.lastEnd && segs.some(function (s) { return s.pdt !== null; })) {
@@ -860,6 +873,28 @@
         return emit(ctx, url, src, segs, !!opts.strip, verbatim ? src.text : null);
     }
 
+    // The segments of `hist` right before number `out`, without a hole; no ads (black is fine). Without those of `epoch`.
+    function endingAt(hist, out, epoch) {
+        const prev = [];
+        for (let i = hist.length - 1; i >= 0; i--) {
+            const e = hist[i];
+            if (e.epoch === epoch || e.out >= out) continue;
+            if ((e.ad && !isHoldUri(e.uri)) || e.out !== (prev.length ? prev[0].out : out) - 1) break;
+            prev.unshift(e);
+        }
+        return prev;
+    }
+
+    // What the player got right before number `out`, whichever quality that was
+    function gotBefore(tl, url, out) {
+        let best = endingAt(tl.hist.get(url) || [], out, null);
+        tl.hist.forEach(function (hist) {
+            if (best.length) return;
+            best = endingAt(hist, out, null);
+        });
+        return best;
+    }
+
     function emit(ctx, url, src, segs, strip, verbatim) {
         const tl = ctx.tl;
         const cur = [];
@@ -875,13 +910,7 @@
         let entries = hist;
         if (cur.length) {
             // keep the end of what the player got from the previous source, so the change is seamless
-            const prev = [];
-            for (let i = hist.length - 1; i >= 0; i--) {
-                const e = hist[i];
-                if (e.epoch === tl.epoch) continue;
-                if (e.ad || e.out !== (prev.length ? prev[0].out : cur[0].out) - 1) break;
-                prev.unshift(e);
-            }
+            let prev = endingAt(hist, cur[0].out, tl.epoch);
             if (!prev.length && cur[0].out === tl.boundary && tl.lastOut >= 0) {
                 // a playlist the player has not had since the switch (the other quality): it gets the
                 // new source's segments before the switch as well, so the player finds the time it
@@ -896,6 +925,15 @@
                                uri: s.uri, dur: s.dur, pdt: s.pdt, ad: false, epoch: tl.epoch - 0.5,
                                opdt: s.pdt !== null ? s.pdt + tl.pdtShift : null});
                 });
+                // From or to the recording (10 s segments) these would carry other times than the same numbers had in
+                // the quality before. Shaka keeps one time per number for all qualities and threw the new playlist
+                // away again (the picture stood still): then what the player got before the switch, as it was.
+                const got = gotBefore(tl, url, b.out);
+                const fits = prev.every(function (e) {
+                    const g = got.find(function (x) { return x.out === e.out; });
+                    return !g || g.opdt === null || e.opdt === null || Math.abs(g.opdt - e.opdt) < 500;
+                });
+                if (!fits) prev = got.filter(function (e) { return e.out > had; });
             }
             const room = Math.max(src.segs.length, 4) - cur.length;
             entries = (room > 0 ? prev.slice(-room) : []).concat(cur);
@@ -916,6 +954,7 @@
             tl.lastDs = last.ds;
             if (last.opdt !== null) tl.outEnd = last.opdt + last.dur * 1000;
             ctx.lagSince = 0;
+            tl.fedAt = Date.now();
         }
         if (last.pdt !== null) tl.lastEnd = Math.max(tl.lastEnd, last.pdt + last.dur * 1000);
         const header = strip ? src.header.filter(function (l) { return !isAdLine(l); }) : src.header;
@@ -953,13 +992,17 @@
         tl.switched = true;
         if (last.pdt !== null) tl.lastEnd = Math.max(tl.lastEnd, last.pdt + last.dur * 1000);
         tl.debt = 0;  // after the black the player goes on at the live edge anyway
-        tl.hist.set(url, entries);
-        tl.adUris = entries.map(function (e) { return e.uri; });
+        // What the player had before stays in its playlist: a segment it has not loaded yet (slow line) would
+        // be gone for good - a hole in its buffer the picture then stands in front of. Not the ad itself.
+        const list = gotBefore(tl, url, entries[0].out).slice(-12).concat(entries);
+        tl.hist.set(url, list);
+        tl.adUris = list.filter(function (e) { return e.ad; }).map(function (e) { return e.uri; });
         ctx.lagSince = 0;
+        tl.fedAt = Date.now();
         const td = Math.max(2, Math.ceil(parseFloat((src.header.find(function (l) {
             return l.startsWith('#EXT-X-TARGETDURATION:');
         }) || ':2').split(':')[1]) || 2));
-        const text = render(['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:' + td, '#EXT-X-MEDIA-SEQUENCE:'], entries, []);
+        const text = render(['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:' + td, '#EXT-X-MEDIA-SEQUENCE:'], list, []);
         tl.texts.set(url, {text: text, at: Date.now()});
         return text;
     }
@@ -2044,9 +2087,22 @@
         // The broadcast's recording (instead of black): asked right away when the player is on black or on
         // the recording already, else alongside the last live attempts below.
         let arP = null;
+        let arReady = null;  // null after T.liveTry, once the recording is there - ends the waiting below
+        const asked = Date.now();
         function askArchive() {
-            if (!arP) arP = archivePlaylist(ctx, want);
+            if (!arP) {
+                arP = archivePlaylist(ctx, want);
+                arReady = arP.then(function (ar) {
+                    return ar ? sleep(Math.max(0, T.liveTry - (Date.now() - asked))).then(function () { return null; }) : new Promise(function () {});
+                });
+            }
             return arP;
+        }
+        // Wait for a live source - but with the recording ready not longer than T.liveTry: every second the
+        // player gets nothing new runs its buffer down (dead proxies used to take 4 s, then it was black).
+        // What is still being asked goes on in the background, for the next refresh.
+        function patient(promise) {
+            return arReady ? Promise.race([promise, arReady]) : promise;
         }
         if (archiveOn && (tl.source === 'hold' || srcType === 'archive')) askArchive();
         // The proxy (last resort before black): is the player on black already - nothing of our own was
@@ -2069,6 +2125,8 @@
         if (wantProxy && tl.source === 'hold') askProxy();
         const cur = curType ? await backupPlaylist(ctx, curType, want, false) : null;
         const curOk = !!cur && !cur.ads;
+        // Nothing ad-free is playing: the recording gets ready alongside, so it can take over at once
+        if (!curOk && natAds && archiveOn && tl.lastOut >= 0) askArchive();
         if (!curOk && !natAds) {
             // backup gone or with ads, own session ad-free: back to it
             const out = serve(ctx, url, nid, nat, {force: true});
@@ -2089,13 +2147,13 @@
             hq = await provenHq(ctx, want, curType);
             if (!hq) {
                 const scan = searchHq(ctx, want, curType);
-                hq = curOk ? null : await within(scan, T.search);  // wait only if nothing ad-free is playing
+                hq = curOk ? null : await patient(within(scan, T.search));  // wait only if nothing ad-free is playing
                 if (hq && hq.want !== want) hq = await backupPlaylist(ctx, hq.type, want, true);
                 if (hq && hq.ads) hq = null;
             }
         }
         // the first ad-free bridge wins: a slow one must not hold up the player's request
-        const lqs = (await firstGood(lqPs, function (b) { return !b.ads; }, T.bridgeWait)).filter(function (b) { return !b.ads; });
+        const lqs = (await patient(firstGood(lqPs, function (b) { return !b.ads; }, T.bridgeWait)) || []).filter(function (b) { return !b.ads; });
         const picks = [];
         if (curOk && !cur.lq) picks.push(cur);
         if (hq && hq.proven) picks.push(hq);
@@ -2126,10 +2184,10 @@
         // a session of our own is ad-free; a held backup that is ad-free again still comes first.
         if (!picks.length && (INIT.holdBackups || wantProxy)) {
             const px = wantProxy ? askProxy() : null;
-            const held = INIT.holdBackups ? await recheckHeldBackups(ctx, want, curType) : [];
+            const held = INIT.holdBackups ? await patient(recheckHeldBackups(ctx, want, curType)) || [] : [];
             held.forEach(function (b) { picks.push(b); });
             if (!picks.length && px) {
-                const got = await within(px, T.proxyWait);
+                const got = await patient(within(px, T.proxyWait));
                 if (got && !got.ads) picks.push(got);
             }
         }
@@ -2188,7 +2246,9 @@
         if (black) {
             // live segments of the player's playlist that are new
             const tl2 = ctx.tl;
-            const fresh = liveRun(nat.segs).some(function (s) {
+            // (on the recording: only behind the ad - those before it are part of the recording's next segments)
+            const behind = typeOf(tl2.source) === 'archive' && nat.segs[nat.segs.length - 1].ad;
+            const fresh = !behind && liveRun(nat.segs).some(function (s) {
                 return tl2.lastOut < 0 || (tl2.source === nid ? s.seq + tl2.offset > tl2.lastOut
                                                                : s.pdt !== null && s.pdt >= tl2.lastEnd - 500);
             });
@@ -2200,16 +2260,29 @@
             }
         }
         // The broadcast's recording instead of black (or the covered ad): the stream goes on a few seconds
-        // behind live. Not yet as far as what the player has (its segments are 10 s): the player still has
-        // a few seconds of the stream in its buffer, so its playlist stays as it is for a moment
-        // (T.archiveKeep) - mostly the recording has caught up by then. Black only after that.
+        // behind live. Not yet as far as what the player has (it is written in 10 s segments, 5 to 15 s behind
+        // live): the player's playlist stays as it is while its buffer lasts - often the recording catches up.
+        // If not, its newest segment comes again: up to 20 s twice, but no black.
         if (archiveOn && ctx.tl.lastOut >= 0) {
-            const ar = await within(askArchive(), T.archiveWait);
-            const a = ctx.archive;
+            let answered = false;
+            const ar = await within(askArchive().then(function (x) { answered = true; return x; }), T.archiveWait);
+            if (ctx.archive) ctx.archive.pending = !answered;  // it takes a while: black, but it is on its way
             if (ar) {
                 const was = ctx.tl.source;
-                const out = serve(ctx, url, ar.id, ar.parsed, {overlap: true});
-                if (a) a.pending = !out;
+                let out = serve(ctx, url, ar.id, ar.parsed, {overlap: true});
+                if (!out) {
+                    const kept = was !== 'hold' ? ctx.tl.texts.get(url) : null;
+                    const left = aheadLeft();
+                    const wait = left !== null ? left > T.archiveLead : Date.now() - ctx.tl.fedAt < T.archiveKeep;
+                    if (kept && wait) {
+                        if (!ctx.archiveKeepSince) {
+                            ctx.archiveKeepSince = Date.now();
+                            report('archive-wait', left !== null ? {puffer: Math.round(left / 100) / 10} : {});
+                        }
+                        return kept.text;
+                    }
+                    out = serve(ctx, url, ar.id, ar.parsed, {overlap: 'again'});
+                }
                 if (out) {
                     if (was !== ar.id) report('backup', {type: 'archive', res: ar.res, behind: Math.round(ar.behind / 1000)});
                     countSource(ctx, 'archive');
@@ -2218,16 +2291,6 @@
                     ctx.archiveKeepSince = 0;
                     return out;
                 }
-                const kept = ctx.tl.source !== 'hold' && T.archiveKeep > 0 ? ctx.tl.texts.get(url) : null;
-                if (kept && Date.now() - kept.at < 4000) {
-                    if (!ctx.archiveKeepSince) {
-                        ctx.archiveKeepSince = Date.now();
-                        report('archive-wait');
-                    }
-                    if (Date.now() - ctx.archiveKeepSince < T.archiveKeep) return kept.text;
-                }
-            } else if (a) {
-                a.pending = false;
             }
         }
         setArchive(ctx, false);

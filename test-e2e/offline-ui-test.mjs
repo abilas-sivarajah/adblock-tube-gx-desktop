@@ -140,6 +140,48 @@ try {
   await win.keyboard.press('Escape');
   await win.evaluate(() => { document.getElementById('video').currentTime = 19; });
   check(await win.locator('.toast', { hasText: 'kein weiteres Video' }).first().waitFor({ timeout: 8000 }).then(() => true, () => false), 'am Ende des Videos ist Schluss');
+
+  console.log('• Twitch live hängt');
+  await app.context().route(/ttvnw\.net|gql\.twitch\.tv/, () => {}); // keine Antwort: Der Stream lädt und lädt
+  await app.evaluate(({ net, BrowserWindow }) => {
+    const sim = (globalThis.sim = { net: true, live: true, asked: 0, sent: [] });
+    const stream = { id: '1', title: 'Teststream', viewersCount: 5, createdAt: new Date().toISOString(), game: null };
+    net.fetch = async (_url, init) => {
+      if (!sim.net) throw new Error('net::ERR_INTERNET_DISCONNECTED');
+      const { query } = JSON.parse(init?.body ?? '{}');
+      if (query?.includes('PlaybackAccessToken')) return Response.json({ data: { streamPlaybackAccessToken: { value: `t${++sim.asked}`, signature: 's', authorization: { isForbidden: false } } } });
+      if (query?.includes('user(login')) return Response.json({ data: { user: { id: '9', login: 'testkanal', displayName: 'Testkanal', followers: { totalCount: 1 }, stream: sim.live ? stream : null } } });
+      return Response.json({ data: {} });
+    };
+    const contents = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('renderer/index.html')).webContents;
+    const send = contents.send.bind(contents);
+    contents.send = (channel, data) => {
+      if (/^player:(source|error|loading)$/.test(channel)) sim.sent.push({ channel, token: data.token, url: data.stream?.url, restart: data.restart, offline: data.offline });
+      send(channel, data);
+    };
+  });
+  const sent = () => app.evaluate(() => globalThis.sim.sent);
+  const until = async (ok) => {
+    for (let i = 0; i < 40 && !ok(await sent()); i++) await sleep(100);
+    return sent();
+  };
+  const stuck = (token) => win.evaluate((t) => window.gx.stuck({ token: t }), token);
+  await win.evaluate(() => window.gx.play({ id: 'twitch:testkanal', title: 'Teststream', channelName: 'Testkanal', thumbnail: null, durationSec: -1, isLive: true }));
+  const first = (await until((l) => l.some((m) => m.channel === 'player:source'))).at(-1);
+  check(first?.url?.includes('t1'), 'Stream geöffnet');
+  await stuck(first.token);
+  const again = (await until((l) => l.some((m) => m.restart))).at(-1);
+  check(again.restart && again.token === first.token && again.url !== first.url, 'steht das Bild: derselbe Stream mit neuer Adresse');
+  const before = (await sent()).length;
+  await stuck(first.token - 1);
+  await app.evaluate(() => { globalThis.sim.net = false; });
+  await stuck(first.token);
+  await sleep(1000);
+  check((await sent()).length === before, 'Netz weg (oder ein altes Video): nichts ändert sich');
+  await app.evaluate(() => { globalThis.sim.net = true; globalThis.sim.live = false; });
+  await stuck(first.token);
+  check((await until((l) => l.some((m) => m.channel === 'player:error'))).at(-1).offline === true, 'Stream zu Ende: das steht da');
+  check(await win.getByText('Testkanal ist gerade nicht live').first().waitFor({ timeout: 3000 }).then(() => true, () => false), '… auch im Fenster');
   check(errors.length === 0, `keine Fehler im Fenster${errors.length ? ': ' + errors.join(' | ') : ''}`);
 } catch (err) {
   failures.push(String(err?.message ?? err));

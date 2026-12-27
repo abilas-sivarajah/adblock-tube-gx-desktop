@@ -994,7 +994,7 @@ test('Werbung schon beim Öffnen (Preroll), überall: erst kurz schwarz, dann di
   assert.ok(tw.events.some((e) => e.event === 'native-back' && e.from === 'archive'));
 });
 
-test('Aufzeichnung noch nicht so weit und der Puffer reicht nicht: kurz schwarz, dann die Aufzeichnung, danach live', async () => {
+test('Aufzeichnung noch nicht so weit und der Puffer reicht nicht: ihr neuestes Stück noch einmal statt schwarz, danach live', async () => {
   const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 3000 }, timing: { archiveRefresh: 0, archiveKeep: 30 } });
   tw.head = 53;
   await tw.start();
@@ -1005,15 +1005,16 @@ test('Aufzeichnung noch nicht so weit und der Puffer reicht nicht: kurz schwarz,
   assert.equal(holds(await tw.refresh()), 0, 'erst der Puffer');
   await new Promise((r) => setTimeout(r, 40));
   let p = await tw.refresh();
-  assert.ok(holds(p) > 0, 'Puffer aufgebraucht: kurz schwarz, bis die Aufzeichnung aufgeholt hat');
-  assert.ok(tw.events.some((e) => e.event === 'masked' && e.hold && e.archive), 'Hinweis: gleich geht es aus der Aufzeichnung weiter');
-  assertSmoothTime(p, seen, 'Ersatzbild');
+  assert.equal(holds(p), 0, 'Puffer aufgebraucht: trotzdem nicht schwarz');
+  assert.match(archiveSegs(p)[0]?.uri ?? '', /\/720p60\/9\.ts$/, 'das neueste Stück der Aufzeichnung (bis 100 s)');
+  assertSmoothTime(p, seen, 'Wiederholung');
   tw.head = 57;
   p = await tw.refresh();
-  assert.match(archiveSegs(p)[0]?.uri ?? '', /\/720p60\/10\.ts$/, 'ab dem Stück mit der ersten ungesehenen Sekunde');
-  assertSmoothTime(p, seen, 'Wechsel zur Aufzeichnung');
+  assert.match(archiveSegs(p).at(-1)?.uri ?? '', /\/720p60\/10\.ts$/, 'weiter mit dem nächsten Stück');
+  assert.equal(archiveSegs(p).filter((s) => /\/9\.ts$/.test(s.uri)).length, 1, 'nur einmal wiederholt');
+  assertSmoothTime(p, seen, 'Aufzeichnung');
   const seq = last(p).seq;
-  // schwarz und doppelt (gut 8 s): beim Zurück wird übersprungen, so weit die eigene Sitzung reicht
+  // doppelt gesehen (gut 10 s): beim Zurück wird übersprungen, so weit die eigene Sitzung reicht
   tw.ads.clear();
   tw.head++;
   p = await tw.refresh();
@@ -1021,6 +1022,101 @@ test('Aufzeichnung noch nicht so weit und der Puffer reicht nicht: kurz schwarz,
   const back = p.segs.filter((s) => s.seq > seq);
   assert.match(back[0]?.uri ?? '', /\/native\/57\.ts$/, 'gleich das neueste Live-Stück (114 s) statt 110 s');
   assert.ok(tw.events.some((e) => e.event === 'native-back' && e.from === 'archive'));
+});
+
+test('Aufzeichnung noch nicht so weit: gewartet wird, solange der Player noch Vorrat hat (Meldung ahead)', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 3000 }, timing: { archiveRefresh: 0, archiveKeep: 10 } });
+  tw.head = 53;
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  for (const ms of [9000, 7000, 4500]) {
+    tw.head++;
+    tw.send({ event: 'ahead', ms });
+    await new Promise((r) => setTimeout(r, 20)); // länger als archiveKeep: der Vorrat zählt
+    const p = await tw.refresh();
+    assert.equal(holds(p) + archiveSegs(p).length, 0, `${ms} ms Vorrat: nichts doppelt, nichts schwarz`);
+    assert.ok(!p.segs.some((s) => s.ad), 'keine Werbung');
+  }
+  assert.ok(tw.events.some((e) => e.event === 'archive-wait' && e.puffer > 8));
+  tw.send({ event: 'ahead', ms: 3000 });
+  const p = await tw.refresh();
+  assert.equal(holds(p), 0);
+  assert.ok(archiveSegs(p).length > 0, 'der Vorrat geht zu Ende: jetzt aus der Aufzeichnung');
+});
+
+test('Auf der Aufzeichnung kein Sprung zurück zu den Live-Stücken vor der Werbung', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 5000 }, timing: { archiveRefresh: 0, archiveKeep: 0 } });
+  tw.head = 57;
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.adFrom = 57; // davor stehen noch Live-Stücke im Fenster
+  const uris = [];
+  for (let i = 0; i < 4; i++) {
+    tw.head++;
+    for (const s of (await tw.refresh()).segs) if (!uris.includes(`${s.seq} ${s.uri}`)) uris.push(`${s.seq} ${s.uri}`);
+  }
+  const played = uris.map((u) => u.split('/').slice(-2).join('/'));
+  assert.equal(new Set(played).size, played.length, `nichts zweimal: ${played.join(' ')}`);
+  assert.ok(played.some((u) => u.startsWith('720p60/')), 'aus der Aufzeichnung');
+  assert.ok(!played.slice(played.findIndex((u) => u.startsWith('720p60/'))).some((u) => u.startsWith('native/')), played.join(' '));
+});
+
+test('Qualitätswechsel während der Aufzeichnung: gleiche Nummern, gleiche Zeiten', async () => {
+  const tw = fakeTwitch({ init: { archive: true }, archive: { lag: 0 }, timing: { archiveRefresh: 0, archiveKeep: 0 } });
+  tw.head = 57;
+  await tw.start();
+  const seen = new Map();
+  assertSmoothTime(await tw.refresh(), seen, '720p');
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head += 3;
+  assertSmoothTime(await tw.refresh(), seen, '720p aus der Aufzeichnung');
+  const low = await tw.refresh(480);
+  assert.match(last(low).uri, /\/480p30\//);
+  assert.ok(low.segs.length > 1, 'mit dem, was davor lief');
+  assertSmoothTime(low, seen, '480p'); // Shaka führt eine Zeit je Nummer für alle Qualitäten
+  tw.head += 5;
+  assertSmoothTime(await tw.refresh(480), seen, '480p, das nächste Stück');
+  assertSmoothTime(await tw.refresh(), seen, 'zurück zu 720p');
+  tw.ads.clear();
+  tw.head++;
+  assertSmoothTime(await tw.refresh(480), seen, 'wieder live');
+  assertSmoothTime(await tw.refresh(), seen, 'wieder live in 720p');
+});
+
+test('Tote Proxys halten den Player nicht auf, wenn die Aufzeichnung bereitliegt', async () => {
+  const dead = 'https://tot.example';
+  const tw = fakeTwitch({ init: { archive: true, proxyMode: 'fallback', proxyUrl: dead }, proxies: { [dead]: 'ok' }, archive: { lag: 3000 }, timing: { archiveRefresh: 0, liveTry: 60, proxyWait: 3000 } });
+  tw.head = 55;
+  tw.slow.set('proxy', 3000);
+  tw.slowPlaylist = new Map([['proxy', 3000]]);
+  await tw.start();
+  await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++;
+  const began = Date.now();
+  let p = await tw.refresh();
+  assert.ok(Date.now() - began < 1000, `Antwort nach ${Date.now() - began} ms`);
+  assert.equal(holds(p), 0, 'nicht schwarz');
+  assert.ok(!p.segs.some((s) => s.ad), 'keine Werbung');
+});
+
+test('Schwarz: die Stücke davor bleiben in der Playlist (sonst fehlen sie einem Player mit langsamer Leitung)', async () => {
+  const tw = fakeTwitch();
+  await tw.start();
+  const before = await tw.refresh();
+  for (const s of EVERYONE) tw.ads.add(s);
+  tw.head++;
+  const p = await tw.refresh();
+  assert.ok(holds(p) > 0);
+  assert.deepEqual(p.segs.filter((s) => /\/native\//.test(s.uri)).map((s) => s.uri), before.segs.map((s) => s.uri));
+  assert.ok(!p.segs.some((s) => s.ad && !s.uri.includes('__adblock_gx_hold')), 'aber keine Werbung');
+  for (let i = 1; i < p.segs.length; i++) assert.equal(p.segs[i].seq, p.segs[i - 1].seq + 1);
+  tw.ads.clear();
+  tw.head++;
+  const q = await tw.refresh();
+  assert.ok(q.segs.find((s) => s.seq === before.segs.at(-1).seq), 'auch danach noch da');
 });
 
 test('Aufzeichnung schon weit genug: sofort weiter, ohne schwarzes Bild', async () => {
@@ -1401,7 +1497,7 @@ test('Gehaltene Ersatz-Sitzungen (holdBackups): kein neues Token bei kurzer Star
   await new Promise((r) => setTimeout(r, 20));
   tw.head++;
   const p2 = await tw.refresh();
-  assert.equal(holds(p2), 0, 'sofort kein schwarzes Bild mehr');
+  assert.equal(holds({ segs: p2.segs.filter((s) => s.seq > last(p1).seq) }), 0, 'sofort kein schwarzes Bild mehr');
   assert.match(last(p2).uri, /\/popout\//, 'gehaltene popout-Sitzung übernimmt sofort');
   assert.ok(!p2.segs.some((s) => s.ad), 'alte Werbestücke der Backup-Sitzung wurden herausgeschnitten');
   assert.equal(tw.tokenCalls.length, tokensAfterFirst, 'kein neues Token angefordert (Sitzung wurde gehalten)');

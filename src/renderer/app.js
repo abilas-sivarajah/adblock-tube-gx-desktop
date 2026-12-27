@@ -56,7 +56,11 @@ const player = new Player(video, {
     else toast(`${seg.label} übersprungen`, { action: 'Rückgängig', run: () => player.undoSkip() });
   },
   onTracks: () => renderQualityButton(),
-  onStalled: () => notifyAdBlock({ event: 'stalled' }),
+  onStalled: (info) => {
+    logAdEvent({ event: 'haengt', ...info }); // ins Protokoll: ohne das war ein Dauer-Ladekreis dort nicht zu sehen
+    if (!info?.weiter) notifyAdBlock({ event: 'stalled' });
+  },
+  onAhead: (ms) => notifyAdBlock({ event: 'ahead', ms }),
   isCovered: (uri) => ad.cover.segments.has(uri),
   stayAtEnd: () => {
     const stop = sleep.takeEnd();
@@ -297,8 +301,9 @@ function onLoading({ token, video: v }) {
 
 let lastDegradedHint = 0;
 
-function onSource({ token, stream, startMs, maxQuality }) {
+function onSource({ token, stream, startMs, maxQuality, restart = false }) {
   if (token !== state.token) return;
+  if (restart) resetAdOverlay(); // neue Sitzung: was der Werbeblocker zur alten gemeldet hat, gilt nicht mehr
   state.stream = stream;
   if (stream?.kind === 'twitch') {
     notifyAdBlock({ event: 'viewer', headers: stream.viewer ?? {}, vod: !stream.isLive });

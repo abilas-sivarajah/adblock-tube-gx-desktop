@@ -108,6 +108,9 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   Nach der Werbepause holt der Player den Rückstand wieder auf und ist kurz darauf zurück bei live.
   Beim Wechsel zwischen den Sitzungen bleiben die Zeitstempel durchgehend, so springt der Player auch bei
   einem Qualitätswechsel nicht zurück (früher wiederholten sich danach Stücke von ~2 s mehrmals hintereinander).
+- **Kein Dauer-Ladekreis:** Bleibt das Bild trotz Vorrat stehen oder war das Netz kurz weg, kommt der Player von selbst
+  wieder in Gang – ohne den Stream von Hand neu zu laden. Neu geladen wird erst nach 10 s Stillstand; das steht dann als
+  „haengt“ im Protokoll des Werbeblockers.
 - **Werbefreier Proxy (Notlösung):** Zeigt Twitch in *allen* eigenen Sitzungen Werbung, fragt GX Tube als letzte
   Möglichkeit einen Playlist-Proxy in einem Land ohne Twitch-Werbung (Standard: luminous.dev, eigene Adressen
   möglich). Über ihn laufen **nur die Playlists** – das Video, dein Konto, Cookies und Geräte-IDs nie; er sieht aber,
@@ -276,7 +279,7 @@ test-e2e/account-test.mjs    # Code fürs Handy, Anmeldefenster, Laden mit Konto
 test-e2e/channel-test.mjs    # Kanalseite, Abonnieren, "Neu von deinen Abos"
 test-e2e/twitch-test.mjs     # Twitch: Startseite, Live mit Werbeblocker und Chat, Kanal, VOD, vom Handy, Anmeldung
 test-e2e/twitch-ad-test.mjs  # Twitch-Werbepausen nachgestellt im echten Player: Hänger, 360p-Zeit, Rückweg, beide Formate
-test-e2e/twitch-sim-test.mjs # Twitch komplett nachgestellt (ohne Internet): Werbung überall, mit und ohne Aufzeichnung, beim Öffnen, Bild im Bild, Vorschau
+test-e2e/twitch-sim-test.mjs # Twitch komplett nachgestellt (ohne Internet): Werbung überall, mit und ohne Aufzeichnung, beim Öffnen, Bild im Bild, Vorschau, langsame Leitung, Netzausfall
 test-e2e/offline-ui-test.mjs # Oberfläche ohne Internet mit Beispieldaten
 test-e2e/youtube-ui-test.mjs # YouTube-Oberfläche (unsichtbar, stumm): Infos, Kapitel, Untertitel, Suche, Playlists, SponsorBlock
 ```

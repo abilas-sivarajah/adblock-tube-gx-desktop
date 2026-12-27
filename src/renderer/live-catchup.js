@@ -38,3 +38,28 @@ export function liveStep({ t, segments, buffered, rate = 1, archive = false, aft
   if (ahead > FAR) return { rate: RATE };
   return { rate: rate > 1 && ahead > TARGET + 1 ? RATE : 1 };
 }
+
+/**
+ * Um wie viel (s) Shakas Live-Rand [edge] verschoben werden muss, damit er am Ende der Playlist [end] liegt; 0: passt.
+ * Shaka rechnet ihn aus der Uhr und der Länge des längsten Stücks, das es je sah: Nach den 10-s-Stücken der Aufzeichnung
+ * läge er bis zum nächsten Laden 8 s und mehr zu früh. Alles dahinter gilt dann als „noch nicht gesendet“ – vor einer
+ * Lücke im Puffer blieb das Bild deshalb stehen, obwohl dahinter genug lag (Dauer-Ladekreis nach einer Werbepause).
+ * [last]: Länge des letzten Stücks – so lange darf das nächste auf sich warten lassen.
+ */
+export function edgeShift({ edge, end, last }) {
+  if (![edge, end, last].every(Number.isFinite)) return 0;
+  if (edge < end - 0.05) return end - edge;
+  const latest = end + last + 2;
+  return edge > latest ? latest - edge : 0;
+}
+
+const STUCK = 10; // s Stillstand, ab denen ein neuer Anfang hilft …
+const STUCK_SLOW = 20; // … und wenn noch geladen wird (langsame Leitung)
+
+/**
+ * Hängt der Player fest? [still]: s, seit denen das Bild steht · [ahead]: s Vorrat hinter dieser Stelle (auch hinter
+ * Lücken) · [idle]: s, seit denen nichts mehr in den Puffer kam.
+ */
+export function isStuck({ still, ahead, idle }) {
+  return still >= STUCK_SLOW || (still >= STUCK && (ahead >= 2 || idle >= STUCK - 2));
+}

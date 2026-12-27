@@ -7,12 +7,13 @@ import { attachSabr } from './sabr.js';
 import { videoTrackId, videoTrafFirst } from './mp4-fix.js';
 import { parseEmsgSegmentMetadata } from './vendor/googlevideo.js';
 import { audioRenditions, firstSegment, isPackedAdts, markPackedAudio, unmarkSegmentUrl } from './packed-audio.js';
-import { bufferedRanges, smallGapTarget } from './gap-jump.js';
-import { isBlack, liveStep } from './live-catchup.js';
+import { ANY_GAP, MAX_GAP, bufferedRanges, smallGapTarget } from './gap-jump.js';
+import { edgeShift, isBlack, isStuck, liveStep } from './live-catchup.js';
 
 // Ist die Tonspur (Playlist-Adresse) "packed audio"? Einmal je Tonspur anhand des ersten Stücks geprüft
 const packedAudio = new Map();
 
+const TWITCH_WINDOW = 45; // s Twitch live, die Shaka im Blick behält (die Playlist hat 30 s) – unter der Minute, ab der es eine Zeitleiste gibt
 const REPORT_EVERY_MS = 1000;
 
 /** Kurzer Grund für die Details ("HTTP 403", "Server streaming error, Schutzstatus 3" …). */
@@ -60,12 +61,13 @@ export function stripAudioOnly(text) {
 }
 
 export class Player {
-  constructor(video, { onStatus, onSkip, onTracks, onStalled, isCovered, stayAtEnd } = {}) {
+  constructor(video, { onStatus, onSkip, onTracks, onStalled, onAhead, isCovered, stayAtEnd } = {}) {
     this.video = video;
     this.onStatus = onStatus ?? (() => {});
     this.onSkip = onSkip ?? (() => {});
     this.onTracks = onTracks ?? (() => {});
-    this.onStalled = onStalled ?? (() => {});
+    this.onStalled = onStalled ?? (() => {}); // Twitch live hängt: { stand, … } – weiter: { weiter }, neu geladen: { neu }
+    this.onAhead = onAhead ?? (() => {}); // Twitch live, jede Sekunde: Vorrat im Puffer (ms)
     this.isCovered = isCovered ?? (() => false); // Adresse eines Stücks, das verdeckt werden muss (Twitch-Werbung)
     this.stayAtEnd = stayAtEnd ?? (() => false); // Schlaf-Timer: nach diesem Video kein nächstes
     this.token = null;
@@ -83,7 +85,11 @@ export class Player {
     this.shaka = null;
     this.sabr = null; // SABR-Adapter des aktuellen Videos (nur bei kind 'sabr')
     this.stallTimer = null;
-    this.gapAt = { t: -1, since: 0 }; // wo und seit wann das Bild vor einer kleinen Lücke steht (#jumpSmallGap)
+    this.gapAt = { t: -1, since: 0 }; // wo und seit wann das Bild vor einer Lücke steht (#jumpGap)
+    this.edgeOffset = 0; // Korrektur von Shakas Live-Rand (ms, #holdEdge)
+    this.edgeEnd = null; // { end, last }: Ende der Playlist und Länge ihres letzten Stücks, zuletzt gesehen
+    this.watch = null; // Wächter über Twitch live (#watchLive), erst wenn der Stream geladen ist
+    this.reloads = { at: 0, count: 0 }; // neu geladen, weil er hing
     this.videoId = null;
     this.mutedBySponsor = false; // ein SponsorBlock-Abschnitt ist gerade stumm geschaltet
     this.forcedMute = new Set(); // Gründe, aus denen das Video stumm bleibt ('ad', 'sponsor')
@@ -130,7 +136,7 @@ export class Player {
         this.#setStatus('buffering');
         if (this.kind === 'twitch' && this.isLive) {
           this.stallTimer = setTimeout(() => {
-            if (this.status === 'buffering' && this.kind === 'twitch' && this.isLive) this.onStalled();
+            if (this.status === 'buffering' && this.kind === 'twitch' && this.isLive) this.onStalled(this.#stallInfo());
           }, 4500);
         }
       } else if (this.status !== 'loading') {
@@ -161,8 +167,10 @@ export class Player {
     });
     v.addEventListener('volumechange', () => this.report(true));
     setInterval(() => {
-      this.#jumpSmallGap();
+      this.#holdEdge();
+      this.#jumpGap();
       this.#keepUp();
+      this.#watchLive();
     }, 250);
     v.addEventListener('ratechange', () => this.report(true));
     v.addEventListener('seeked', () => this.report(true));
@@ -170,15 +178,25 @@ export class Player {
   }
 
   #configure() {
+    const twitchLive = this.kind === 'twitch' && this.isLive;
     this.shaka.configure({
       streaming: {
         bufferingGoal: 60,
         rebufferingGoal: 1.5,
         bufferBehind: 30,
         retryParameters: { maxAttempts: 3, baseDelay: 400, backoffFactor: 2, timeout: 20000 },
+        // so lange (s) lässt Shaka eine Qualität aus, die nicht lädt; bei Twitch live kurz: Nach einem Aussetzer des
+        // Netzes sind sonst alle gesperrt, siehe #revive
+        maxDisabledTime: twitchLive ? 5 : 30,
       },
       // updatePeriod: -1 = wie die Playlist es sagt (Dauer ihres letzten Stücks), siehe setUpdatePeriod
-      manifest: { retryParameters: { maxAttempts: 2, baseDelay: 500, timeout: 20000 }, updatePeriod: this.updatePeriod ?? -1 },
+      manifest: {
+        retryParameters: { maxAttempts: 2, baseDelay: 500, timeout: 20000 },
+        updatePeriod: this.updatePeriod ?? -1,
+        // Twitch live: festes Fenster. Shaka nähme sonst die Länge der gerade geladenen Playlist – mitten im Wechsel der
+        // Qualität ist das 0, und es verwarf alle Stücke der neuen gleich wieder (Dauer-Ladekreis)
+        availabilityWindowOverride: twitchLive ? TWITCH_WINDOW : NaN,
+      },
       abr: {
         enabled: this.fixedHeight === 0,
         // Gleich in guter Qualität starten (Standard: 1 Mbit/s ≈ 480p); ist die Leitung langsamer, schaltet Shaka herunter
@@ -332,6 +350,7 @@ export class Player {
   /** Wird angezeigt, sobald der Hauptprozess ein Video lädt (Stream kommt gleich). */
   async prepare(token) {
     clearTimeout(this.stallTimer);
+    this.watch = null;
     this.token = token;
     this.segments = [];
     this.skipped.clear();
@@ -348,6 +367,9 @@ export class Player {
     const seq = ++this.loadSeq;
     clearTimeout(this.stallTimer);
     this.httpErrors = [];
+    this.watch = null;
+    this.edgeOffset = 0;
+    this.edgeEnd = null;
     this.liveAudio = null;
     this.token = token;
     this.kind = stream.kind;
@@ -384,6 +406,7 @@ export class Player {
         await this.shaka.load(stream.url, null, 'application/x-mpegurl');
       }
       if (seq !== this.loadSeq) return;
+      if (stream.kind === 'twitch' && this.isLive) this.watch = { t: -1, since: Date.now(), end: -1, fed: Date.now(), told: 0, hung: false, failed: false, revived: 0 };
       // Beendeter Stream (Aufzeichnung direkt danach): wie ein Video, mit Dauer
       if (stream.kind === 'hls' && !this.shaka.isLive()) this.isLive = false;
       if (stream.kind === 'dash' || stream.kind === 'sabr') this.#selectOriginalAudio(stream);
@@ -402,6 +425,7 @@ export class Player {
   async stop() {
     ++this.loadSeq;
     clearTimeout(this.stallTimer);
+    this.watch = null;
     this.#resetVideoState();
     this.token = null;
     this.status = 'idle';
@@ -414,6 +438,7 @@ export class Player {
     if (!this.token) return;
     const code = err?.code;
     const http = code === 1001 || code === 1002 || code === 1003;
+    if (http && !err.handled && this.watch) this.watch.failed = true;
     const status = code === 1001 ? err?.data?.[1] : null;
     // Shaka meldet Ladefehler als "behebbar" und versucht es endlos weiter. Ein einzelner Aussetzer
     // ist egal – lehnt YouTube aber ab (403) oder scheitert es wiederholt, hilft nur ein anderer Client.
@@ -423,13 +448,18 @@ export class Player {
       this.httpErrors = (this.httpErrors ?? []).filter((t) => now - t < 30_000);
       this.httpErrors.push(now);
       // Twitch: erst wiederholte Ladefehler zählen als Hänger (ein einzelner Aussetzer würde sonst die Quelle wechseln)
-      if (this.kind === 'twitch' && this.isLive && this.httpErrors.length >= 2) this.onStalled();
+      if (this.kind === 'twitch' && this.isLive && this.httpErrors.length >= 2) this.onStalled({ ...this.#stallInfo(), fehler: errorDetail(err) });
       if (status !== 403 && status !== 410 && this.httpErrors.length < 3) {
         console.warn('Player-Hinweis', code, status ?? '');
         return;
       }
     }
     this.httpErrors = [];
+    // Twitch live, Netz kurz weg: kein Ende, #watchLive bringt ihn wieder in Gang (erst nach fünfmal Neuladen aufgeben)
+    if (this.watch && http && status !== 403 && status !== 410 && this.reloads.count < 5) {
+      console.warn('Player-Hinweis', code, status ?? '');
+      return;
+    }
     console.warn('Player-Fehler', code, status ?? '');
     const message = http
       ? `${this.kind === 'twitch' ? 'Twitch' : 'YouTube'} hat den Stream abgelehnt.`
@@ -722,6 +752,112 @@ export class Player {
     return [];
   }
 
+  /** Twitch live: Shakas Live-Rand am Ende der Playlist halten (Regel und Grund: [edgeShift]). */
+  #holdEdge() {
+    if (this.kind !== 'twitch' || !this.isLive || !this.watch) return;
+    const manifest = this.shaka?.getManifest();
+    const timeline = manifest?.presentationTimeline;
+    if (!timeline) return;
+    let end = -Infinity;
+    let last = 0;
+    // gerade keine Playlist da (Wechsel der Qualität, Netz weg): das Bisherige gilt weiter
+    if (this.edgeEnd) ({ end, last } = this.edgeEnd);
+    for (const variant of manifest.variants) {
+      const index = variant.video?.segmentIndex; // nur die gerade geladene Qualität hat einen
+      const n = index ? index.getNumReferences() : 0;
+      const seg = n ? index.get(index.getNumEvicted() + n - 1) : null;
+      if (!seg || seg.getEndTime() <= end) continue;
+      end = seg.getEndTime();
+      last = end - seg.getStartTime();
+      this.edgeEnd = { end, last };
+    }
+    const shift = edgeShift({ edge: timeline.getSegmentAvailabilityEnd(), end, last });
+    if (!shift) return;
+    this.edgeOffset += shift * 1000;
+    timeline.setClockOffset(this.edgeOffset);
+  }
+
+  /** Vorrat (s) hinter der Abspielstelle, auch hinter Lücken. */
+  #bufferedAhead() {
+    const t = this.video.currentTime;
+    return bufferedRanges(this.video.buffered).reduce((sum, r) => sum + Math.max(0, r.end - Math.max(r.start, t)), 0);
+  }
+
+  /** Woran es hängt – fürs Protokoll des Werbeblockers. */
+  #stallInfo() {
+    const v = this.video;
+    const s = (x) => Math.round(x * 10) / 10;
+    const range = this.shaka?.seekRange?.() ?? { start: 0, end: 0 };
+    return {
+      stelle: s(v.currentTime),
+      puffer: bufferedRanges(v.buffered).map((r) => `${s(r.start)}–${s(r.end)}`).join(' ') || 'leer',
+      fenster: `${s(range.start)}–${s(range.end)}`,
+      qualitaet: this.currentHeight() || undefined,
+      springt: v.seeking || undefined,
+      aufzeichnung: this.live.archive || undefined,
+    };
+  }
+
+  /**
+   * Twitch live: Steht das Bild, obwohl es weitergehen könnte, hilft nur neu laden – das tat bisher der Nutzer von Hand.
+   * Der Stream wird dafür frisch geholt (Hauptprozess); klappt das nicht (Netz weg), bleibt alles, wie es ist.
+   */
+  #watchLive() {
+    const v = this.video;
+    const w = this.watch;
+    if (!w || !this.token) return;
+    const now = Date.now();
+    const ranges = v.buffered;
+    const end = ranges.length ? ranges.end(ranges.length - 1) : -1;
+    if (end !== w.end) {
+      w.end = end;
+      w.fed = now;
+      w.failed = false;
+    }
+    if (w.failed && now - w.fed >= 1000 && now - w.revived >= 2000 && this.#bufferedAhead() < 5) {
+      w.revived = now;
+      this.#revive();
+    }
+    if (now - w.told >= 1000) {
+      w.told = now;
+      this.onAhead(Math.max(0, this.bufferedMs - this.positionMs));
+    }
+    // Ein Sprung ist noch kein Bild: erst wenn es wirklich weiterläuft, beginnt die Zeit von vorn
+    const runs = v.currentTime !== w.t && !v.seeking && v.readyState > 2;
+    w.t = v.currentTime;
+    if (runs || v.paused || v.ended || this.status === 'error') {
+      if (runs && w.hung) this.onStalled({ weiter: `nach ${((now - w.since) / 1000).toFixed(1)} s` });
+      w.hung = false;
+      w.since = now;
+      if (now - this.reloads.at > 60_000) this.reloads.count = 0;
+      return;
+    }
+    const still = (now - w.since) / 1000;
+    if (still >= 4.5) w.hung = true;
+    if (!isStuck({ still, ahead: this.#bufferedAhead(), idle: (now - w.fed) / 1000 })) return;
+    // nicht öfter als nötig: nach 20, 40, dann alle 60 s
+    if (now - this.reloads.at < Math.min(60, 20 * this.reloads.count) * 1000) return;
+    this.reloads = { at: now, count: this.reloads.count + 1 };
+    this.onStalled({ neu: `Bild steht seit ${still.toFixed(1)} s`, ...this.#stallInfo() });
+    window.gx.stuck?.({ token: this.token });
+  }
+
+  /**
+   * Ist die Playlist einer neuen Qualität nicht zu haben und keine andere übrig, lädt Shaka nie wieder etwas (5.2:
+   * retry() übergeht genau diesen Fehler) – der Ladekreis drehte sich, bis man den Stream von Hand neu lud. Ein Wechsel
+   * der Qualität stößt es wieder an; der Vorrat bleibt dabei erhalten.
+   */
+  #revive() {
+    const tracks = this.shaka.getVariantTracks();
+    const active = tracks.find((t) => t.active);
+    const others = tracks.filter((t) => !t.active && t.height).sort((a, b) => b.height - a.height);
+    const other = others.find((t) => t.height < (active?.height ?? Infinity)) ?? others.at(-1);
+    if (!other) return; // alle gerade gesperrt (maxDisabledTime): beim nächsten Mal
+    this.shaka.selectVariantTrack(other);
+    // selbst gewählte Qualität: sofort zurück, das holt ihre Playlist neu
+    if (this.fixedHeight && active) this.shaka.selectVariantTrack(active);
+  }
+
   /** Twitch live: nicht weiter hinter live als nötig, kein Schwarz zu viel (Regel: [liveStep]). */
   #keepUp() {
     const v = this.video;
@@ -828,16 +964,20 @@ export class Player {
   /**
    * Twitch live: steht das Bild länger als einen Moment vor einer kleinen Lücke im Puffer, über sie springen –
    * Shaka tut das nahe am Live-Ende nicht (siehe gap-jump.js), etwa während der Aufzeichnung in einer Werbepause.
+   * Größere Lücken erst, wenn es auch nach 2,5 s noch davor steht.
    */
-  #jumpSmallGap() {
+  #jumpGap() {
     const v = this.video;
-    const stuck = this.kind === 'twitch' && this.isLive && Boolean(this.token) && !v.paused && !v.seeking && v.readyState > 0 && v.readyState <= 2;
+    // Shaka hält das Bild auch an (Geschwindigkeit 0), wenn der Vorrat bis zur Lücke nicht für die nächste Sekunde reicht
+    const waits = (v.readyState > 0 && v.readyState <= 2) || v.playbackRate === 0;
+    const stuck = this.kind === 'twitch' && this.isLive && Boolean(this.token) && !v.paused && !v.seeking && waits;
     if (!stuck || v.currentTime !== this.gapAt.t) {
       this.gapAt = { t: stuck ? v.currentTime : -1, since: Date.now() };
       return;
     }
-    if (Date.now() - this.gapAt.since < 750) return; // Shaka zuerst
-    const to = smallGapTarget(bufferedRanges(v.buffered), v.currentTime);
+    const still = Date.now() - this.gapAt.since;
+    if (still < 750) return; // Shaka zuerst
+    const to = smallGapTarget(bufferedRanges(v.buffered), v.currentTime, still < 2500 ? MAX_GAP : ANY_GAP, still < 2500 ? undefined : 2);
     if (to === null) return;
     this.gapAt = { t: -1, since: 0 };
     v.currentTime = to;

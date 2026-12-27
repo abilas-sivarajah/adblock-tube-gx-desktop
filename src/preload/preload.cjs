@@ -38,6 +38,7 @@ contextBridge.exposeInMainWorld('gx', {
   report: (state) => ipcRenderer.send('player:report', state),
   ended: (token, stay) => ipcRenderer.send('player:ended', token, stay),
   failed: (info) => ipcRenderer.send('player:failed', info),
+  stuck: (info) => ipcRenderer.send('player:stuck', info),
   channel: (id, tab, sort) => ipcRenderer.invoke('yt:channel', id, tab, sort),
   channelMore: (token) => ipcRenderer.invoke('yt:channelMore', token),
   playlist: (id) => ipcRenderer.invoke('yt:playlist', id),

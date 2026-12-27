@@ -6,6 +6,7 @@
 //   npm run test:twitch-sim                      alles (Linux ohne Bildschirm: xvfb-run -a npm run test:twitch-sim)
 //   SIM_VERBOSE=1                                zeigt jeden Wechsel von Bild und Einblendung
 //   SIM_FORMAT=mp4 SIM_CASES=verdeckt npm run …  nur ein Format (ts | mp4) bzw. einzelne Fälle
+//   SIM_MEDIA=/pfad                               Testvideos dort anlegen und beim nächsten Mal wieder verwenden
 //
 // Braucht ffmpeg (libx264). Bilder der Einblendungen landen in test-e2e/out/.
 import { execFileSync } from 'node:child_process';
@@ -23,7 +24,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ------------------------------------------------------------------ Videostücke
 
 const COLORS = { live: '0x00a000', backup: '0x00a0a0', archive: '0x0000c0', ad: '0xc00000' };
-const LENGTH = 200; // Sekunden Material je Quelle (Zeitstempel laufen durch)
+const LENGTH = 400; // Sekunden Material je Quelle (Zeitstempel laufen durch)
 
 function makeMedia(dir) {
   for (const [name, color] of Object.entries(COLORS)) {
@@ -46,27 +47,52 @@ function makeMedia(dir) {
 /** Läuft vor dem Werbeblocker und beantwortet alle Twitch-Adressen selbst. */
 function installFakeTwitch() {
   const real = window.fetch.bind(window);
-  const sim = (window.__sim = { format: 'ts', t0: Date.now() - 60_000, from: 0, until: 0, who: 'none', archive: true });
+  const sim = (window.__sim = { format: 'ts', t0: Date.now() - 60_000, from: 0, until: 0, who: 'none', later: 0, laterFor: 0, archive: true, archiveLag: 3000, deadProxies: false, line: [] });
   const SEG = 2000;
+  const WINDOW = 15; // Stücke in der Playlist, wie bei Twitch (rund 30 s)
   const text = (body, status = 200) => new Response(body, { status, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
   const iso = (ms) => new Date(ms).toISOString();
+  /** Auf eine Größe wie bei Twitch auffüllen (die Farbflächen sind winzig, daraus kann Shaka keine Leitung schätzen) */
+  const padded = (video, name) => {
+    const size = name.startsWith('archive') ? 1_000_000 : 200_000;
+    const packets = Math.floor((size - video.length) / 188);
+    if (packets <= 0) return video;
+    const out = new Uint8Array(video.length + packets * 188);
+    out.set(video);
+    if (name.endsWith('.ts')) for (let i = 0; i < packets; i++) out.set([0x47, 0x1f, 0xff, 0x10], video.length + i * 188); // Leerpakete
+    else {
+      new DataView(out.buffer).setUint32(video.length, packets * 188);
+      out.set([0x66, 0x72, 0x65, 0x65], video.length + 4); // 'free'
+    }
+    return out;
+  };
   const bytes = async (name) => {
     const b64 = await window.__segment(name);
     if (b64 === null) return new Response('', { status: 404 });
-    return new Response(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)), { status: 200, headers: { 'content-type': 'video/mp2t' } });
+    const video = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const data = /\/init\./.test(name) ? video : padded(video, name);
+    // Leitung nach Plan ([[ms nach Werbebeginn, kbit/s]]): Danach wählt Shaka die Qualität, wie bei einer echten
+    const kbps = sim.line.filter(([at]) => Date.now() - sim.from >= at).at(-1)?.[1];
+    if (kbps) await new Promise((ok) => setTimeout(ok, (data.length * 8) / kbps));
+    return new Response(data, { status: 200, headers: { 'content-type': 'video/mp2t' } });
   };
-  const hasAd = (session) => sim.who === 'all' || (sim.who === 'native' && session === 'native');
+  /** Werbung dieser Sitzung: [von, bis] – [later] ms später erreicht sie bei 'later' auch alle Ersatz-Sitzungen ([laterFor] ms lang) */
+  const adOf = (session) => {
+    if (sim.who === 'all' || (session === 'native' && sim.who !== 'none')) return [sim.from, sim.until];
+    return sim.who === 'later' ? [sim.from + sim.later, sim.from + sim.later + sim.laterFor] : null;
+  };
 
   const playlist = (session) => {
     const { format, t0 } = sim;
     const end = Math.floor((Date.now() - t0) / SEG);
     const name = session === 'native' ? 'live' : 'backup';
     const offset = session === 'native' ? 0 : 1000 + (session.length % 7) * 100;
-    let b = `#EXTM3U\n#EXT-X-VERSION:${format === 'mp4' ? 6 : 3}\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:${end - 8 + offset}\n#EXT-X-TWITCH-ELAPSED-SECS:${((end - 8) * SEG) / 1000}\n`;
-    const isAd = (n) => hasAd(session) && t0 + n * SEG >= sim.from && t0 + n * SEG < sim.until;
-    const nums = Array.from({ length: 8 }, (_, i) => end - 8 + i);
+    let b = `#EXTM3U\n#EXT-X-VERSION:${format === 'mp4' ? 6 : 3}\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:${end - WINDOW + offset}\n#EXT-X-TWITCH-ELAPSED-SECS:${((end - WINDOW) * SEG) / 1000}\n`;
+    const [from, until] = adOf(session) ?? [0, 0];
+    const isAd = (n) => t0 + n * SEG >= from && t0 + n * SEG < until;
+    const nums = Array.from({ length: WINDOW }, (_, i) => end - WINDOW + i);
     if (nums.some(isAd)) {
-      b += `#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="${iso(sim.from)}",DURATION=${(sim.until - sim.from) / 1000},X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"\n`;
+      b += `#EXT-X-DATERANGE:ID="stitched-ad-${from}",CLASS="twitch-stitched-ad",START-DATE="${iso(from)}",DURATION=${(until - from) / 1000},X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"\n`;
     }
     let prev = null;
     for (const n of nums) {
@@ -74,23 +100,40 @@ function installFakeTwitch() {
       if (prev !== null && prev !== src) b += '#EXT-X-DISCONTINUITY\n';
       if (format === 'mp4' && prev !== src) b += `#EXT-X-MAP:URI="https://video-edge.hls.ttvnw.net/${src}-mp4/init.mp4"\n`;
       prev = src;
-      b += `#EXT-X-PROGRAM-DATE-TIME:${iso(t0 + n * SEG)}\n#EXTINF:2.000,${src === 'ad' ? 'Amazon|1' : 'live'}\nhttps://video-edge.hls.ttvnw.net/${src}-${format}/${n % 100}.${format}?s=${session}\n`;
+      b += `#EXT-X-PROGRAM-DATE-TIME:${iso(t0 + n * SEG)}\n#EXTINF:2.000,${src === 'ad' ? 'Amazon|1' : 'live'}\nhttps://video-edge.hls.ttvnw.net/${src}-${format}/${n % 200}.${format}?s=${session}\n`;
     }
     return b;
   };
   const archive = () => {
     const { format, t0 } = sim;
-    const count = Math.floor((Date.now() - t0 - 3000) / 10_000);
+    const count = Math.floor((Date.now() - t0 - sim.archiveLag) / 10_000);
     let b = `#EXTM3U\n#EXT-X-VERSION:${format === 'mp4' ? 6 : 3}\n#EXT-X-TARGETDURATION:10\n#ID3-EQUIV-TDTG:${iso(t0 + count * 10_000).slice(0, 19)}\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TWITCH-ELAPSED-SECS:0.000\n`;
     if (format === 'mp4') b += '#EXT-X-MAP:URI="https://video-edge.hls.ttvnw.net/archive-mp4/init.mp4"\n';
     for (let k = 0; k < count; k++) {
       if (format === 'ts') b += `#EXT-X-PROGRAM-DATE-TIME:${iso(t0 + k * 10_000)}\n`;
-      b += `#EXTINF:10.000,\nhttps://video-edge.hls.ttvnw.net/archive-${format}/${k % 20}.${format}\n`;
+      b += `#EXTINF:10.000,\nhttps://video-edge.hls.ttvnw.net/archive-${format}/${k % 40}.${format}\n`;
     }
     return b;
   };
-  const inf = '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=30.000\n';
+  /** Master-Playlist mit drei Qualitäten (dieselben Stücke, eigene Playlists – wie bei Twitch gleich nummeriert) */
+  const master = (base) =>
+    '#EXTM3U\n' +
+    [[1080, 6_000_000], [720, 3_000_000], [480, 1_400_000]]
+      .map(([h, bw]) => `#EXT-X-STREAM-INF:BANDWIDTH=${bw},RESOLUTION=${(h * 16) / 9 | 0}x${h},CODECS="avc1.4D401F,mp4a.40.2",VIDEO="${h}p",FRAME-RATE=30.000\n${base}-${h}.m3u8\n`)
+      .join('');
+  const sessionOf = (url) => url.split('/').pop().replace(/-\d+\.m3u8$/, '');
 
+  /** [sim.unready]: Beim Wechsel der Qualität scheitert so lange (ms) die Playlist der neuen – mit [sim.unreadyAll] einmal jede */
+  const quality = { last: null, asked: {}, all: 0 };
+  const unready = (q) => {
+    const now = Date.now();
+    const other = Boolean(sim.unready && quality.last && q !== quality.last);
+    if (other && sim.unreadyAll) quality.all ||= now;
+    const since = sim.unreadyAll ? quality.all : other ? (quality.asked[q] ??= now) : 0;
+    if (now - since < sim.unready) throw new TypeError('Failed to fetch');
+    quality.last = q;
+    quality.asked = {};
+  };
   window.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : (input?.url ?? String(input));
     if (url.startsWith('https://gql.twitch.tv/')) {
@@ -101,11 +144,18 @@ function installFakeTwitch() {
       if (q.variables?.playerType) return Response.json({ data: { streamPlaybackAccessToken: { value: q.variables.playerType, signature: 'sig', authorization: { isForbidden: false } } } });
       return Response.json({ data: {} });
     }
-    if (url.startsWith('https://usher.ttvnw.net/vod/')) return text(`#EXTM3U\n${inf}https://video-weaver.sim.hls.ttvnw.net/v1/archive/x.m3u8\n`);
-    if (url.startsWith('https://usher.ttvnw.net/')) return text(`#EXTM3U\n${inf}https://video-weaver.sim.hls.ttvnw.net/v1/playlist/${new URL(url).searchParams.get('token')}.m3u8\n`);
+    if (url.startsWith('https://usher.ttvnw.net/vod/')) return text(master('https://video-weaver.sim.hls.ttvnw.net/v1/archive/x'));
+    if (url.startsWith('https://usher.ttvnw.net/')) return text(master(`https://video-weaver.sim.hls.ttvnw.net/v1/playlist/${new URL(url).searchParams.get('token')}`));
     if (url.includes('/v1/archive/')) return text(archive());
-    if (url.includes('/v1/playlist/')) return text(playlist(url.split('/').pop().replace('.m3u8', '')));
+    if (url.includes('/v1/playlist/')) {
+      if (sessionOf(url) === 'native') unready(/-(\d+)\.m3u8/.exec(url)?.[1]);
+      return text(playlist(sessionOf(url)));
+    }
     if (url.startsWith('https://video-edge.hls.ttvnw.net/')) return bytes(new URL(url).pathname.slice(1));
+    // Die Vorgabe-Proxys, wie sie Ende 2026 oft antworten: gar nicht (bis der Werbeblocker aufgibt)
+    if (sim.deadProxies && url.includes('.luminous.dev/')) {
+      return new Promise((_, no) => init?.signal?.addEventListener('abort', () => no(new DOMException('aborted', 'AbortError'))));
+    }
     if (/^https:/.test(url) && !url.startsWith(location.origin)) return new Response('', { status: 403 });
     return real(input, init);
   };
@@ -124,6 +174,7 @@ function installProbe() {
   });
   window.__samples = [];
   /** Abstand zu live (s): Ende des neuesten Stücks, das der Player bekam, minus was er davon noch vor sich hat */
+  const quality = () => (document.getElementById('btnGear').title.match(/\d+p?/) ?? [''])[0];
   const behind = () => {
     const tl = [...(window.__abTwitchTest?.contexts.values() ?? [])].at(-1)?.tl;
     const end = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
@@ -138,14 +189,15 @@ function installProbe() {
     g.drawImage(v, 0, 0, 4, 4);
     const [r, gr, b] = g.getImageData(1, 1, 1, 1).data;
     const color = r > 90 && gr < 60 ? 'rot' : gr > 90 && b > 90 ? 'türkis' : gr > 90 ? 'grün' : b > 90 ? 'blau' : 'schwarz';
-    window.__samples.push({ t: Date.now(), ct: v.currentTime, color, covered: !o.hidden && !o.classList.contains('small'), hint: o.hidden ? '' : document.getElementById('adText').textContent, muted: v.muted, behind: behind(), rate: v.playbackRate, pip: pip() });
+    window.__samples.push({ t: Date.now(), ct: v.currentTime, color, covered: !o.hidden && !o.classList.contains('small'), hint: o.hidden ? '' : document.getElementById('adText').textContent, muted: v.muted, behind: behind(), rate: v.playbackRate, pip: pip(), q: quality(), spin: document.querySelector('.stage').classList.contains('buffering') });
   }, 50);
 }
 
 // ------------------------------------------------------------------ Durchspielen
 
 const PORT = Number(process.env.SIM_PORT) || 19_971;
-const media = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-sim-media-'));
+// SIM_MEDIA: Ordner für die Testvideos, bleibt stehen (das Erzeugen dauert länger als ein einzelner Fall)
+const media = process.env.SIM_MEDIA || fs.mkdtempSync(path.join(os.tmpdir(), 'gx-sim-media-'));
 const failures = [];
 
 async function runFormat(format, port, cases) {
@@ -176,6 +228,20 @@ async function runFormat(format, port, cases) {
     await sleep(1000);
     await win.evaluate(installProbe);
 
+    // „Bild steht“: statt des Hauptprozesses (er fragte Twitch) hier derselbe Stream noch einmal; wie oft: __gxStuck
+    await app.evaluate(({ ipcMain, BrowserWindow }) => {
+      globalThis.__gxStuck = 0;
+      const again = () => {
+        globalThis.__gxStuck++;
+        const w = BrowserWindow.getAllWindows().find((x) => x.webContents.getURL().includes('renderer/index.html'));
+        // Netz weg: Der Hauptprozess bekäme keine neue Adresse, der Player bliebe, wie er ist
+        w.webContents.executeJavaScript('Boolean(window.__simOffline?.())').then((off) => {
+          if (!off && globalThis.__gxLast) w.webContents.send('player:source', { ...globalThis.__gxLast, restart: true });
+        });
+      };
+      ipcMain.on('player:stuck', again);
+      ipcMain.on('player:failed', again);
+    });
     let token = 5000;
     const open = (sim) =>
       win.evaluate((x) => Object.assign(window.__sim, x, { t0: Date.now() - 60_000 }), sim).then(() =>
@@ -183,19 +249,20 @@ async function runFormat(format, port, cases) {
           const w = BrowserWindow.getAllWindows().find((x) => x.webContents.getURL().includes('renderer/index.html'));
           const video = { id: `twitch:sim${t}`, title: 'Simulation', channelName: 'Sim', channelLogin: `sim${t}`, isLive: true, durationSec: -1 };
           w.webContents.send('player:loading', { token: t, video });
-          w.webContents.send('player:source', { token: t, video, stream: { kind: 'twitch', url: `https://usher.ttvnw.net/api/channel/hls/sim${t}.m3u8?token=native&sig=x&supported_codecs=h264`, isLive: true, login: `sim${t}`, viewer: {} }, startMs: null, maxQuality: 1080 });
+          globalThis.__gxLast = { token: t, video, stream: { kind: 'twitch', url: `https://usher.ttvnw.net/api/channel/hls/sim${t}.m3u8?token=native&sig=x&supported_codecs=h264`, isLive: true, login: `sim${t}`, viewer: {} }, startMs: null, maxQuality: 1080 };
+          w.webContents.send('player:source', globalThis.__gxLast);
         }, ++token));
 
     /** [who]: welche Sitzungen Werbung haben · [preroll]: schon beim Öffnen · [allow]: höchstens so viele s je Farbe */
-    async function run(name, { who = 'all', archive = true, adSec = 14, preroll = false, allow = {}, need = [], shot = null, pip = false }) {
+    async function run(name, { who = 'all', archive = true, adSec = 14, later = 0, laterFor = 0, archiveLag = 3000, deadProxies = false, line = [], unready = 0, unreadyAll = false, hang = 2500, behind = 9, tail = 14, preroll = false, allow = {}, need = [], shot = null, pip = false }) {
       const label = `${format} · ${name}`;
       const check = (ok, what) => {
         say(`  ${ok ? '✔' : '✘'} ${what}`);
         if (!ok) failures.push(`${label}: ${what}`);
       };
-      const ad = () => win.evaluate((x) => Object.assign(window.__sim, { who: x.who, from: x.preroll ? 0 : Date.now(), until: Date.now() + x.adSec * 1000 }), { who, preroll, adSec });
+      const ad = () => win.evaluate((x) => Object.assign(window.__sim, { who: x.who, later: x.later, laterFor: x.laterFor, line: x.line, unready: x.unready, unreadyAll: x.unreadyAll, from: x.preroll ? 0 : Date.now(), until: Date.now() + x.adSec * 1000 }), { who, preroll, adSec, later, laterFor, line, unready, unreadyAll });
       const from = await win.evaluate(() => ({ s: window.__samples.length, e: window.__events.length }));
-      await open({ format, archive, who: 'none' });
+      await open({ format, archive, archiveLag, deadProxies, unready: 0, who: 'none', line: [] });
       if (preroll) await ad();
       else {
         await win.waitForFunction((n) => window.__samples.slice(n).filter((s) => s.color === 'grün' && s.ct > 0).length > 60, from.s, { timeout: 30_000 });
@@ -206,7 +273,7 @@ async function runFormat(format, port, cases) {
       await sleep((adSec * 1000) / 2 + 3000);
       if (shot) await win.screenshot({ path: path.join(out, `${shot}-${format}.png`) });
       // bis die Werbung vorbei ist und der Player den Rest seines Puffers gezeigt hat
-      await sleep(Math.max(0, adSec * 1000 + (preroll ? 30_000 : 14_000) - (Date.now() - start)));
+      await sleep(Math.max(0, adSec * 1000 + (preroll ? 30_000 : tail * 1000) - (Date.now() - start)));
       const { samples, events } = await win.evaluate((f) => ({ samples: window.__samples.slice(f.s), events: window.__events.slice(f.e) }), from);
       const during = samples.filter((s) => s.t >= start - 200);
       const secs = (f) => during.reduce((a, s, i) => (i && f(s) ? a + Math.min(500, s.t - during[i - 1].t) : a), 0) / 1000;
@@ -217,12 +284,13 @@ async function runFormat(format, port, cases) {
         longest = Math.max(longest, stall);
       }
       say(`\n── ${label}`);
-      say(`  gesehen: ${Object.entries(seen).filter(([, v]) => v > 0.1).map(([k, v]) => `${k} ${v.toFixed(1)} s`).join(' · ')} · längster Hänger ${(longest / 1000).toFixed(1)} s · hinter live vorher ${during[0].behind?.toFixed(1) ?? '–'} s, nachher ${during.at(-1).behind?.toFixed(1) ?? '–'} s`);
-      say(`  Meldungen: ${events.filter((e) => !['masked', 'seen-master', 'seen-playlist', 'fetch-request', 'fetch-response', 'viewer', 'spoofing', 'proxy', 'archive-mode', 'backup-result', 'ad-spoofed'].includes(e.event)).map((e) => `${((e.t - start) / 1000).toFixed(1)}s ${e.event}${e.type ? ':' + e.type : ''}${e.on === false ? ' aus' : ''}`).join(', ')}`);
+      const again = await app.evaluate(() => { const n = globalThis.__gxStuck; globalThis.__gxStuck = 0; return n; });
+      say(`  gesehen: ${Object.entries(seen).filter(([, v]) => v > 0.1).map(([k, v]) => `${k} ${v.toFixed(1)} s`).join(' · ')} · längster Hänger ${(longest / 1000).toFixed(1)} s · hinter live vorher ${during[0].behind?.toFixed(1) ?? '–'} s, nachher ${during.at(-1).behind?.toFixed(1) ?? '–'} s${again ? ` · ${again}× neu geladen` : ''}`);
+      say(`  Meldungen: ${events.filter((e) => !['masked', 'ahead', 'seen-master', 'seen-playlist', 'fetch-request', 'fetch-response', 'viewer', 'spoofing', 'proxy', 'archive-mode', 'backup-result', 'ad-spoofed'].includes(e.event)).map((e) => `${((e.t - start) / 1000).toFixed(1)}s ${e.event}${e.type ? ':' + e.type : ''}${e.on === false ? ' aus' : ''}`).join(', ')}`);
       if (process.env.SIM_VERBOSE) {
         let prev = '';
         for (const s of during) {
-          const now = `${s.color}${s.covered ? ', verdeckt' : ''}${s.muted ? ', stumm' : ''}${s.hint ? ` („${s.hint.slice(0, 50)}“)` : ''}`;
+          const now = `${s.q ? s.q.replace('p', ' p').replace(/\d+/, (d) => [...d].map((c) => '⁰¹²³⁴⁵⁶⁷⁸⁹'[c]).join('')) + ' ' : ''}${s.color}${s.covered ? ', verdeckt' : ''}${s.muted ? ', stumm' : ''}${s.hint ? ` („${s.hint.slice(0, 50)}“)` : ''}`;
           if (now.replace(/\d+/g, '') !== prev) say(`    ${((s.t - start) / 1000).toFixed(2).padStart(6)} s · Stelle ${s.ct.toFixed(1)} · ${s.behind?.toFixed(1) ?? '–'} s hinter live · ${now}`);
           prev = now.replace(/\d+/g, '');
         }
@@ -244,8 +312,10 @@ async function runFormat(format, port, cases) {
       for (const [c, max] of Object.entries(allow)) check(seen[c] <= max, `höchstens ${max} s ${c} (${seen[c].toFixed(1)} s)`);
       for (const c of need) check(seen[c] > 1, `${c} zu sehen (${seen[c].toFixed(1)} s)`);
       check(during.at(-1).color === 'grün', `am Ende wieder die eigene Sitzung (${during.at(-1).color})`);
-      check(during.at(-1).behind <= (preroll ? 14 : 9), `nicht weiter hinter live als nötig (${during.at(-1).behind?.toFixed(1)} s, zuletzt ${during.at(-1).rate}×)`);
-      check(longest <= (preroll ? 6000 : 2500), `kein langer Hänger (${(longest / 1000).toFixed(1)} s)`);
+      check(!again, 'ohne Neuladen');
+      // was er stillstand, holt er erst nach und nach auf
+      check(during.at(-1).behind <= (preroll ? 14 : behind) + Math.max(0, hang - 2500) / 1000, `nicht weiter hinter live als nötig (${during.at(-1).behind?.toFixed(1)} s, zuletzt ${during.at(-1).rate}×)`);
+      check(longest <= (preroll ? 6000 : hang), `kein langer Hänger (${(longest / 1000).toFixed(1)} s)`);
     }
 
     /** Die stumme Vorschau auf der Startseite hat keine Einblendung: Bei Werbung muss sie dem Standbild weichen. */
@@ -293,12 +363,20 @@ async function runFormat(format, port, cases) {
       vorschau: preview, // zuerst: Sie läuft nur, solange kein Video offen ist
       // nur die eigene Sitzung hat Werbung: Ersatz-Sitzung ohne Unterbrechung
       ersatz: () => run('Werbung in der eigenen Sitzung', { who: 'native', need: ['türkis'], allow: { schwarz: 0.3, blau: 0.3, rot: 0 } }),
-      // überall Werbung, Aufzeichnung da: höchstens kurz schwarz, bis deren nächstes 10-s-Stück fertig ist
-      aufzeichnung: () => run('Werbung überall, mit Aufzeichnung', { need: ['blau'], allow: { schwarz: 7 }, shot: 'twitch-aufzeichnung' }),
+      // überall Werbung, Aufzeichnung da: kein Schwarz, der Vorrat reicht, bis deren nächstes 10-s-Stück fertig ist. Danach
+      // holt der Player unmerklich schneller auf (vorspringen erst ab 14 s, JUMP in live-catchup.js)
+      aufzeichnung: () => run('Werbung überall, mit Aufzeichnung', { need: ['blau'], allow: { schwarz: 0.3 }, behind: 14, tail: 24, shot: 'twitch-aufzeichnung' }),
       // überall Werbung, keine Aufzeichnung: schwarz (MPEG-TS) bzw. verdeckt und stumm (fMP4)
       verdeckt: () => run('Werbung überall, ohne Aufzeichnung', { archive: false, need: format === 'ts' ? ['schwarz'] : ['rot'], shot: 'twitch-verdeckt' }),
       // das Bild-im-Bild-Fenster zeigt das nackte Video ohne Einblendung
       bildimbild: () => run('Werbung überall, Bild im Bild', { archive: false, pip: true }),
+      // wie bei mingo am 27.12.2026: erst nur die eigene Sitzung, 4,5 s später auch alle anderen; die Vorgabe-Proxys antworten
+      // nicht, die Aufzeichnung ist 5–15 s zurück und die Leitung gibt währenddessen nur 720p her
+      nachgezogen: () => run('Werbung erst in der eigenen Sitzung, dann überall', { who: 'later', adSec: 34, later: 4500, laterFor: 30_000, archiveLag: 5000, deadProxies: true, line: [[3000, 4500], [50_000, 20_000]], tail: 45, need: ['türkis', 'blau'], allow: { schwarz: 0.3 }, shot: 'twitch-nachgezogen' }),
+      // die Playlist der neuen Qualität ist beim Wechsel 4 s lang nicht zu haben: Shaka gab sie danach für immer auf (Dauer-Ladekreis)
+      umschalten: () => run('Qualitätswechsel klappt nicht gleich', { who: 'native', line: [[0, 1500], [16_000, 40_000]], unready: 4000, tail: 34, need: ['türkis'], allow: { schwarz: 0.3, blau: 0.3, rot: 0 } }),
+      // ... und dabei sind 6 s lang alle weg (im Puffer sind rund 4): Danach geht es ohne Neuladen weiter
+      aussetzer: () => run('Qualitätswechsel, während das Netz kurz weg ist', { who: 'native', line: [[0, 1500], [16_000, 40_000]], unready: 6000, unreadyAll: true, hang: 5500, tail: 34, need: ['türkis'], allow: { schwarz: 0.3, blau: 0.3, rot: 0 } }),
       oeffnen: () => run('Werbung schon beim Öffnen, überall', { preroll: true, need: ['blau'] }),
     };
     for (const name of cases) await all[name]();
@@ -313,13 +391,13 @@ async function runFormat(format, port, cases) {
 
 const list = (v, all) => (v ? v.split(',').map((s) => s.trim()).filter((s) => all.includes(s)) : all);
 const formats = list(process.env.SIM_FORMAT, ['ts', 'mp4']);
-const cases = list(process.env.SIM_CASES, ['vorschau', 'ersatz', 'aufzeichnung', 'verdeckt', 'bildimbild', 'oeffnen']);
+const cases = list(process.env.SIM_CASES, ['vorschau', 'ersatz', 'aufzeichnung', 'verdeckt', 'bildimbild', 'nachgezogen', 'umschalten', 'aussetzer', 'oeffnen']);
 try {
-  makeMedia(media);
+  if (!fs.existsSync(path.join(media, 'live-ts'))) makeMedia(media);
   // beide Formate gleichzeitig (eigene Fenster, eigene Ports)
   await Promise.all(formats.map((f, i) => runFormat(f, PORT + i * 4, cases)));
 } finally {
-  fs.rmSync(media, { recursive: true, force: true });
+  if (!process.env.SIM_MEDIA) fs.rmSync(media, { recursive: true, force: true });
 }
 console.log(failures.length ? `\n${failures.length} Prüfung(en) fehlgeschlagen:\n  ${failures.join('\n  ')}` : '\nBestanden: keine Werbung zu sehen oder zu hören');
 process.exit(failures.length ? 1 : 0);
