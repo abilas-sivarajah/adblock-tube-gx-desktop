@@ -98,6 +98,31 @@ export function streamUserAgent(url) {
   }
 }
 
+/**
+ * Player-Anfragen als „Vorschau ohne Werbung“ stellen (isInlinePlaybackNoAd – so spielt youtube.com Videos in der
+ * Übersicht an): YouTube plant dann keine Werbung ein. Ohne das Feld lässt der Server Player, die die Werbung nicht zeigen,
+ * vor dem Start etwa so lange warten, wie sie gedauert hätte (SABR: backoffTimeMs) – als „lange Ladezeit“ zu sehen.
+ */
+export function noAdFetch(base) {
+  const fetchImpl = base ?? ((...args) => globalThis.fetch(...args));
+  return (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input?.url ?? '';
+    if (typeof init.body !== 'string' || !/\/youtubei\/v1\/player(?:\?|$)/.test(url)) return fetchImpl(input, init);
+    let body;
+    try {
+      body = JSON.parse(init.body);
+    } catch {
+      return fetchImpl(input, init);
+    }
+    if (!body?.videoId) return fetchImpl(input, init);
+    body.playbackContext = { ...body.playbackContext, contentPlaybackContext: { ...body.playbackContext?.contentPlaybackContext, isInlinePlaybackNoAd: true } };
+    return fetchImpl(input, { ...init, body: JSON.stringify(body) });
+  };
+}
+
+/** Alle Anpassungen der Innertube-Anfragen. */
+const innertubeFetch = (base) => tvFetch(noAdFetch(base));
+
 /** Innertube-Anfragen des Fernseher-Clients (TVHTML5) zu Samsung-Anfragen machen. */
 export function tvFetch(base) {
   const fetchImpl = base ?? ((...args) => globalThis.fetch(...args));
@@ -161,7 +186,7 @@ export function client() {
       generate_session_locally: false,
       // Bei jedem Start neu holen: Gespeicherte Sitzungen älterer Versionen haben noch die selbst erzeugte
       enable_session_cache: false,
-      fetch: tvFetch(options.fetch),
+      fetch: innertubeFetch(options.fetch),
       cache: cache(),
     }).catch((e) => {
       clientPromise = null;
@@ -204,7 +229,7 @@ async function createDeviceClient() {
     retrieve_player: true,
     generate_session_locally: false,
     enable_session_cache: false,
-    fetch: tvFetch(options.fetch),
+    fetch: innertubeFetch(options.fetch),
     cache: cache(),
   });
   yt.session.on('update-credentials', ({ credentials }) => acc.onTokens?.({ ...credentials }));
@@ -246,7 +271,7 @@ async function createAccountClient() {
     enable_session_cache: false,
     visitor_data: cfg.visitorData ?? undefined,
     cookie,
-    fetch: tvFetch(acc.fetch),
+    fetch: innertubeFetch(acc.fetch),
     cache: cache(),
   });
   return { yt, dataSyncId: cfg.dataSyncId, clients: ACCOUNT_CLIENTS };
@@ -1927,14 +1952,17 @@ export async function subscriptionFeed(channels, limit = 48, { shorts = false } 
   }
   const budget = { pages: FALLBACK_PAGES_PER_REFRESH };
   const all = [];
+  let failed = 0;
   for (let i = 0; i < list.length; i += 12) {
     // RSS ist unterwegs ausgefallen: statt weiter Kanal für Kanal einmal den Feed des Kontos
     if (i > 0 && useAccountFeed()) {
       const videos = await accountSubscriptionFeed().catch(() => null);
       if (videos?.length) return finish([...all, ...videos]);
     }
-    const batch = await Promise.all(list.slice(i, i + 12).map((c) => channelFeed(c, budget).catch(() => [])));
+    const batch = await Promise.all(list.slice(i, i + 12).map((c) => channelFeed(c, budget).catch(() => (failed++, []))));
     for (const videos of batch) all.push(...videos);
   }
+  // Kein einziger Kanal erreichbar (z. B. offline): nicht als "keine neuen Videos" ausgeben
+  if (failed && !all.length) throw new Error('YouTube ist gerade nicht erreichbar');
   return finish(all);
 }
