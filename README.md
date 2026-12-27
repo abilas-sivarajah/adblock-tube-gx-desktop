@@ -98,11 +98,14 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   der Werbung **zeitversetzt aus der laufenden Aufzeichnung** weiter – werbefrei, ein paar Sekunden hinter live,
   danach wieder live (abschaltbar unter Einstellungen → Twitch: „Zeitversetzt weiter statt schwarzem Bild“).
   Das klappt auch bei Kanälen, bei denen Twitch die Aufzeichnung während des Streams versteckt. Nur wenn der
-  Kanal gar keine Aufzeichnung speichert, kommt ein schwarzes Bild. Zuerst wird die Werbung per
+  Kanal gar keine Aufzeichnung speichert, kommt ein schwarzes Bild (bei fMP4-Kanälen läuft die Werbung
+  stumm und verdeckt darunter – Bild im Bild schließt so lange und kommt danach von selbst wieder). Die Vorschau auf der
+  Startseite weicht dem Standbild. Zuerst wird die Werbung per
   Ad-Spoofing als „gesehen“ gemeldet – oft endet
   die Pause dann sofort ohne Wechsel. Abschaltbar unter Einstellungen → Twitch („Werbung als gesehen melden“).
   Ist die Werbung vorbei, geht es **sofort** auf die eigene Sitzung in voller Qualität zurück – auch wenn
   Twitch die Werbestücke noch minutenlang in der Playlist stehen lässt (nach Start-Werbung üblich).
+  Nach der Werbepause holt der Player den Rückstand wieder auf und ist kurz darauf zurück bei live.
   Beim Wechsel zwischen den Sitzungen bleiben die Zeitstempel durchgehend, so springt der Player auch bei
   einem Qualitätswechsel nicht zurück (früher wiederholten sich danach Stücke von ~2 s mehrmals hintereinander).
 - **Werbefreier Proxy (Notlösung):** Zeigt Twitch in *allen* eigenen Sitzungen Werbung, fragt GX Tube als letzte
@@ -147,14 +150,17 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
 |---|---|
 | **Vom Handy steuern** | Abspielen, Pause, Springen, Weiter/Zurück, Lautstärke (auch mit den Lautstärketasten des Handys), Geschwindigkeit, Warteschlange („Als Nächstes“, „Zur Warteschlange hinzufügen“), **Vollbild** und **Bildschirm wählen** (bei mehreren Monitoren), mehrere Handys gleichzeitig |
 | **Automatisch finden** | Der PC meldet sich im WLAN; kein Code, kein Konto nötig |
-| **Keine Werbung** | Keine Videowerbung, keine Banner. Schneidet YouTube Werbung serverseitig in einen SABR-Stream, erkennt der Player sie an den Metadaten der Videostücke und springt darüber |
+| **Keine Werbung** | Keine Videowerbung, keine Banner. Schneidet YouTube Werbung serverseitig in einen SABR-Stream, erkennt der Player sie an den Metadaten der Videostücke und springt darüber. Jede Anfrage verlangt außerdem ausdrücklich eine Wiedergabe ohne Werbung (`isInlinePlaybackNoAd`); das soll die Wartezeit vor dem Start vermeiden, die YouTube Playern ohne Werbung aufbrummt (selbst nicht nachgemessen) |
 | **SponsorBlock** | Gesponserte Abschnitte werden übersprungen (grün auf dem Fortschrittsbalken) – mit **„Rückgängig“** im Hinweis. Als „stumm“ markierte Abschnitte werden stumm geschaltet (gelb), das **Highlight** steht als ◆ auf der Zeitleiste und in den Infos, Hinweis „ganzes Video ist gesponsert“, Kapitel aus SponsorBlock, wenn YouTube keine hat. Kategorien einstellbar |
-| **Auch ohne Handy** | Aufgebaut wie youtube.com: **Seitenleiste** (Startseite, Shorts, Abos, Verlauf, Playlists, abonnierte Kanäle – einklappbar), Zurück/Vorwärts wie im Browser (Maustasten, `Alt`+Pfeile). Suche mit Vorschlägen und **Filtern** (Videos, Kanäle, Playlists, Datum, Länge, Beliebtheit, dazu **Live, 4K, HD, HDR, Untertitel, Creative Commons**), **Playlists** und **Mixe** (Alle abspielen / Zufällig), „Weiter ansehen“, Verlauf nach Tagen, Empfehlungen aus deinem Verlauf, **Entdecken** (Gaming-Trends, Live), Vorschau beim Überfahren der Karten |
+| **Auch ohne Handy** | Aufgebaut wie youtube.com: **Seitenleiste** (Startseite, Shorts, Abos, Verlauf, Playlists, abonnierte Kanäle – einklappbar), Zurück/Vorwärts wie im Browser (Maustasten, `Alt`+Pfeile). Suche mit Vorschlägen und **Filtern** (Videos, Kanäle, Playlists, Datum, Länge, Beliebtheit, dazu **Live, 4K, HD, HDR, Untertitel, Creative Commons**), **Playlists** und **Mixe** (Alle abspielen / Zufällig), „Weiter ansehen“, Verlauf nach Tagen mit Suche, Empfehlungen aus deinem Verlauf, **Entdecken** (Gaming-Trends, Live), Vorschau beim Überfahren der Karten |
 | **Wiedergabeseite** | Wie auf youtube.com: Video oben, darunter Titel, Kanal mit Abonnieren, Daumen, Teilen, aufklappbare Beschreibung mit Kapiteln und Kommentare (laden beim Hinscrollen); rechts Warteschlange und Empfehlungen mit Filtern (Alle, Von <Kanal>, Ähnlich, Angesehen). **Kinomodus**, **Ambient Mode** (die Farben des Videos leuchten in den Hintergrund), verschiebbarer **Miniplayer** beim Stöbern, Bild im Bild. In schmalen Fenstern einspaltig |
 | **Shorts** | Eigene Seite, Shorts-Reihen auf der Startseite (neue Shorts deiner Abos und ähnliche) und in der Suche – abschaltbar unter Einstellungen („Shorts anzeigen“) |
 | **Player** | Bis 4K, Qualität mit Bildrate und HDR (z. B. 1080p60, 2160p HDR), Geschwindigkeit, Autoplay, Vollbild, Medientasten der Tastatur. **Zahnrad-Menü** wie auf youtube.com (Ambient Mode, Endlosschleife, Untertitel, Geschwindigkeit, Tonspur, Qualität mit HD-/4K-Abzeichen, „Statistiken für Interessierte“). **Kapitel** (Striche auf der Zeitleiste, Name neben der Zeit), **Vorschaubilder** beim Überfahren der Zeitleiste, **Untertitel** (CC, auf Wunsch automatisch in deiner Sprache). **Tonspur:** standardmäßig der Originalton, Synchronfassungen lassen sich wählen. **Livestreams:** bis zu einer Stunde zurückspulen, der Knopf **„● LIVE“** holt wieder auf |
 | **Infos & Kommentare** | Unter dem Video: Titel, Aufrufe, Datum, Likes, Kanal mit Abonnieren, Kapitel, Beschreibung mit klickbaren Links und Zeitstempeln, Kommentare (Top oder neueste, mit Antworten) |
 | **Community (optional)** | **DeArrow**: Titel und Vorschaubilder ohne Clickbait. **Return YouTube Dislike**: Dislike-Zahl in den Infos. Beide standardmäßig aus |
+| **Später ansehen** | Uhr auf dem Vorschaubild oder „Merken“ unter dem Video; eigene Seite mit „Alle abspielen“ und „Gesehene entfernen“ (nur auf diesem PC) |
+| **Schlaf-Timer** | Zahnrad → Schlaf-Timer: nach 15–120 Minuten oder am Ende des Videos anhalten, eine Minute vorher mit „+15 Min.“ |
+| **Standbild** | Zahnrad oder Taste `S`: das gezeigte Bild in voller Auflösung als PNG unter Bilder → GX Tube |
 | **Im Hintergrund** | Fenster schließen legt GX Tube in den Infobereich – das Handy findet den PC trotzdem. Optional mit dem Computer starten. |
 | **Updates** | Installierte Windows- und AppImage-Versionen aktualisieren sich selbst |
 | **Google-Konto** | Optional, falls YouTube ohne Anmeldung sperrt (siehe oben) |
@@ -166,10 +172,12 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
 | Taste | |
 |---|---|
 | `Leertaste` / `K` | Abspielen / Pause |
+| `Leertaste` oder Maustaste halten | 2× Geschwindigkeit, solange man hält |
 | `←` `→` | ±5 Sekunden |
 | `J` `L` | ±10 Sekunden |
-| `↑` `↓` | Lautstärke |
+| `↑` `↓` | Lautstärke (auch Mausrad über dem Regler, im Vollbild überall) |
 | `M` | Stumm |
+| `S` | Standbild speichern |
 | `F` / Doppelklick | Vollbild |
 | `T` | Kinomodus |
 | `I` | Miniplayer |
@@ -212,6 +220,8 @@ npm run smoke           # App starten und wie das Handy fernsteuern (Linux ohne 
 npm run test:account    # Code fürs Handy, Anmeldefenster und Laden mit Konto durchspielen (ohne echtes Konto)
 npm run test:channel    # Kanalseite, Abonnieren, Abo-Videos auf der Startseite
 npm run test:twitch-ads # Twitch-Werbepausen im echten Programm durchspielen (unsichtbar; MPEG-TS- und fMP4-Kanal)
+npm run test:twitch-sim # Nachgestelltes Twitch mit farbiger Werbung: misst im Bild, ob Werbung zu sehen oder zu hören ist
+npm run test:offline-ui # Neue Bedienung ohne Internet: Später ansehen, Schlaf-Timer, Standbild, Halten für 2×
 npm run dist:win        # Windows-Installer → dist/  (auch dist:linux)
 
 # Fehlersuche: Video wie vom Handy abspielen, abgelehnte Anfragen anzeigen
@@ -266,6 +276,8 @@ test-e2e/account-test.mjs    # Code fürs Handy, Anmeldefenster, Laden mit Konto
 test-e2e/channel-test.mjs    # Kanalseite, Abonnieren, "Neu von deinen Abos"
 test-e2e/twitch-test.mjs     # Twitch: Startseite, Live mit Werbeblocker und Chat, Kanal, VOD, vom Handy, Anmeldung
 test-e2e/twitch-ad-test.mjs  # Twitch-Werbepausen nachgestellt im echten Player: Hänger, 360p-Zeit, Rückweg, beide Formate
+test-e2e/twitch-sim-test.mjs # Twitch komplett nachgestellt (ohne Internet): Werbung überall, mit und ohne Aufzeichnung, beim Öffnen, Bild im Bild, Vorschau
+test-e2e/offline-ui-test.mjs # Oberfläche ohne Internet mit Beispieldaten
 test-e2e/youtube-ui-test.mjs # YouTube-Oberfläche (unsichtbar, stumm): Infos, Kapitel, Untertitel, Suche, Playlists, SponsorBlock
 ```
 

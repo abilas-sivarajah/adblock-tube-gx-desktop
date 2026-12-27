@@ -8,6 +8,7 @@ import { videoTrackId, videoTrafFirst } from './mp4-fix.js';
 import { parseEmsgSegmentMetadata } from './vendor/googlevideo.js';
 import { audioRenditions, firstSegment, isPackedAdts, markPackedAudio, unmarkSegmentUrl } from './packed-audio.js';
 import { bufferedRanges, smallGapTarget } from './gap-jump.js';
+import { isBlack, liveStep } from './live-catchup.js';
 
 // Ist die Tonspur (Playlist-Adresse) "packed audio"? Einmal je Tonspur anhand des ersten Stücks geprüft
 const packedAudio = new Map();
@@ -59,12 +60,14 @@ export function stripAudioOnly(text) {
 }
 
 export class Player {
-  constructor(video, { onStatus, onSkip, onTracks, onStalled } = {}) {
+  constructor(video, { onStatus, onSkip, onTracks, onStalled, isCovered, stayAtEnd } = {}) {
     this.video = video;
     this.onStatus = onStatus ?? (() => {});
     this.onSkip = onSkip ?? (() => {});
     this.onTracks = onTracks ?? (() => {});
     this.onStalled = onStalled ?? (() => {});
+    this.isCovered = isCovered ?? (() => false); // Adresse eines Stücks, das verdeckt werden muss (Twitch-Werbung)
+    this.stayAtEnd = stayAtEnd ?? (() => false); // Schlaf-Timer: nach diesem Video kein nächstes
     this.token = null;
     this.status = 'idle';
     this.segments = [];
@@ -72,6 +75,8 @@ export class Player {
     this.maxQuality = 1080;
     this.fixedHeight = 0; // 0 = automatisch
     this.isLive = false;
+    this.speed = 1; // Geschwindigkeit, die der Nutzer will – live läuft trotzdem 1×
+    this.live = { held: false, archive: false, archiveEnd: 0 }; // Twitch live: selbst zurückgespult · Aufzeichnung läuft · seit wann vorbei
     this.lastReport = 0;
     this.lastSave = 0;
     this.loadSeq = 0;
@@ -84,6 +89,8 @@ export class Player {
     this.forcedMute = new Set(); // Gründe, aus denen das Video stumm bleibt ('ad', 'sponsor')
     this.wantMuted = false; // stumm, wie der Nutzer es will – gilt wieder, sobald kein Grund mehr besteht
     this.lastSkip = null; // zuletzt übersprungener Abschnitt (für "Rückgängig")
+    this.frameAt = null; // Stelle (s) des Bildes, das wirklich zu sehen ist ([watchFrames])
+    this.frameWatch = 0;
     this.adRanges = []; // serverseitig eingefügte Werbung (ms im Video), aus den emsg-Daten erkannt
     this.captions = new Map(); // geladene Untertitel: Schlüssel → <track>-Element
     this.caption = null; // Schlüssel der gezeigten Untertitel
@@ -134,6 +141,7 @@ export class Player {
 
     const v = this.video;
     v.volume = volume / 100;
+    this.speed = speed;
     v.playbackRate = speed;
     v.addEventListener('playing', () => this.#setStatus('playing'));
     v.addEventListener('pause', () => {
@@ -144,7 +152,7 @@ export class Player {
     v.addEventListener('ended', () => {
       if (!this.token) return;
       this.#setStatus('ended');
-      window.gx.ended(this.token);
+      window.gx.ended(this.token, this.stayAtEnd());
     });
     v.addEventListener('timeupdate', () => {
       this.#skipSponsors();
@@ -152,7 +160,10 @@ export class Player {
       if (now - this.lastReport >= REPORT_EVERY_MS) this.report();
     });
     v.addEventListener('volumechange', () => this.report(true));
-    setInterval(() => this.#jumpSmallGap(), 250);
+    setInterval(() => {
+      this.#jumpSmallGap();
+      this.#keepUp();
+    }, 250);
     v.addEventListener('ratechange', () => this.report(true));
     v.addEventListener('seeked', () => this.report(true));
     v.addEventListener('durationchange', () => this.report(true));
@@ -286,6 +297,7 @@ export class Player {
   goLive() {
     const w = this.liveWindow;
     if (!w) return;
+    this.live.held = false;
     this.video.currentTime = w.end / 1000;
     this.video.play().catch(() => {});
   }
@@ -312,7 +324,7 @@ export class Player {
       bufferedMs: this.bufferedMs,
       volume: Math.round(this.video.volume * 100),
       muted: this.userMuted,
-      speed: this.video.playbackRate,
+      speed: this.speed,
       save,
     });
   }
@@ -345,8 +357,8 @@ export class Player {
     this.fixedHeight = 0;
     this.maxQuality = maxQuality || 1080;
     this.updatePeriod = -1;
+    this.live = { held: false, archive: false, archiveEnd: 0 };
     this.#configure();
-    const speed = this.video.playbackRate;
     this.#dropSabr();
     try {
       if (stream.kind === 'sabr') {
@@ -375,7 +387,7 @@ export class Player {
       // Beendeter Stream (Aufzeichnung direkt danach): wie ein Video, mit Dauer
       if (stream.kind === 'hls' && !this.shaka.isLive()) this.isLive = false;
       if (stream.kind === 'dash' || stream.kind === 'sabr') this.#selectOriginalAudio(stream);
-      this.video.playbackRate = this.isLive ? 1 : speed;
+      this.video.playbackRate = this.isLive ? 1 : this.speed;
       await this.video.play().catch(() => {});
       this.#skipSponsors();
       this.onTracks();
@@ -608,7 +620,9 @@ export class Player {
   seek(ms) {
     if (this.isLive) {
       const range = this.shaka.seekRange();
-      this.video.currentTime = Math.min(Math.max(ms / 1000, range.start), range.end);
+      const to = Math.min(Math.max(ms / 1000, range.start), range.end);
+      this.live.held = range.end - to > 1; // zurückgespult: dort bleiben, nicht aufholen (#keepUp)
+      this.video.currentTime = to;
       return;
     }
     const d = this.video.duration;
@@ -655,7 +669,84 @@ export class Player {
     }
   }
 
+  /**
+   * Adressen der Videostücke, die der Player gerade zeigt – mit etwas Spielraum davor und danach, am Übergang also zwei –
+   * (null: unbekannt), der nächsten im Puffer und des Stücks, dessen Bild wirklich zu sehen ist (null: unbekannt, siehe
+   * [watchFrames]): für die Werbepause ([AdCover]). Shakas Uhrzeit
+   * (getPlayheadTimeAsDate) taugt dafür nicht: Sie springt beim Wechsel der Quelle.
+   */
+  segmentsAhead() {
+    const at = this.video.currentTime;
+    const [before, now, ...next] = this.#liveSegments();
+    if (!now) return [null, [], null];
+    const shown = [now];
+    if (before && at < before.end + 0.15) shown.push(before);
+    if (next[0] && at >= next[0].start - 0.3) shown.push(next[0]);
+    const frame = this.frameAt === null ? null : [before, now, ...next].find((s) => s && this.frameAt >= s.start && this.frameAt < s.end);
+    return [shown.map((s) => s.uri), next.map((s) => s.uri), frame?.uri ?? null];
+  }
+
+  /** Mitschreiben, welches Bild wirklich zu sehen ist – es kann der Abspielstelle hinterherhängen. Nur um Werbepausen herum. */
+  watchFrames(on) {
+    if (on === Boolean(this.frameWatch)) return;
+    if (!on) {
+      this.video.cancelVideoFrameCallback(this.frameWatch);
+      this.frameWatch = 0;
+      this.frameAt = null;
+      return;
+    }
+    const next = () => {
+      this.frameWatch = this.video.requestVideoFrameCallback((_now, meta) => {
+        this.frameAt = meta.mediaTime;
+        next();
+      });
+    };
+    next();
+  }
+
+  /** Twitch live: [Stück davor oder null, gezeigtes Stück, alle folgenden] als { uri, start, end } – leer: unbekannt. */
+  #liveSegments() {
+    const manifest = this.kind === 'twitch' && this.isLive ? this.shaka?.getManifest() : null;
+    const at = this.video.currentTime;
+    const info = (s) => (s ? { uri: s.getUris()[0], start: s.getStartTime(), end: s.getEndTime() } : null);
+    for (const variant of manifest?.variants ?? []) {
+      // nur die gerade geladene Qualität hat einen Index
+      const index = variant.video?.segmentIndex;
+      const pos = index?.find(at) ?? null;
+      const now = pos === null ? null : info(index.get(pos));
+      if (!now || at < now.start || at >= now.end) continue;
+      const list = [info(index.get(pos - 1)), now];
+      for (let i = pos + 1, s = index.get(i); s && list.length < 60; s = index.get(++i)) list.push(info(s));
+      return list;
+    }
+    return [];
+  }
+
+  /** Twitch live: nicht weiter hinter live als nötig, kein Schwarz zu viel (Regel: [liveStep]). */
+  #keepUp() {
+    const v = this.video;
+    if (this.kind !== 'twitch' || !this.isLive || !this.token || v.paused || v.seeking || v.readyState < 3) return;
+    const segments = this.#liveSegments().slice(1).map((s) => ({ ...s, black: isBlack(s.uri), covered: this.isCovered(s.uri) }));
+    const { archive, archiveEnd, held } = this.live;
+    const since = archiveEnd ? Date.now() - archiveEnd : -1;
+    const { rate, to } = liveStep({
+      t: v.currentTime,
+      segments,
+      buffered: this.bufferedMs / 1000,
+      rate: v.playbackRate,
+      archive,
+      // erst die Playlist der nächsten Quelle abwarten, sonst spränge er zweimal
+      afterArchive: since > 3000 && since < 30_000,
+      held,
+    });
+    if (v.playbackRate !== rate) v.playbackRate = rate;
+    if (to === undefined) return;
+    if (!segments[0].black) this.live.archiveEnd = 0;
+    v.currentTime = to;
+  }
+
   setSpeed(value) {
+    this.speed = value;
     if (!this.isLive) this.video.playbackRate = value;
   }
 
@@ -753,9 +844,18 @@ export class Player {
   }
 
   /**
-   * Live-Playlist alle [seconds] s neu laden (-1: so oft, wie es ihr letztes Stück sagt). Für die Aufzeichnung,
-   * aus der der Twitch-Werbeblocker während einer Werbepause liefert: deren Stücke sind 10 s lang – Shaka fragte
-   * dann nur alle 10 s nach und der Puffer liefe zwischendurch leer. Gilt bis zum nächsten Video.
+   * Twitch live: Der Werbeblocker liefert gerade aus der Aufzeichnung (bzw. nicht mehr).
+   * Deren Stücke sind 10 s lang – Shaka würde die Playlist sonst nur alle 10 s neu laden und der Puffer liefe leer.
+   */
+  setArchive(on) {
+    if (on === this.live.archive) return;
+    this.live.archive = on;
+    this.live.archiveEnd = on ? 0 : Date.now();
+    this.setUpdatePeriod(on ? 2 : -1);
+  }
+
+  /**
+   * Live-Playlist alle [seconds] s neu laden (-1: so oft, wie es ihr letztes Stück sagt). Gilt bis zum nächsten Video.
    */
   setUpdatePeriod(seconds) {
     const next = seconds > 0 ? seconds : -1;

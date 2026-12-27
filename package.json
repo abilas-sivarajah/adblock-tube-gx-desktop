@@ -24,6 +24,8 @@
     "test:channel": "node test-e2e/channel-test.mjs",
     "test:twitch": "node test-e2e/twitch-test.mjs",
     "test:twitch-ads": "node test-e2e/twitch-ad-test.mjs",
+    "test:twitch-sim": "node test-e2e/twitch-sim-test.mjs",
+    "test:offline-ui": "node test-e2e/offline-ui-test.mjs",
     "test:twitch-chat": "node test-e2e/twitch-chat-test.mjs",
     "test:youtube-ui": "node test-e2e/youtube-ui-test.mjs",
     "dist": "electron-builder --publish never",

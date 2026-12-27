@@ -108,7 +108,8 @@
         archiveMaxBehind: 60000, // a recording further behind the live edge than this is not used
         archiveRefresh: 500,  // a fetched recording playlist is used again for this long (requests at the same moment)
         archiveKeep: 3000,    // recording not yet as far as the player: its playlist stays as it is this long (buffer)
-        archiveMaxDebt: 20000 // back to live after the recording: at most this much is skipped
+        archiveMaxDebt: 20000, // back to live after the recording: at most this much is skipped
+        failKeep: 1500        // the ad-free source just failed (network): the player's playlist stays this long (buffer)
     }, INIT.timing || {});
     let archiveOn = !!INIT.archive;
     // Playlist proxies:
@@ -278,7 +279,9 @@
     }
 
     function isAdUri(uri) {
-        return /stitched|\/adsquared\/|\/_404\/|edge\.ads\.twitch\.tv|amazon-adsystem/i.test(uri);
+        const ad = /stitched|\/adsquared\/|\/_404\/|edge\.ads\.twitch\.tv|amazon-adsystem/i;
+        // a recording's folder holds the login, which may well be "stitched...": <sha1, 20>_<login>_<stream>_<start>
+        return ad.test(uri) && ad.test(uri.replace(/\/[0-9a-f]{20}_[a-z0-9_]+_\d+_\d+\//i, '/'));
     }
 
     function isAdMarker(line) {
@@ -743,7 +746,8 @@
     function newTimeline(source) {
         return {source: source, switched: false, epoch: 0, offset: 0, dsShift: 0, boundary: -Infinity,
                 lastOut: -1, lastDs: 0, lastEnd: 0, lastHoldAt: 0, holdSeq: 0, hist: new Map(),
-                pdtShift: 0, outEnd: 0, contentEnd: 0, debt: 0, liveEnd: 0, texts: new Map()};
+                pdtShift: 0, outEnd: 0, contentEnd: 0, debt: 0, liveEnd: 0, texts: new Map(),
+                adUris: []};
     }
 
     // The first segment of `segs` the player does not have yet (by time), or null if there is none.
@@ -898,6 +902,9 @@
         }
         if (!entries.length) return null;
         tl.hist.set(url, entries);
+        // which of them the page has to cover (and mute) once the player shows them ('masked') - it does so
+        // a few seconds after the playlist
+        tl.adUris = entries.filter(function (e) { return e.ad; }).map(function (e) { return e.uri; });
         for (let i = cur.length - 1; i >= 0; i--) {
             if (cur[i].ad || cur[i].pdt === null) continue;
             tl.contentEnd = Math.max(tl.contentEnd, cur[i].pdt + cur[i].dur * 1000);
@@ -947,6 +954,7 @@
         if (last.pdt !== null) tl.lastEnd = Math.max(tl.lastEnd, last.pdt + last.dur * 1000);
         tl.debt = 0;  // after the black the player goes on at the live edge anyway
         tl.hist.set(url, entries);
+        tl.adUris = entries.map(function (e) { return e.uri; });
         ctx.lagSince = 0;
         const td = Math.max(2, Math.ceil(parseFloat((src.header.find(function (l) {
             return l.startsWith('#EXT-X-TARGETDURATION:');
@@ -1351,7 +1359,8 @@
     const ARCHIVE_TAIL = 6;  // the recording's newest segments handed on
     // VOD CDN hosts seen in Dec 2026, for a channel without a recording of its own to tell its host
     const ARCHIVE_HOSTS = ['d2nvs31859zcd8.cloudfront.net', 'd2vi6trrdongqn.cloudfront.net', 'd3fi1amfgojobc.cloudfront.net',
-                           'd3stzm2eumvgb4.cloudfront.net', 'd1m7jfoe9zdc1j.cloudfront.net', 'dgeft87wbj63p.cloudfront.net'];
+                           'd3stzm2eumvgb4.cloudfront.net', 'd1m7jfoe9zdc1j.cloudfront.net', 'dgeft87wbj63p.cloudfront.net',
+                           'd3vd9lfkzbru3h.cloudfront.net'];
     const ARCHIVE_HOST = /^[a-z0-9-]+\.cloudfront\.net$/i;  // the app lets the player read these (CORS)
 
     function archiveState(ctx) {
@@ -1863,6 +1872,7 @@
         countAdSeconds(text);
         if (ctx.inAd) return;
         ctx.inAd = true;
+        ctx.failSince = 0;
         // for the summary at its end: how long, from where (refreshes per source), how often black / covered
         ctx.adStats = {start: Date.now(), sources: {}, hold: 0, masked: 0, spoofed: false};
         ctx.sessions.forEach(function (s) { if (s.last === 'werbung') s.retryAt = 0; });  // new ad break: ask again
@@ -1891,7 +1901,8 @@
         if (ctx.adStats) ctx.adStats[isHold ? 'hold' : 'masked']++;
         ctx.masked = true;
         // archive: the recording is there, but not yet as far as what the player has seen - it takes over shortly
-        report('masked', {endsAt: adEndsAt(adText), hold: !!isHold, archive: !!(ctx.archive && ctx.archive.pending)});
+        report('masked', {endsAt: adEndsAt(adText), hold: !!isHold, archive: !!(ctx.archive && ctx.archive.pending),
+                          uris: ctx.tl.adUris});
         return out;
     }
 
@@ -2100,6 +2111,7 @@
                 if (!typeOf(before)) report('replaced', {type: b.type});
             }
             b.session.trusted = true;
+            ctx.failSince = 0;
             countSource(ctx, b.type);
             // first the black / the recording away, then the bridge's hint (else 'unmasked' hid it again)
             unmask(ctx);
@@ -2147,6 +2159,18 @@
         for (let i = 0; i < picks.length; i++) {
             const out = use(picks[i], true);
             if (out) return out;
+        }
+
+        // The ad-free source the player is on did not answer (network, session expired), and nothing else is
+        // ad-free right now: the player has a few seconds in its buffer, so its playlist stays as it is for a
+        // moment (T.failKeep) - mostly it answers again on the next refresh. No black for a hiccup.
+        const hiccup = curType && !cur ? tl.texts.get(url) : null;
+        if (hiccup && Date.now() - hiccup.at < 4000) {
+            if (!ctx.failSince) {
+                ctx.failSince = Date.now();
+                report('fail-wait', {type: curType});
+            }
+            if (Date.now() - ctx.failSince < T.failKeep) return hiccup.text;
         }
 
         // nothing ad-free
@@ -2271,7 +2295,7 @@
                    masked: false, bridgeSince: 0, scan: null, cleanStreak: 0, natLastSeq: null, fmp4: undefined,
                    wait: null, spoofedAdIds: new Set(), spoofedPods: new Map(), lastNativeAt: Date.now(),
                    lastWant: null, keepaliveTimer: null, alwaysHttpProxy: null,
-                   archive: null, archiveSince: 0, archiveKeepSince: 0, td: 0, liveEnd: 0, elapsedBase: null};
+                   archive: null, archiveSince: 0, archiveKeepSince: 0, failSince: 0, td: 0, liveEnd: 0, elapsedBase: null};
             contexts.set(u.key, ctx);
         }
         stopKeepalive(ctx);

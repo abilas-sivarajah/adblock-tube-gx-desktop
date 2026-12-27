@@ -160,6 +160,22 @@ test('Ungefähres Datum aus "vor 3 Tagen" für den Abo-Feed', async () => {
   assert.equal(approxPublished('', now), 0);
 });
 
+test('Player-Anfragen verlangen die Wiedergabe ohne Werbung (sonst erzwungene Wartezeit)', async () => {
+  const { noAdFetch } = await import('../src/main/youtube.js');
+  const sent = [];
+  const f = noAdFetch(async (input, init) => sent.push(init.body && String(init.body)));
+  const url = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json';
+  await f(url, { body: JSON.stringify({ videoId: 'x', playbackContext: { contentPlaybackContext: { signatureTimestamp: 5 }, reloadPlaybackContext: { a: 1 } } }) });
+  assert.deepEqual(JSON.parse(sent[0]), { videoId: 'x', playbackContext: { contentPlaybackContext: { signatureTimestamp: 5, isInlinePlaybackNoAd: true }, reloadPlaybackContext: { a: 1 } } });
+  await f(url, { body: JSON.stringify({ videoId: 'x' }) });
+  assert.equal(JSON.parse(sent[1]).playbackContext.contentPlaybackContext.isInlinePlaybackNoAd, true);
+  // alles andere bleibt, wie es ist
+  await f('https://www.youtube.com/youtubei/v1/next', { body: '{"videoId":"x"}' });
+  await f(url, { body: 'kein JSON' });
+  await f('https://www.youtube.com/youtubei/v1/player/heartbeat', { body: '{"videoId":"x"}' });
+  assert.deepEqual(sent.slice(2), ['{"videoId":"x"}', 'kein JSON', '{"videoId":"x"}']);
+});
+
 test('Fernseher-Client meldet sich wie ein Samsung-Fernseher', async () => {
   const { tvFetch, TV_SAMSUNG } = await import('../src/main/youtube.js');
   const calls = [];

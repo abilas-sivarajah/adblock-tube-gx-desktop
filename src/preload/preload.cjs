@@ -18,6 +18,10 @@ contextBridge.exposeInMainWorld('gx', {
   library: () => ipcRenderer.invoke('library:get'),
   removeHistory: (id) => ipcRenderer.invoke('library:removeHistory', id),
   history: () => ipcRenderer.invoke('library:history'),
+  watchLater: () => ipcRenderer.invoke('library:watchLater'),
+  setWatchLater: (video, on) => ipcRenderer.invoke('library:setWatchLater', video, on),
+  enterPip: () => ipcRenderer.invoke('pip:enter'),
+  saveFrame: (png, title) => ipcRenderer.invoke('frame:save', png, title),
   savePlaylist: (playlist, on) => ipcRenderer.invoke('library:savePlaylist', playlist, on),
 
   session: () => ipcRenderer.invoke('session:get'),
@@ -32,7 +36,7 @@ contextBridge.exposeInMainWorld('gx', {
   retry: () => ipcRenderer.send('session:retry'),
 
   report: (state) => ipcRenderer.send('player:report', state),
-  ended: (token) => ipcRenderer.send('player:ended', token),
+  ended: (token, stay) => ipcRenderer.send('player:ended', token, stay),
   failed: (info) => ipcRenderer.send('player:failed', info),
   channel: (id, tab, sort) => ipcRenderer.invoke('yt:channel', id, tab, sort),
   channelMore: (token) => ipcRenderer.invoke('yt:channelMore', token),

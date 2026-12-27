@@ -52,6 +52,7 @@ const CHOICES = { twitchProxyMode: ['off', 'fallback', 'always'] };
 const MAX_TEXT = { twitchProxyUrl: 500 };
 
 const MAX_HISTORY = 500;
+const MAX_WATCH_LATER = 500;
 const MAX_RECOMMENDATIONS = 200;
 const MAX_SHORT_RECOMMENDATIONS = 60;
 
@@ -108,6 +109,8 @@ export class Store {
     this.twitchFavorites = Array.isArray(lib.twitchFavorites) ? lib.twitchFavorites : [];
     // Gespeicherte YouTube-Playlists: { id, title, thumbnail, channelName, channelId, countText, mix, since }
     this.savedPlaylists = Array.isArray(lib.savedPlaylists) ? lib.savedPlaylists : [];
+    // "Später ansehen": { video, at } – neueste zuerst, nur auf diesem PC
+    this.watchLater = Array.isArray(lib.watchLater) ? lib.watchLater.filter((w) => w?.video?.id) : [];
     let dirty = false;
     if (!this.settings.deviceId) {
       this.settings.deviceId = randomUUID();
@@ -159,7 +162,7 @@ export class Store {
   saveLibraryNow() {
     clearTimeout(this.libraryTimer);
     try {
-      writeJson(this.libraryFile, { history: this.history, recommendations: this.recommendations, shortRecommendations: this.shortRecommendations, searchHistory: this.searchHistory, twitchSearchHistory: this.twitchSearchHistory, subscriptions: this.subscriptions, twitchFollows: this.twitchFollows, twitchFavorites: this.twitchFavorites, savedPlaylists: this.savedPlaylists });
+      writeJson(this.libraryFile, { history: this.history, recommendations: this.recommendations, shortRecommendations: this.shortRecommendations, searchHistory: this.searchHistory, twitchSearchHistory: this.twitchSearchHistory, subscriptions: this.subscriptions, twitchFollows: this.twitchFollows, twitchFavorites: this.twitchFavorites, savedPlaylists: this.savedPlaylists, watchLater: this.watchLater });
     } catch (err) {
       // Läuft aus einem Timer: eine Ausnahme hier brächte Electrons Absturz-Dialog. Beim nächsten Mal klappt es
       console.warn('[speicher] Bibliothek nicht gespeichert', err?.message ?? err);
@@ -236,6 +239,16 @@ export class Store {
     this.savedPlaylists = on ? [entry, ...rest].slice(0, 200) : rest;
     this.saveLibrarySoon();
     return this.savedPlaylists;
+  }
+
+  /** Video für später merken oder wieder entfernen (merken stellt es nach vorn). */
+  setWatchLater(video, on) {
+    const id = String(video?.id ?? '');
+    if (!id) return this.watchLater;
+    const rest = this.watchLater.filter((w) => w.video.id !== id);
+    this.watchLater = on ? [{ video, at: Date.now() }, ...rest].slice(0, MAX_WATCH_LATER) : rest;
+    this.saveLibrarySoon();
+    return this.watchLater;
   }
 
   isSubscribed(id) {

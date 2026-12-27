@@ -3,8 +3,8 @@
 // Startseite zu sehen ist und das Fenster nicht verdeckt ist – sonst bleibt das Standbild.
 //
 // Die Adresse kommt anonym als Player "autoplay" (wie die 360p-Brücke des Werbeblockers, in der Regel ohne
-// Werbung). Der Werbeblocker sieht die Abrufe trotzdem und kümmert sich um eine Werbepause; seine Meldungen
-// gelten der Seite nur, solange ein Twitch-Video im großen Player läuft – die Vorschau stören sie also nicht.
+// Werbung). Der Werbeblocker sieht die Abrufe trotzdem und kümmert sich um eine Werbepause. Kann er sie nur verdecken,
+// endet die Vorschau (app.js) – sie hat keine Einblendung, und das Standbild ist besser als Werbung oder Schwarz.
 import { stripAudioOnly } from './player.js';
 import { videoTrackId, videoTrafFirst } from './mp4-fix.js';
 
