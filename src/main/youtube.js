@@ -100,8 +100,10 @@ export function streamUserAgent(url) {
 
 /**
  * Player-Anfragen als „Vorschau ohne Werbung“ stellen (isInlinePlaybackNoAd – so spielt youtube.com Videos in der
- * Übersicht an): YouTube plant dann keine Werbung ein. Ohne das Feld lässt der Server Player, die die Werbung nicht zeigen,
- * vor dem Start etwa so lange warten, wie sie gedauert hätte (SABR: backoffTimeMs) – als „lange Ladezeit“ zu sehen.
+ * Übersicht an). Der Server lässt Player, die die Werbung nicht zeigen, vor dem Start etwa so lange warten, wie sie gedauert
+ * hätte (SABR: backoffTimeMs) – als „lange Ladezeit“ zu sehen; laut https://iter.ca/post/yt-adblock/ hilft das Feld dagegen.
+ * Geprüft am 27.12.2026 ohne Konto (WEB): Die Antwort selbst ändert sich dadurch nicht, sie nennt weiter Werbeplätze. Ob
+ * die Wartezeit wegfällt, zeigt erst der Stream.
  */
 export function noAdFetch(base) {
   const fetchImpl = base ?? ((...args) => globalThis.fetch(...args));
