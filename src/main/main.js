@@ -1133,6 +1133,10 @@ function setupIpc() {
     return store.watchLater.map((w) => w.video.id);
   });
   ipcMain.handle('frame:save', (_e, png, title) => saveFrame(png, title));
+  // Bild im Bild nach einer Werbepause wieder öffnen: Chromium erlaubt das nur nach einem Klick – der war vor der Pause
+  ipcMain.handle('pip:enter', (e) =>
+    e.sender.executeJavaScript("document.getElementById('video').requestPictureInPicture().then(() => true, () => false)", true),
+  );
   ipcMain.handle('library:removeHistory', (_e, id) => {
     store.removeHistory(typeof id === 'string' ? id : null);
     return true;

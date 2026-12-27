@@ -98,7 +98,9 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
   der Werbung **zeitversetzt aus der laufenden Aufzeichnung** weiter – werbefrei, ein paar Sekunden hinter live,
   danach wieder live (abschaltbar unter Einstellungen → Twitch: „Zeitversetzt weiter statt schwarzem Bild“).
   Das klappt auch bei Kanälen, bei denen Twitch die Aufzeichnung während des Streams versteckt. Nur wenn der
-  Kanal gar keine Aufzeichnung speichert, kommt ein schwarzes Bild. Zuerst wird die Werbung per
+  Kanal gar keine Aufzeichnung speichert, kommt ein schwarzes Bild (bei fMP4-Kanälen läuft die Werbung
+  stumm und verdeckt darunter – Bild im Bild schließt so lange und kommt danach von selbst wieder). Die Vorschau auf der
+  Startseite weicht dem Standbild. Zuerst wird die Werbung per
   Ad-Spoofing als „gesehen“ gemeldet – oft endet
   die Pause dann sofort ohne Wechsel. Abschaltbar unter Einstellungen → Twitch („Werbung als gesehen melden“).
   Ist die Werbung vorbei, geht es **sofort** auf die eigene Sitzung in voller Qualität zurück – auch wenn
@@ -274,7 +276,7 @@ test-e2e/account-test.mjs    # Code fürs Handy, Anmeldefenster, Laden mit Konto
 test-e2e/channel-test.mjs    # Kanalseite, Abonnieren, "Neu von deinen Abos"
 test-e2e/twitch-test.mjs     # Twitch: Startseite, Live mit Werbeblocker und Chat, Kanal, VOD, vom Handy, Anmeldung
 test-e2e/twitch-ad-test.mjs  # Twitch-Werbepausen nachgestellt im echten Player: Hänger, 360p-Zeit, Rückweg, beide Formate
-test-e2e/twitch-sim-test.mjs # Twitch komplett nachgestellt (ohne Internet): Werbung überall, mit und ohne Aufzeichnung, beim Öffnen
+test-e2e/twitch-sim-test.mjs # Twitch komplett nachgestellt (ohne Internet): Werbung überall, mit und ohne Aufzeichnung, beim Öffnen, Bild im Bild, Vorschau
 test-e2e/offline-ui-test.mjs # Oberfläche ohne Internet mit Beispieldaten
 test-e2e/youtube-ui-test.mjs # YouTube-Oberfläche (unsichtbar, stumm): Infos, Kapitel, Untertitel, Suche, Playlists, SponsorBlock
 ```

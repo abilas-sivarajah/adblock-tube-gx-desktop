@@ -129,6 +129,7 @@ function installProbe() {
     const end = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
     return tl?.lastEnd && end ? (Date.now() - tl.lastEnd) / 1000 + end - v.currentTime : null;
   };
+  const pip = () => document.pictureInPictureElement === v;
   setInterval(() => {
     if (v.readyState < 2) {
       window.__samples.push({ t: Date.now(), ct: v.currentTime, color: 'nichts', covered: !o.hidden && !o.classList.contains('small'), hint: '', muted: v.muted });
@@ -137,7 +138,7 @@ function installProbe() {
     g.drawImage(v, 0, 0, 4, 4);
     const [r, gr, b] = g.getImageData(1, 1, 1, 1).data;
     const color = r > 90 && gr < 60 ? 'rot' : gr > 90 && b > 90 ? 'türkis' : gr > 90 ? 'grün' : b > 90 ? 'blau' : 'schwarz';
-    window.__samples.push({ t: Date.now(), ct: v.currentTime, color, covered: !o.hidden && !o.classList.contains('small'), hint: o.hidden ? '' : document.getElementById('adText').textContent, muted: v.muted, behind: behind(), rate: v.playbackRate });
+    window.__samples.push({ t: Date.now(), ct: v.currentTime, color, covered: !o.hidden && !o.classList.contains('small'), hint: o.hidden ? '' : document.getElementById('adText').textContent, muted: v.muted, behind: behind(), rate: v.playbackRate, pip: pip() });
   }, 50);
 }
 
@@ -186,7 +187,7 @@ async function runFormat(format, port, cases) {
         }, ++token));
 
     /** [who]: welche Sitzungen Werbung haben · [preroll]: schon beim Öffnen · [allow]: höchstens so viele s je Farbe */
-    async function run(name, { who = 'all', archive = true, adSec = 14, preroll = false, allow = {}, need = [], shot = null }) {
+    async function run(name, { who = 'all', archive = true, adSec = 14, preroll = false, allow = {}, need = [], shot = null, pip = false }) {
       const label = `${format} · ${name}`;
       const check = (ok, what) => {
         say(`  ${ok ? '✔' : '✘'} ${what}`);
@@ -198,6 +199,7 @@ async function runFormat(format, port, cases) {
       if (preroll) await ad();
       else {
         await win.waitForFunction((n) => window.__samples.slice(n).filter((s) => s.color === 'grün' && s.ct > 0).length > 60, from.s, { timeout: 30_000 });
+        if (pip) check(await win.evaluate(() => document.getElementById('btnPip').click()).then(() => sleep(800)).then(() => win.evaluate(() => Boolean(document.pictureInPictureElement))), 'Bild im Bild ist an');
         await ad();
       }
       const start = Date.now();
@@ -227,6 +229,12 @@ async function runFormat(format, port, cases) {
       }
       const leak = during.filter((s) => s.color === 'rot' && !s.covered);
       check(leak.length === 0, `keine Werbung zu sehen (${(leak.length * 0.05).toFixed(1)} s)`);
+      if (pip) {
+        const naked = during.filter((s) => s.color === 'rot' && s.pip);
+        check(naked.length === 0, `keine Werbung im Bild-im-Bild-Fenster (${(naked.length * 0.05).toFixed(1)} s)`);
+        check(during.at(-1).pip, 'danach ist das Bild-im-Bild-Fenster wieder da');
+        await win.evaluate(() => document.exitPictureInPicture().catch(() => {}));
+      }
       const loud = during.filter((s) => s.color === 'rot' && !s.muted);
       check(loud.length === 0, `keine Werbung zu hören (${(loud.length * 0.05).toFixed(1)} s)`);
       const hidden = secs((s) => ['grün', 'türkis', 'blau'].includes(s.color) && s.covered);
@@ -240,13 +248,57 @@ async function runFormat(format, port, cases) {
       check(longest <= (preroll ? 6000 : 2500), `kein langer Hänger (${(longest / 1000).toFixed(1)} s)`);
     }
 
+    /** Die stumme Vorschau auf der Startseite hat keine Einblendung: Bei Werbung muss sie dem Standbild weichen. */
+    async function preview() {
+      await app.evaluate(({ ipcMain }, [channel, url]) => {
+        ipcMain.removeHandler(channel);
+        ipcMain.handle(channel, () => url);
+      }, ['tw:preview', 'https://usher.ttvnw.net/api/channel/hls/simvorschau.m3u8?token=native&sig=x&supported_codecs=h264']);
+      const seen = await win.evaluate(async (fmt) => {
+        const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+        Object.assign(window.__sim, { format: fmt, archive: false, who: 'none', from: 0, until: 0, t0: Date.now() - 60_000 });
+        const stage = document.body.appendChild(document.createElement('div'));
+        stage.append(document.createElement('span'));
+        const { showPreview, stopPreview } = await import(new URL('live-preview.js', location.href).href);
+        showPreview(stage, 'simvorschau', () => true);
+        const g = Object.assign(document.createElement('canvas'), { width: 4, height: 4 }).getContext('2d', { willReadFrequently: true });
+        const n = { grün: 0, rot: 0 };
+        const look = async (ms) => {
+          for (const end = Date.now() + ms; Date.now() < end; await wait(50)) {
+            const v = stage.querySelector('video.ready');
+            if (!v || v.readyState < 2) continue;
+            g.drawImage(v, 0, 0, 4, 4);
+            const [red, green] = g.getImageData(1, 1, 1, 1).data;
+            if (red > 90 && green < 60) n.rot++;
+            else if (green > 90) n.grün++;
+          }
+        };
+        await look(6000);
+        const before = n.grün;
+        Object.assign(window.__sim, { who: 'all', from: Date.now(), until: Date.now() + 10_000 });
+        await look(16_000);
+        stopPreview();
+        stage.remove();
+        window.__sim.who = 'none';
+        return { before, rot: n.rot };
+      }, format);
+      say(`\n── ${format} · Vorschau auf der Startseite`);
+      for (const [ok, what] of [[seen.before > 10, 'die Vorschau läuft'], [seen.rot === 0, `keine Werbung in der Vorschau (${(seen.rot * 0.05).toFixed(1)} s)`]]) {
+        say(`  ${ok ? '✔' : '✘'} ${what}`);
+        if (!ok) failures.push(`${format} · Vorschau: ${what}`);
+      }
+    }
+
     const all = {
+      vorschau: preview, // zuerst: Sie läuft nur, solange kein Video offen ist
       // nur die eigene Sitzung hat Werbung: Ersatz-Sitzung ohne Unterbrechung
       ersatz: () => run('Werbung in der eigenen Sitzung', { who: 'native', need: ['türkis'], allow: { schwarz: 0.3, blau: 0.3, rot: 0 } }),
       // überall Werbung, Aufzeichnung da: höchstens kurz schwarz, bis deren nächstes 10-s-Stück fertig ist
       aufzeichnung: () => run('Werbung überall, mit Aufzeichnung', { need: ['blau'], allow: { schwarz: 7 }, shot: 'twitch-aufzeichnung' }),
       // überall Werbung, keine Aufzeichnung: schwarz (MPEG-TS) bzw. verdeckt und stumm (fMP4)
       verdeckt: () => run('Werbung überall, ohne Aufzeichnung', { archive: false, need: format === 'ts' ? ['schwarz'] : ['rot'], shot: 'twitch-verdeckt' }),
+      // das Bild-im-Bild-Fenster zeigt das nackte Video ohne Einblendung
+      bildimbild: () => run('Werbung überall, Bild im Bild', { archive: false, pip: true }),
       oeffnen: () => run('Werbung schon beim Öffnen, überall', { preroll: true, need: ['blau'] }),
     };
     for (const name of cases) await all[name]();
@@ -261,7 +313,7 @@ async function runFormat(format, port, cases) {
 
 const list = (v, all) => (v ? v.split(',').map((s) => s.trim()).filter((s) => all.includes(s)) : all);
 const formats = list(process.env.SIM_FORMAT, ['ts', 'mp4']);
-const cases = list(process.env.SIM_CASES, ['ersatz', 'aufzeichnung', 'verdeckt', 'oeffnen']);
+const cases = list(process.env.SIM_CASES, ['vorschau', 'ersatz', 'aufzeichnung', 'verdeckt', 'bildimbild', 'oeffnen']);
 try {
   makeMedia(media);
   // beide Formate gleichzeitig (eigene Fenster, eigene Ports)

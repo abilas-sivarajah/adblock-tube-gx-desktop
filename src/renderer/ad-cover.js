@@ -6,6 +6,7 @@
 // das Stück, das der Player gerade zeigt: Der Werbeblocker meldet die Adressen der Werbestücke.
 
 const MAX = 400;
+const LINGER = 3000; // ms: so lange höchstens auf das erste Bild nach der Werbung warten
 
 export class AdCover {
   constructor() {
@@ -19,6 +20,8 @@ export class AdCover {
     this.segments = new Map();
     /** Eins davon zeigt der Player gerade oder hat er noch vor sich */
     this.ahead = false;
+    /** Wann der Player zuletzt an einer Werbestelle war */
+    this.adAt = 0;
   }
 
   /** Meldung „masked“ des Werbeblockers. */
@@ -38,12 +41,27 @@ export class AdCover {
    * Was der Player gerade zeigt: { hold } oder null (nichts zu verdecken).
    * [shown]: Adressen der Stücke an seiner Stelle (null: unbekannt, dann zählt die Playlist) · [next]: die danach
    */
-  at(shown, next = []) {
+  at(shown, next = [], now = Date.now()) {
+    const cover = this.#at(shown, next);
+    if (cover && !cover.hold) this.adAt = now;
+    return cover;
+  }
+
+  #at(shown, next) {
     this.ahead = [...(shown ?? []), ...next].some((u) => this.segments.has(u));
     if (shown === null || this.masked?.blind) return this.masked ? { hold: this.masked.hold } : null;
     const ads = shown.filter((u) => this.segments.has(u));
     // Werbung (stumm) geht vor schwarz
     return ads.length ? { hold: ads.every((u) => this.segments.get(u)) } : null;
+  }
+
+  /**
+   * Steht noch ein Werbebild, obwohl der Player schon weiter ist? Wechselt am Ende der Werbung das Videoformat (oder kommt
+   * der Decoder nicht nach), bleibt ihr letztes Bild kurz stehen. [frame]: Adresse des Stücks, zu dem das Bild gehört, das
+   * wirklich zu sehen ist (null: unbekannt).
+   */
+  lingers(frame, now = Date.now()) {
+    return this.segments.get(frame) === false && now - this.adAt < LINGER;
   }
 
   /** Kann sich noch etwas ändern – ist etwas verdeckt oder steht es bevor? (nach [at]) */

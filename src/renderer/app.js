@@ -7,6 +7,7 @@ import * as Twitch from './twitch-ui.js';
 import { TwitchChat, fragments as fragmentsOf, thirdPartyEmotes } from './twitch-chat.js';
 import { COMMANDS, allowed, commandSuggestions, findCommand, parseCommand } from './chat-commands.js';
 import { AdCover } from './ad-cover.js';
+import { stopPreview } from './live-preview.js';
 import { showLoading, skeletons } from './skeleton.js';
 import { SLEEP_MINUTES, SleepTimer } from './sleep-timer.js';
 import { chapterAt, createBrandingLoader, startFromUrl, storyboardFrame, textParts, videoIdFromUrl } from './yt-extras.js';
@@ -4153,7 +4154,7 @@ function onTwitchAccount() {
 // Werbeblocker: meldet Werbepausen über einen BroadcastChannel
 let adChannel = null;
 // Werbepause: was verdeckt werden muss (AdCover), kurz in 360p, zeitversetzt aus der Aufzeichnung
-const ad = { cover: new AdCover(), bridge: false, archive: null, timer: null };
+const ad = { cover: new AdCover(), covered: false, pip: null, bridge: false, archive: null, timer: null };
 
 // Protokoll des Werbeblockers (Einstellungen → „Kopieren“): seine letzten Meldungen, gleiche hintereinander
 // zusammengefasst – ohne Playlists, Anfragen (Konto-Header) und Proxy-Zugangsdaten
@@ -4224,7 +4225,11 @@ function bindAdBlock() {
       return;
     }
     logAdEvent(d);
-    if (!isTwitch(state.video)) return;
+    if (!isTwitch(state.video)) {
+      // Die stumme Vorschau der Startseite hat keine Einblendung: lieber das Standbild als Werbung oder Schwarz
+      if (d.event === 'masked') stopPreview();
+      return;
+    }
     if (d.event === 'ad-start') state.ads = (state.ads ?? 0) + 1;
     // nur Werbung der eigenen Sitzung zählen – nicht die Start-Werbung der Ersatz-Sitzungen (auch außerhalb von Pausen)
     else if (d.event === 'ad-spoofed' && !d.backup) state.adsSpoofed = (state.adsSpoofed ?? 0) + (Number(d.count) || 1);
@@ -4264,7 +4269,15 @@ function coveredText({ hold, endsAt = 0, archive = false }) {
 function updateAdOverlay() {
   clearTimeout(ad.timer);
   ad.timer = null;
-  const cover = ad.cover.at(...player.segmentsAhead());
+  const [shown, next, frame] = player.segmentsAhead();
+  let cover = ad.cover.at(shown, next);
+  // stumm, bis die Werbung vorbei ist – auch wenn währenddessen die Lautstärke geändert wird
+  player.forceMute('ad', Boolean(cover && !cover.hold));
+  // Der Ton ist schon wieder da, aber das letzte Werbebild steht noch
+  const lingers = !cover && ad.cover.lingers(frame);
+  if (lingers) cover = { hold: false };
+  ad.covered = Boolean(cover && !cover.hold);
+  adPip();
   let text = '';
   if (cover) text = coveredText({ ...ad.cover.masked, hold: cover.hold });
   else if (ad.archive) {
@@ -4275,15 +4288,29 @@ function updateAdOverlay() {
   if (text && $('adText').textContent !== text) $('adText').textContent = text;
   o.classList.toggle('small', !cover);
   o.hidden = !text;
-  // stumm, bis die Werbung vorbei ist – auch wenn währenddessen die Lautstärke geändert wird
-  player.forceMute('ad', Boolean(cover && !cover.hold));
-  if (ad.cover.pending) ad.timer = setTimeout(updateAdOverlay, 100);
+  const watch = ad.cover.pending || lingers;
+  player.watchFrames(watch);
+  if (watch) ad.timer = setTimeout(updateAdOverlay, 100);
   else if (ad.archive) ad.timer = setTimeout(updateAdOverlay, 1000);
+}
+
+/** Bild im Bild zeigt das nackte Video ohne Einblendung: Es schließt, solange Werbung verdeckt ist, und kommt danach wieder. */
+function adPip() {
+  if (ad.covered) {
+    if (!document.pictureInPictureElement) return;
+    ad.pip = state.video?.id ?? null;
+    document.exitPictureInPicture().catch(() => {});
+  } else if (ad.pip) {
+    const same = ad.pip === state.video?.id;
+    ad.pip = null;
+    if (same) gx.enterPip();
+  }
 }
 
 /** Neues Video oder Player zu: alles vergessen. */
 function resetAdOverlay() {
   ad.cover.reset();
+  ad.pip = null;
   ad.bridge = false;
   ad.archive = null;
   updateAdOverlay();
@@ -4858,7 +4885,10 @@ function applyTheater() {
 async function togglePip() {
   try {
     if (document.pictureInPictureElement) await document.exitPictureInPicture();
-    else await video.requestPictureInPicture();
+    else if (ad.covered) {
+      ad.pip = ad.pip ? null : (state.video?.id ?? null);
+      toast(ad.pip ? 'Bild im Bild kommt gleich nach der Werbung' : 'Bild im Bild bleibt aus');
+    } else await video.requestPictureInPicture();
   } catch (err) {
     toast('Bild im Bild geht gerade nicht: ' + cleanError(err));
   }

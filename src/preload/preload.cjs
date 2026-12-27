@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('gx', {
   history: () => ipcRenderer.invoke('library:history'),
   watchLater: () => ipcRenderer.invoke('library:watchLater'),
   setWatchLater: (video, on) => ipcRenderer.invoke('library:setWatchLater', video, on),
+  enterPip: () => ipcRenderer.invoke('pip:enter'),
   saveFrame: (png, title) => ipcRenderer.invoke('frame:save', png, title),
   savePlaylist: (playlist, on) => ipcRenderer.invoke('library:savePlaylist', playlist, on),
 

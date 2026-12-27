@@ -52,3 +52,20 @@ test('Stück unbekannt: die Playlist zählt', () => {
   c.unmask();
   assert.equal(c.at(null), null);
 });
+
+test('Das letzte Werbebild steht noch, obwohl der Player schon weiter ist: verdeckt bis zum ersten neuen Bild', () => {
+  const c = new AdCover();
+  c.mask({ hold: false, uris: ['ad1'] });
+  c.mask({ hold: true, uris: ['h1'] });
+  c.unmask();
+  assert.equal(c.lingers('ad1', 9_000), false, 'noch gar nicht an der Werbung gewesen');
+  c.at(['ad1'], ['live2'], 10_000);
+  assert.equal(c.at(['live2'], [], 10_300), null);
+  assert.equal(c.lingers('ad1', 10_300), true);
+  assert.equal(c.lingers('live2', 10_400), false, 'neues Bild');
+  assert.equal(c.lingers(null, 10_400), false, 'Bild unbekannt');
+  assert.equal(c.lingers('h1', 10_400), false, 'Schwarz ist keine Werbung');
+  assert.equal(c.lingers('ad1', 13_100), false, 'nicht ewig schwarz, wenn keine Bilder mehr kommen');
+  c.reset();
+  assert.equal(c.lingers('ad1', 10_400), false);
+});

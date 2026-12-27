@@ -89,6 +89,8 @@ export class Player {
     this.forcedMute = new Set(); // Gründe, aus denen das Video stumm bleibt ('ad', 'sponsor')
     this.wantMuted = false; // stumm, wie der Nutzer es will – gilt wieder, sobald kein Grund mehr besteht
     this.lastSkip = null; // zuletzt übersprungener Abschnitt (für "Rückgängig")
+    this.frameAt = null; // Stelle (s) des Bildes, das wirklich zu sehen ist ([watchFrames])
+    this.frameWatch = 0;
     this.adRanges = []; // serverseitig eingefügte Werbung (ms im Video), aus den emsg-Daten erkannt
     this.captions = new Map(); // geladene Untertitel: Schlüssel → <track>-Element
     this.caption = null; // Schlüssel der gezeigten Untertitel
@@ -669,17 +671,37 @@ export class Player {
 
   /**
    * Adressen der Videostücke, die der Player gerade zeigt – mit etwas Spielraum davor und danach, am Übergang also zwei –
-   * (null: unbekannt), und der nächsten im Puffer: für die Werbepause ([AdCover]). Shakas Uhrzeit
+   * (null: unbekannt), der nächsten im Puffer und des Stücks, dessen Bild wirklich zu sehen ist (null: unbekannt, siehe
+   * [watchFrames]): für die Werbepause ([AdCover]). Shakas Uhrzeit
    * (getPlayheadTimeAsDate) taugt dafür nicht: Sie springt beim Wechsel der Quelle.
    */
   segmentsAhead() {
     const at = this.video.currentTime;
     const [before, now, ...next] = this.#liveSegments();
-    if (!now) return [null, []];
+    if (!now) return [null, [], null];
     const shown = [now];
     if (before && at < before.end + 0.15) shown.push(before);
     if (next[0] && at >= next[0].start - 0.3) shown.push(next[0]);
-    return [shown.map((s) => s.uri), next.map((s) => s.uri)];
+    const frame = this.frameAt === null ? null : [before, now, ...next].find((s) => s && this.frameAt >= s.start && this.frameAt < s.end);
+    return [shown.map((s) => s.uri), next.map((s) => s.uri), frame?.uri ?? null];
+  }
+
+  /** Mitschreiben, welches Bild wirklich zu sehen ist – es kann der Abspielstelle hinterherhängen. Nur um Werbepausen herum. */
+  watchFrames(on) {
+    if (on === Boolean(this.frameWatch)) return;
+    if (!on) {
+      this.video.cancelVideoFrameCallback(this.frameWatch);
+      this.frameWatch = 0;
+      this.frameAt = null;
+      return;
+    }
+    const next = () => {
+      this.frameWatch = this.video.requestVideoFrameCallback((_now, meta) => {
+        this.frameAt = meta.mediaTime;
+        next();
+      });
+    };
+    next();
   }
 
   /** Twitch live: [Stück davor oder null, gezeigtes Stück, alle folgenden] als { uri, start, end } – leer: unbekannt. */
