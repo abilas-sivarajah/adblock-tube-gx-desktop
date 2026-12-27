@@ -30,7 +30,7 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
   //   MPEG-TS wie bei Twitch), none: Kanal zeichnet nicht auf, ended: Aufzeichnung beendet, hidden: Twitch verlinkt sie nicht
   //   (kein archiveVideo), sie liegt nur auf dem CDN – cdnOffset: s Versatz ihres Startzeitpunkts, cdnMissing: Qualitäten, die ihr fehlen } – ohne: Kanal zeichnet nicht auf
   const tw = { head: 50, ads: new Set(), tailLive: new Set(), tagsOnly: new Set(), slow: new Map(), adDuration: 30, adStart: T0, lag: {}, adFromOf: {}, tokens: [], tokenCalls: [], spoofCalls: [], proxyCalls: [], proxyCallTimes: [], usherCalls: 0, events: [], proxies,
-    archive, archiveCalls: 0, vodTokenCalls: [], vodUsherCalls: 0, archiveFetches: 0, cdnFetches: [], channels: [] };
+    failing: new Set(), archive, archiveCalls: 0, vodTokenCalls: [], vodUsherCalls: 0, archiveFetches: 0, cdnFetches: [], channels: [] };
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const offsetOf = (s) => [...s].reduce((a, c) => a + c.charCodeAt(0), 0) * 10; // jede Sitzung nummeriert anders
   tw.playlist = (session) => {
@@ -148,6 +148,7 @@ function fakeTwitch({ clearOnSpoof = false, tailLiveOnSpoof = false, failSpoof =
     else if (url.includes('/v1/playlist/')) {
       const session = url.split('/').pop().replace(/-(720|480)\.m3u8$/, '');
       if (session === 'proxyads') tw.ads.add(session);
+      if (tw.failing.has(session)) return new Response('', { status: 503 });
       if (tw.slowPlaylist?.has(session)) await pause(tw.slowPlaylist.get(session));
       body = tw.playlist(session);
     }
@@ -487,12 +488,40 @@ test('Brücke liegt ein paar Sekunden zurück: die Zeitstempel laufen trotzdem o
   assert.match(last(await tw.refresh()).uri, /\/native\//, 'wieder auf der eigenen Sitzung');
 });
 
-test('„Verdecken“ sagt, von wo bis wo der Player Schwarz bzw. Werbung sieht (seine Uhr)', async () => {
+test('Die werbefreie Quelle antwortet kurz nicht: der Player spielt seinen Puffer statt schwarz', async () => {
+  const tw = fakeTwitch({ timing: { failKeep: 60 } });
+  await tw.start();
+  await tw.refresh();
+  for (const s of ['native', ...ALL_HQ, 'picture-by-picture']) tw.ads.add(s);
+  tw.head++;
+  const bridge = await tw.refresh();
+  assert.match(last(bridge).uri, /\/autoplay\//);
+  tw.failing.add('autoplay');
+  tw.head++;
+  const kept = await tw.refresh();
+  assert.equal(holds(kept), 0, 'kein schwarzes Bild');
+  assert.equal(last(kept).uri, last(bridge).uri, 'die Playlist bleibt, wie sie war');
+  assert.ok(tw.events.some((e) => e.event === 'fail-wait' && e.type === 'autoplay'));
+  tw.failing.clear();
+  tw.head++;
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(holds(await tw.refresh()), 0, 'antwortet wieder: ohne Schwarz weiter');
+  // bleibt sie weg, kommt doch das Ersatzbild (nie die Werbung)
+  tw.failing.add('autoplay');
+  tw.head++;
+  await tw.refresh();
+  await new Promise((r) => setTimeout(r, 80));
+  tw.head++;
+  const p = await tw.refresh();
+  assert.ok(holds(p) > 0);
+  assert.ok(!p.segs.some((s) => s.ad && !s.uri.startsWith(HOLD_URI)));
+});
+
+test('„Verdecken“ nennt die Stücke, die der Player nicht zeigen darf – nicht die Live-Stücke davor', async () => {
   for (const fmp4 of [false, true]) {
     const tw = fakeTwitch({ fmp4 });
     await tw.start();
-    const before = last(await tw.refresh());
-    const end = before.pdt + before.dur * 1000;
+    await tw.refresh();
     for (const s of EVERYONE) tw.ads.add(s);
     if (fmp4) tw.adFrom = tw.head; // davor stehen noch Live-Stücke im Fenster
     for (let i = 0; i < 3; i++) {
@@ -501,8 +530,10 @@ test('„Verdecken“ sagt, von wo bis wo der Player Schwarz bzw. Werbung sieht 
     }
     const masked = tw.events.filter((e) => e.event === 'masked');
     assert.equal(masked.length, 3);
-    assert.ok(masked.every((e) => e.hold === !fmp4 && e.from === end), `ab dem Ende des Live-Bilds, nicht ab der Playlist: ${JSON.stringify(masked)}`);
-    assert.ok(masked[0].until > end && masked[2].until > masked[0].until, 'wird mit jeder Abfrage länger');
+    assert.ok(masked.every((e) => e.hold === !fmp4 && e.uris.length > 0));
+    const uris = [...new Set(masked.flatMap((e) => [...e.uris]))];
+    if (fmp4) assert.deepEqual(uris, [50, 51, 52].map((n) => `https://video-edge.example/native/${n}.mp4`), 'nur die Werbestücke');
+    else assert.ok(uris.length >= 4 && uris.every((u) => u.startsWith(HOLD_URI)));
   }
 });
 

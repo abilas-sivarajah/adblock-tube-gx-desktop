@@ -4,38 +4,51 @@ import { AdCover } from '../src/renderer/ad-cover.js';
 
 test('Verdeckt ist, was der Player zeigt – nicht, was in der Playlist steht', () => {
   const c = new AdCover();
-  assert.equal(c.at(95_000), null);
-  c.mask({ hold: false, from: 100_000, until: 104_000 });
-  assert.equal(c.at(95_000), null, 'der Player zeigt noch Live-Bild aus dem Puffer');
-  assert.ok(c.pending(95_000));
-  assert.deepEqual(c.at(100_000), { hold: false });
-  c.mask({ hold: false, from: 100_000, until: 130_000 });
+  assert.equal(c.at(['live1'], ['live2']), null);
+  assert.equal(c.pending, false);
+  c.mask({ hold: false, uris: ['ad1', 'ad2'] });
+  assert.equal(c.at(['live1'], ['live2', 'ad1']), null, 'der Player zeigt noch Live-Bild aus dem Puffer');
+  assert.ok(c.pending);
+  assert.deepEqual(c.at(['ad1'], ['ad2']), { hold: false });
   c.unmask();
-  assert.deepEqual(c.at(127_000), { hold: false }, 'Playlist wieder sauber, der Rest der Werbung bleibt verdeckt');
-  assert.ok(c.pending(127_000));
-  assert.equal(c.at(130_500), null);
-  assert.equal(c.pending(130_500), false, 'danach nichts mehr zu tun');
+  assert.deepEqual(c.at(['ad2'], ['live9']), { hold: false }, 'Playlist wieder sauber, der Rest der Werbung bleibt verdeckt');
+  assert.ok(c.pending, 'weiter nachsehen, bis sie vorbei ist');
+  assert.equal(c.at(['live9']), null);
+  assert.equal(c.pending, false, 'danach nichts mehr zu tun');
 });
 
-test('Mehrere Strecken in einer Pause: dazwischen ist das Bild frei', () => {
+test('Nach der letzten Meldung hat der Player die Werbung noch vor sich', () => {
   const c = new AdCover();
-  c.mask({ hold: true, from: 100_000, until: 103_000 });
+  c.mask({ hold: true, uris: ['h1', 'h2'] });
   c.unmask();
-  c.mask({ hold: false, from: 120_000, until: 124_000 });
-  assert.deepEqual(c.at(101_000), { hold: true });
-  assert.equal(c.at(110_000), null);
-  assert.deepEqual(c.at(121_000), { hold: false });
+  assert.equal(c.at(['live1'], ['h1', 'h2', 'live2']), null);
+  assert.ok(c.pending);
+  assert.deepEqual(c.at(['h2'], ['live2']), { hold: true });
+  assert.ok(c.pending);
+  c.at(['live2']);
+  assert.equal(c.pending, false);
 });
 
-test('Ohne Uhr oder ohne Angabe von wo bis wo zählt die Playlist', () => {
+test('Am Übergang zwei Stücke: schon verdeckt, Werbung stumm auch neben Schwarz', () => {
+  const c = new AdCover();
+  c.mask({ hold: true, uris: ['h1'] });
+  c.mask({ hold: false, uris: ['ad1'] });
+  assert.deepEqual(c.at(['live1', 'h1']), { hold: true });
+  assert.deepEqual(c.at(['h1', 'ad1']), { hold: false });
+});
+
+test('Meldung ohne Adressen: lieber verdecken als Werbung zeigen', () => {
+  const c = new AdCover();
+  c.mask({ hold: false });
+  assert.deepEqual(c.at(['x1'], ['x2']), { hold: false });
+  c.unmask();
+  assert.equal(c.at(['x1']), null);
+});
+
+test('Stück unbekannt: die Playlist zählt', () => {
   const c = new AdCover();
   c.mask({ hold: false });
   assert.deepEqual(c.at(null), { hold: false });
-  assert.deepEqual(c.at(5_000), { hold: false });
-  c.mask({ hold: false, from: 1_000, until: 2_000 });
-  assert.deepEqual(c.at(9_000), { hold: false }, 'Werbung hinter allem Bekannten: lieber verdecken');
   c.unmask();
   assert.equal(c.at(null), null);
-  c.reset();
-  assert.equal(c.pending(1_500), false);
 });

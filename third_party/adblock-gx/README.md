@@ -165,3 +165,24 @@ verdecken statt schwarzes Bild). Getestet in `test/twitch-adblock.test.js` (Star
 - Kommt die Aufzeichnung nicht rechtzeitig (`T.archiveWait`) oder passt nicht, bleibt es beim schwarzen
   Ersatz-Stück (MPEG-TS) bzw. dem Verdecken (fMP4/HEVC/AV1). Getestet in `test/twitch-adblock.test.js`
   („Aufzeichnung statt schwarz“).
+
+**Eigene Änderungen (2026-12-27)**, ebenfalls beim Aktualisieren übernehmen:
+
+- **Verdecken nach Bild statt nach Playlist** (`tl.adUris`, `masked` meldet `uris`): Der Player zeigt eine Playlist erst
+  ein paar Sekunden, nachdem er sie bekommen hat. Verdeckte und stumme Werbung (fMP4) wurde deshalb zu früh wieder
+  freigegeben: Am Ende jeder Pause waren im nachgebauten Fall rund 4 s Werbung zu sehen und zu hören, am Anfang war
+  das Live-Bild ebenso lange verdeckt. `masked` nennt jetzt die Adressen der Stücke, die der Player nicht zeigen darf;
+  die App vergleicht sie mit dem Stück an der Abspielstelle (`src/renderer/ad-cover.js`). Ohne `uris` (Playlist, die in
+  keiner Master-Playlist stand) zählt weiter die Playlist.
+- **Aussetzer der werbefreien Quelle** (`T.failKeep`, `ctx.failSince`, Ereignis `fail-wait`): Antwortet die Ersatz-Sitzung
+  mitten in der Pause einmal nicht, bleibt die Playlist kurz stehen, statt sofort schwarz zu zeigen – der Player hat
+  noch ein paar Sekunden im Puffer. Idee: [TTV-AB](https://github.com/GosuDRM/TTV-AB).
+- **Aufzeichnung**: Host `d3vd9lfkzbru3h.cloudfront.net` ergänzt (11 von 137 geprüften Kanälen). `isAdUri` lässt den
+  Ordner der Aufzeichnung außer Acht: Er enthält den Kanalnamen, und ein Kanal mit „stitched“ im Namen galt sonst als
+  Werbung.
+- Die App holt nach der Pause auf und überspringt schwarzes Ersatzbild, sobald dahinter genug Stream geladen ist:
+  `src/renderer/live-catchup.js`.
+
+Getestet in `test/twitch-adblock.test.js`, `test/ad-cover.test.js`, `test/live-catchup.test.js` und im echten Programm
+mit nachgebautem Twitch: `npm run test:twitch-sim` (Werbung ist dort rot; geprüft wird, dass sie nie zu sehen oder zu
+hören ist).

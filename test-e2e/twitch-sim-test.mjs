@@ -1,0 +1,273 @@
+// Werbepausen im echten Programm, ohne Internet: Twitch ist nachgebaut (Token, usher, Playlists, Stücke), der Werbeblocker,
+// Shaka und die Oberfläche sind echt. Geprüft wird, was der Zuschauer sieht und hört – jede Quelle hat ihre Farbe:
+//   grün = eigene Sitzung · türkis = Ersatz-Sitzung · blau = Aufzeichnung · rot = Werbung · schwarz = Ersatzbild
+// Rot darf nie zu sehen (Einblendung deckt es ganz ab) und nie zu hören sein (stumm).
+//
+//   npm run test:twitch-sim                      alles (Linux ohne Bildschirm: xvfb-run -a npm run test:twitch-sim)
+//   SIM_VERBOSE=1                                zeigt jeden Wechsel von Bild und Einblendung
+//   SIM_FORMAT=mp4 SIM_CASES=verdeckt npm run …  nur ein Format (ts | mp4) bzw. einzelne Fälle
+//
+// Braucht ffmpeg (libx264). Bilder der Einblendungen landen in test-e2e/out/.
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { _electron as electron } from 'playwright-core';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const out = path.join(root, 'test-e2e/out');
+fs.mkdirSync(out, { recursive: true });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ------------------------------------------------------------------ Videostücke
+
+const COLORS = { live: '0x00a000', backup: '0x00a0a0', archive: '0x0000c0', ad: '0xc00000' };
+const LENGTH = 200; // Sekunden Material je Quelle (Zeitstempel laufen durch)
+
+function makeMedia(dir) {
+  for (const [name, color] of Object.entries(COLORS)) {
+    const seg = name === 'archive' ? 10 : 2;
+    for (const format of ['ts', 'mp4']) {
+      const base = path.join(dir, `${name}-${format}`);
+      fs.mkdirSync(base);
+      execFileSync('ffmpeg', [
+        '-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=320x180:r=30:d=${LENGTH}`, '-f', 'lavfi', '-i', `sine=f=440:r=48000:d=${LENGTH}`,
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-profile:v', 'main', '-pix_fmt', 'yuv420p', '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', '-c:a', 'aac', '-b:a', '64k',
+        '-f', 'hls', '-hls_time', String(seg), '-hls_list_size', '0', '-hls_segment_type', format === 'mp4' ? 'fmp4' : 'mpegts',
+        ...(format === 'mp4' ? ['-hls_fmp4_init_filename', 'init.mp4'] : []), '-hls_segment_filename', path.join(base, `%d.${format}`), path.join(base, 'x.m3u8'),
+      ]);
+    }
+  }
+}
+
+// ------------------------------------------------------------------ Im Fenster: nachgebautes Twitch
+
+/** Läuft vor dem Werbeblocker und beantwortet alle Twitch-Adressen selbst. */
+function installFakeTwitch() {
+  const real = window.fetch.bind(window);
+  const sim = (window.__sim = { format: 'ts', t0: Date.now() - 60_000, from: 0, until: 0, who: 'none', archive: true });
+  const SEG = 2000;
+  const text = (body, status = 200) => new Response(body, { status, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+  const iso = (ms) => new Date(ms).toISOString();
+  const bytes = async (name) => {
+    const b64 = await window.__segment(name);
+    if (b64 === null) return new Response('', { status: 404 });
+    return new Response(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)), { status: 200, headers: { 'content-type': 'video/mp2t' } });
+  };
+  const hasAd = (session) => sim.who === 'all' || (sim.who === 'native' && session === 'native');
+
+  const playlist = (session) => {
+    const { format, t0 } = sim;
+    const end = Math.floor((Date.now() - t0) / SEG);
+    const name = session === 'native' ? 'live' : 'backup';
+    const offset = session === 'native' ? 0 : 1000 + (session.length % 7) * 100;
+    let b = `#EXTM3U\n#EXT-X-VERSION:${format === 'mp4' ? 6 : 3}\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:${end - 8 + offset}\n#EXT-X-TWITCH-ELAPSED-SECS:${((end - 8) * SEG) / 1000}\n`;
+    const isAd = (n) => hasAd(session) && t0 + n * SEG >= sim.from && t0 + n * SEG < sim.until;
+    const nums = Array.from({ length: 8 }, (_, i) => end - 8 + i);
+    if (nums.some(isAd)) {
+      b += `#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="${iso(sim.from)}",DURATION=${(sim.until - sim.from) / 1000},X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"\n`;
+    }
+    let prev = null;
+    for (const n of nums) {
+      const src = isAd(n) ? 'ad' : name;
+      if (prev !== null && prev !== src) b += '#EXT-X-DISCONTINUITY\n';
+      if (format === 'mp4' && prev !== src) b += `#EXT-X-MAP:URI="https://video-edge.hls.ttvnw.net/${src}-mp4/init.mp4"\n`;
+      prev = src;
+      b += `#EXT-X-PROGRAM-DATE-TIME:${iso(t0 + n * SEG)}\n#EXTINF:2.000,${src === 'ad' ? 'Amazon|1' : 'live'}\nhttps://video-edge.hls.ttvnw.net/${src}-${format}/${n % 100}.${format}?s=${session}\n`;
+    }
+    return b;
+  };
+  const archive = () => {
+    const { format, t0 } = sim;
+    const count = Math.floor((Date.now() - t0 - 3000) / 10_000);
+    let b = `#EXTM3U\n#EXT-X-VERSION:${format === 'mp4' ? 6 : 3}\n#EXT-X-TARGETDURATION:10\n#ID3-EQUIV-TDTG:${iso(t0 + count * 10_000).slice(0, 19)}\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TWITCH-ELAPSED-SECS:0.000\n`;
+    if (format === 'mp4') b += '#EXT-X-MAP:URI="https://video-edge.hls.ttvnw.net/archive-mp4/init.mp4"\n';
+    for (let k = 0; k < count; k++) {
+      if (format === 'ts') b += `#EXT-X-PROGRAM-DATE-TIME:${iso(t0 + k * 10_000)}\n`;
+      b += `#EXTINF:10.000,\nhttps://video-edge.hls.ttvnw.net/archive-${format}/${k % 20}.${format}\n`;
+    }
+    return b;
+  };
+  const inf = '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=30.000\n';
+
+  window.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : (input?.url ?? String(input));
+    if (url.startsWith('https://gql.twitch.tv/')) {
+      const q = JSON.parse(init?.body ?? (await input.text()));
+      if (Array.isArray(q)) return Response.json(q.map(() => ({ errors: [{ message: 'sim' }] }))); // Ad-Spoofing wirkt nicht: der schwere Fall
+      if (q.query?.includes('archiveVideo')) return Response.json({ data: { user: { stream: { id: '1', createdAt: iso(sim.t0), archiveVideo: sim.archive ? { id: '777' } : null }, videos: { edges: [] } } } });
+      if (q.variables?.isVod) return Response.json({ data: { videoPlaybackAccessToken: { value: 'vod', signature: 'sig' } } });
+      if (q.variables?.playerType) return Response.json({ data: { streamPlaybackAccessToken: { value: q.variables.playerType, signature: 'sig', authorization: { isForbidden: false } } } });
+      return Response.json({ data: {} });
+    }
+    if (url.startsWith('https://usher.ttvnw.net/vod/')) return text(`#EXTM3U\n${inf}https://video-weaver.sim.hls.ttvnw.net/v1/archive/x.m3u8\n`);
+    if (url.startsWith('https://usher.ttvnw.net/')) return text(`#EXTM3U\n${inf}https://video-weaver.sim.hls.ttvnw.net/v1/playlist/${new URL(url).searchParams.get('token')}.m3u8\n`);
+    if (url.includes('/v1/archive/')) return text(archive());
+    if (url.includes('/v1/playlist/')) return text(playlist(url.split('/').pop().replace('.m3u8', '')));
+    if (url.startsWith('https://video-edge.hls.ttvnw.net/')) return bytes(new URL(url).pathname.slice(1));
+    if (/^https:/.test(url) && !url.startsWith(location.origin)) return new Response('', { status: 403 });
+    return real(input, init);
+  };
+}
+
+/** Alle 50 ms: welche Farbe zeigt das Video, ist sie verdeckt, ist der Ton an? */
+function installProbe() {
+  const v = document.getElementById('video');
+  const o = document.getElementById('adOverlay');
+  const c = Object.assign(document.createElement('canvas'), { width: 4, height: 4 });
+  const g = c.getContext('2d', { willReadFrequently: true });
+  window.__events = [];
+  new BroadcastChannel('gx-twitch-adblock').addEventListener('message', (e) => {
+    const { event, type, on, hold, error } = e.data ?? {};
+    window.__events.push({ t: Date.now(), event, type, on, hold, error });
+  });
+  window.__samples = [];
+  /** Abstand zu live (s): Ende des neuesten Stücks, das der Player bekam, minus was er davon noch vor sich hat */
+  const behind = () => {
+    const tl = [...(window.__abTwitchTest?.contexts.values() ?? [])].at(-1)?.tl;
+    const end = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
+    return tl?.lastEnd && end ? (Date.now() - tl.lastEnd) / 1000 + end - v.currentTime : null;
+  };
+  setInterval(() => {
+    if (v.readyState < 2) {
+      window.__samples.push({ t: Date.now(), ct: v.currentTime, color: 'nichts', covered: !o.hidden && !o.classList.contains('small'), hint: '', muted: v.muted });
+      return;
+    }
+    g.drawImage(v, 0, 0, 4, 4);
+    const [r, gr, b] = g.getImageData(1, 1, 1, 1).data;
+    const color = r > 90 && gr < 60 ? 'rot' : gr > 90 && b > 90 ? 'türkis' : gr > 90 ? 'grün' : b > 90 ? 'blau' : 'schwarz';
+    window.__samples.push({ t: Date.now(), ct: v.currentTime, color, covered: !o.hidden && !o.classList.contains('small'), hint: o.hidden ? '' : document.getElementById('adText').textContent, muted: v.muted, behind: behind(), rate: v.playbackRate });
+  }, 50);
+}
+
+// ------------------------------------------------------------------ Durchspielen
+
+const PORT = Number(process.env.SIM_PORT) || 19_971;
+const media = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-sim-media-'));
+const failures = [];
+
+async function runFormat(format, port, cases) {
+  const lines = [];
+  const say = (s) => lines.push(s);
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-twitch-sim-'));
+  const app = await electron.launch({
+    args: [root, '--no-sandbox', '--mute-audio', '--autoplay-policy=no-user-gesture-required'],
+    cwd: root,
+    env: { ...process.env, GXTUBE_USER_DATA: userData, GXTUBE_PORT: String(port), GXTUBE_DISCOVERY_PORT: String(port + 1), GXTUBE_NO_UPDATES: '1' },
+  });
+  try {
+    await app.context().addInitScript(installFakeTwitch);
+    const win = await app.firstWindow();
+    const cache = new Map();
+    await win.exposeFunction('__segment', (name) => {
+      if (!/^[a-z]+-(ts|mp4)\/(\d+|init)\.(ts|mp4)$/.test(name)) return null;
+      if (!cache.has(name)) {
+        const f = path.join(media, name);
+        cache.set(name, fs.existsSync(f) ? fs.readFileSync(f).toString('base64') : null);
+      }
+      return cache.get(name);
+    });
+    await win.waitForSelector('#platformSwitch', { timeout: 30_000 });
+    await win.evaluate(() => { window.__beforeReload = true; });
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('renderer/index.html'))?.webContents.reload());
+    await win.waitForFunction(() => !window.__beforeReload && Boolean(window.__sim) && Boolean(document.querySelector('#platformSwitch')), null, { timeout: 30_000 });
+    await sleep(1000);
+    await win.evaluate(installProbe);
+
+    let token = 5000;
+    const open = (sim) =>
+      win.evaluate((x) => Object.assign(window.__sim, x, { t0: Date.now() - 60_000 }), sim).then(() =>
+        app.evaluate(({ BrowserWindow }, t) => {
+          const w = BrowserWindow.getAllWindows().find((x) => x.webContents.getURL().includes('renderer/index.html'));
+          const video = { id: `twitch:sim${t}`, title: 'Simulation', channelName: 'Sim', channelLogin: `sim${t}`, isLive: true, durationSec: -1 };
+          w.webContents.send('player:loading', { token: t, video });
+          w.webContents.send('player:source', { token: t, video, stream: { kind: 'twitch', url: `https://usher.ttvnw.net/api/channel/hls/sim${t}.m3u8?token=native&sig=x&supported_codecs=h264`, isLive: true, login: `sim${t}`, viewer: {} }, startMs: null, maxQuality: 1080 });
+        }, ++token));
+
+    /** [who]: welche Sitzungen Werbung haben · [preroll]: schon beim Öffnen · [allow]: höchstens so viele s je Farbe */
+    async function run(name, { who = 'all', archive = true, adSec = 14, preroll = false, allow = {}, need = [], shot = null }) {
+      const label = `${format} · ${name}`;
+      const check = (ok, what) => {
+        say(`  ${ok ? '✔' : '✘'} ${what}`);
+        if (!ok) failures.push(`${label}: ${what}`);
+      };
+      const ad = () => win.evaluate((x) => Object.assign(window.__sim, { who: x.who, from: x.preroll ? 0 : Date.now(), until: Date.now() + x.adSec * 1000 }), { who, preroll, adSec });
+      const from = await win.evaluate(() => ({ s: window.__samples.length, e: window.__events.length }));
+      await open({ format, archive, who: 'none' });
+      if (preroll) await ad();
+      else {
+        await win.waitForFunction((n) => window.__samples.slice(n).filter((s) => s.color === 'grün' && s.ct > 0).length > 60, from.s, { timeout: 30_000 });
+        await ad();
+      }
+      const start = Date.now();
+      await sleep((adSec * 1000) / 2 + 3000);
+      if (shot) await win.screenshot({ path: path.join(out, `${shot}-${format}.png`) });
+      // bis die Werbung vorbei ist und der Player den Rest seines Puffers gezeigt hat
+      await sleep(Math.max(0, adSec * 1000 + (preroll ? 30_000 : 14_000) - (Date.now() - start)));
+      const { samples, events } = await win.evaluate((f) => ({ samples: window.__samples.slice(f.s), events: window.__events.slice(f.e) }), from);
+      const during = samples.filter((s) => s.t >= start - 200);
+      const secs = (f) => during.reduce((a, s, i) => (i && f(s) ? a + Math.min(500, s.t - during[i - 1].t) : a), 0) / 1000;
+      const seen = Object.fromEntries(['grün', 'türkis', 'blau', 'rot', 'schwarz', 'nichts'].map((c) => [c, secs((s) => s.color === c)]));
+      let stall = 0, longest = 0;
+      for (let i = 1; i < during.length; i++) {
+        stall = during[i].ct - during[i - 1].ct < 0.001 ? stall + during[i].t - during[i - 1].t : 0;
+        longest = Math.max(longest, stall);
+      }
+      say(`\n── ${label}`);
+      say(`  gesehen: ${Object.entries(seen).filter(([, v]) => v > 0.1).map(([k, v]) => `${k} ${v.toFixed(1)} s`).join(' · ')} · längster Hänger ${(longest / 1000).toFixed(1)} s · hinter live vorher ${during[0].behind?.toFixed(1) ?? '–'} s, nachher ${during.at(-1).behind?.toFixed(1) ?? '–'} s`);
+      say(`  Meldungen: ${events.filter((e) => !['masked', 'seen-master', 'seen-playlist', 'fetch-request', 'fetch-response', 'viewer', 'spoofing', 'proxy', 'archive-mode', 'backup-result', 'ad-spoofed'].includes(e.event)).map((e) => `${((e.t - start) / 1000).toFixed(1)}s ${e.event}${e.type ? ':' + e.type : ''}${e.on === false ? ' aus' : ''}`).join(', ')}`);
+      if (process.env.SIM_VERBOSE) {
+        let prev = '';
+        for (const s of during) {
+          const now = `${s.color}${s.covered ? ', verdeckt' : ''}${s.muted ? ', stumm' : ''}${s.hint ? ` („${s.hint.slice(0, 50)}“)` : ''}`;
+          if (now.replace(/\d+/g, '') !== prev) say(`    ${((s.t - start) / 1000).toFixed(2).padStart(6)} s · Stelle ${s.ct.toFixed(1)} · ${s.behind?.toFixed(1) ?? '–'} s hinter live · ${now}`);
+          prev = now.replace(/\d+/g, '');
+        }
+      }
+      const leak = during.filter((s) => s.color === 'rot' && !s.covered);
+      check(leak.length === 0, `keine Werbung zu sehen (${(leak.length * 0.05).toFixed(1)} s)`);
+      const loud = during.filter((s) => s.color === 'rot' && !s.muted);
+      check(loud.length === 0, `keine Werbung zu hören (${(loud.length * 0.05).toFixed(1)} s)`);
+      const hidden = secs((s) => ['grün', 'türkis', 'blau'].includes(s.color) && s.covered);
+      check(hidden <= 0.8, `das Live-Bild wird nicht verdeckt (${hidden.toFixed(1)} s)`);
+      const silent = secs((s) => ['grün', 'türkis', 'blau'].includes(s.color) && s.muted);
+      check(silent <= 0.8, `und nicht stumm (${silent.toFixed(1)} s)`);
+      for (const [c, max] of Object.entries(allow)) check(seen[c] <= max, `höchstens ${max} s ${c} (${seen[c].toFixed(1)} s)`);
+      for (const c of need) check(seen[c] > 1, `${c} zu sehen (${seen[c].toFixed(1)} s)`);
+      check(during.at(-1).color === 'grün', `am Ende wieder die eigene Sitzung (${during.at(-1).color})`);
+      check(during.at(-1).behind <= (preroll ? 14 : 9), `nicht weiter hinter live als nötig (${during.at(-1).behind?.toFixed(1)} s, zuletzt ${during.at(-1).rate}×)`);
+      check(longest <= (preroll ? 6000 : 2500), `kein langer Hänger (${(longest / 1000).toFixed(1)} s)`);
+    }
+
+    const all = {
+      // nur die eigene Sitzung hat Werbung: Ersatz-Sitzung ohne Unterbrechung
+      ersatz: () => run('Werbung in der eigenen Sitzung', { who: 'native', need: ['türkis'], allow: { schwarz: 0.3, blau: 0.3, rot: 0 } }),
+      // überall Werbung, Aufzeichnung da: höchstens kurz schwarz, bis deren nächstes 10-s-Stück fertig ist
+      aufzeichnung: () => run('Werbung überall, mit Aufzeichnung', { need: ['blau'], allow: { schwarz: 7 }, shot: 'twitch-aufzeichnung' }),
+      // überall Werbung, keine Aufzeichnung: schwarz (MPEG-TS) bzw. verdeckt und stumm (fMP4)
+      verdeckt: () => run('Werbung überall, ohne Aufzeichnung', { archive: false, need: format === 'ts' ? ['schwarz'] : ['rot'], shot: 'twitch-verdeckt' }),
+      oeffnen: () => run('Werbung schon beim Öffnen, überall', { preroll: true, need: ['blau'] }),
+    };
+    for (const name of cases) await all[name]();
+  } catch (e) {
+    failures.push(`${format}: ${e.stack ?? e}`);
+  } finally {
+    await app.close().catch(() => {});
+    fs.rmSync(userData, { recursive: true, force: true });
+    console.log(lines.join('\n'));
+  }
+}
+
+const list = (v, all) => (v ? v.split(',').map((s) => s.trim()).filter((s) => all.includes(s)) : all);
+const formats = list(process.env.SIM_FORMAT, ['ts', 'mp4']);
+const cases = list(process.env.SIM_CASES, ['ersatz', 'aufzeichnung', 'verdeckt', 'oeffnen']);
+try {
+  makeMedia(media);
+  // beide Formate gleichzeitig (eigene Fenster, eigene Ports)
+  await Promise.all(formats.map((f, i) => runFormat(f, PORT + i * 4, cases)));
+} finally {
+  fs.rmSync(media, { recursive: true, force: true });
+}
+console.log(failures.length ? `\n${failures.length} Prüfung(en) fehlgeschlagen:\n  ${failures.join('\n  ')}` : '\nBestanden: keine Werbung zu sehen oder zu hören');
+process.exit(failures.length ? 1 : 0);

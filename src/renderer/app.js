@@ -53,6 +53,7 @@ const player = new Player(video, {
   },
   onTracks: () => renderQualityButton(),
   onStalled: () => notifyAdBlock({ event: 'stalled' }),
+  isCovered: (uri) => ad.cover.segments.has(uri),
 });
 
 // DeArrow: Titel/Vorschaubilder ohne Clickbait – Karten melden ihre Video-IDs, abgefragt wird gebündelt
@@ -4025,7 +4026,7 @@ const AD_LOG_SKIP = new Set(['proxy-fetch', 'proxy-fetch-response', 'fetch-reque
 
 function logAdEvent(d) {
   if (!d?.event || AD_LOG_SKIP.has(d.event)) return;
-  const { event, playlist: _playlist, headers: _headers, req: _req, init: _init, ...rest } = d;
+  const { event, playlist: _playlist, headers: _headers, req: _req, init: _init, uris: _uris, ...rest } = d;
   const line = `${event}${Object.keys(rest).length ? ' ' + JSON.stringify(rest) : ''}`;
   const prev = adLog.at(-1);
   if (prev?.line === line) {
@@ -4099,8 +4100,7 @@ function bindAdBlock() {
       ad.archive = null;
     } else if (d.event === 'bridge') ad.bridge = Boolean(d.on);
     else if (d.event === 'archive') {
-      // Aufzeichnung: 10-s-Stücke – Shaka würde die Playlist sonst nur alle 10 s neu laden und der Puffer liefe leer
-      player.setUpdatePeriod(d.on ? 2 : -1);
+      player.setArchive(Boolean(d.on));
       ad.archive = d.on ? { endsAt: Number(d.endsAt) || 0 } : null;
     }
     updateAdOverlay();
@@ -4127,8 +4127,7 @@ function coveredText({ hold, endsAt = 0, archive = false }) {
 function updateAdOverlay() {
   clearTimeout(ad.timer);
   ad.timer = null;
-  const clock = player.clock;
-  const cover = ad.cover.at(clock);
+  const cover = ad.cover.at(...player.segmentsAhead());
   let text = '';
   if (cover) text = coveredText({ ...ad.cover.masked, hold: cover.hold });
   else if (ad.archive) {
@@ -4141,7 +4140,7 @@ function updateAdOverlay() {
   o.hidden = !text;
   // stumm, bis die Werbung vorbei ist – auch wenn währenddessen die Lautstärke geändert wird
   player.forceMute('ad', Boolean(cover && !cover.hold));
-  if (ad.cover.pending(clock)) ad.timer = setTimeout(updateAdOverlay, 100);
+  if (ad.cover.pending) ad.timer = setTimeout(updateAdOverlay, 100);
   else if (ad.archive) ad.timer = setTimeout(updateAdOverlay, 1000);
 }
 
