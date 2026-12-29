@@ -227,7 +227,11 @@ class ShakaSabrAdapter {
   }
 
   getActiveTrackFormats(activeFormat, sabrFormats) {
-    const active = this.player?.getVariantTracks().find((t) => getUniqueFormatId(activeFormat) === (activeFormat.width ? t.originalVideoId : t.originalAudioId));
+    const tracks = this.player?.getVariantTracks() ?? [];
+    const fits = tracks.filter((t) => getUniqueFormatId(activeFormat) === (activeFormat.width ? t.originalVideoId : t.originalAudioId));
+    // Jede Bildspur gibt es mit jeder Sprache: YouTube die nennen, die wirklich läuft
+    const now = tracks.find((t) => t.active);
+    const active = fits.find((t) => t.active) ?? (now && fits.find((t) => (activeFormat.width ? t.originalAudioId === now.originalAudioId : t.originalVideoId === now.originalVideoId))) ?? fits[0];
     if (!active) return { videoFormat: undefined, audioFormat: undefined };
     const byId = new Map(sabrFormats.map((f) => [getUniqueFormatId(f), f]));
     return {

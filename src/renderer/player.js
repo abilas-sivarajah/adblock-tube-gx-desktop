@@ -9,6 +9,7 @@ import { parseEmsgSegmentMetadata } from './vendor/googlevideo.js';
 import { audioRenditions, firstSegment, isPackedAdts, markPackedAudio, unmarkSegmentUrl } from './packed-audio.js';
 import { ANY_GAP, MAX_GAP, bufferedRanges, smallGapTarget } from './gap-jump.js';
 import { edgeShift, isBlack, isStuck, liveStep } from './live-catchup.js';
+import { originalTrack, sameChoice, variantFor } from './audio-track.js';
 
 // Ist die Tonspur (Playlist-Adresse) "packed audio"? Einmal je Tonspur anhand des ersten Stücks geprüft
 const packedAudio = new Map();
@@ -94,6 +95,8 @@ export class Player {
     this.onlineAt = 0; // seit wann es wieder da ist
     this.netTimer = 0;
     this.videoId = null;
+    this.audio = null; // Tonspur, die laufen soll (Original oder die gewählte)
+    this.audioChoice = null; // selbst gewählt – gilt auch nach erneutem Laden desselben Videos
     this.mutedBySponsor = false; // ein SponsorBlock-Abschnitt ist gerade stumm geschaltet
     this.forcedMute = new Set(); // Gründe, aus denen das Video stumm bleibt ('ad', 'sponsor')
     this.wantMuted = false; // stumm, wie der Nutzer es will – gilt wieder, sobald kein Grund mehr besteht
@@ -382,6 +385,8 @@ export class Player {
     this.token = token;
     this.kind = stream.kind;
     this.#resetVideoState();
+    if (!stream.id || stream.id !== this.videoId) this.audioChoice = null;
+    this.audio = null;
     this.videoId = stream.id ?? null;
     this.isLive = stream.kind === 'hls' || (stream.kind === 'twitch' && stream.isLive);
     this.fixedHeight = 0;
@@ -417,7 +422,7 @@ export class Player {
       if (stream.kind === 'twitch' && this.isLive) this.watch = { t: -1, since: Date.now(), end: -1, fed: Date.now(), told: 0, hung: false, failed: false, revived: 0 };
       // Beendeter Stream (Aufzeichnung direkt danach): wie ein Video, mit Dauer
       if (stream.kind === 'hls' && !this.shaka.isLive()) this.isLive = false;
-      if (stream.kind === 'dash' || stream.kind === 'sabr') this.#selectOriginalAudio(stream);
+      if (stream.kind !== 'twitch' && stream.kind !== 'progressive') this.#selectWantedAudio(stream);
       this.video.playbackRate = this.isLive ? 1 : this.speed;
       await this.video.play().catch(() => {});
       this.#skipSponsors();
@@ -944,17 +949,30 @@ export class Player {
   }
 
   selectAudio(track) {
-    this.shaka.selectAudioTrack(track);
+    this.audioChoice = track;
+    this.#switchAudio(track);
     this.onTracks();
   }
 
-  /** Nach dem Laden: der Originalton (Shaka nähme sonst womöglich eine Synchronfassung, etwa in der Sprache des PCs). */
-  #selectOriginalAudio(stream) {
-    const want = stream.audioTracks?.find((t) => t.original);
+  /** Bei fester Qualität sucht Shaka zur neuen Tonspur sonst eine Bildstufe nach Leitung aus. */
+  #switchAudio(track) {
+    this.audio = track;
+    const variant = this.fixedHeight ? variantFor(this.shaka.getVariantTracks(), this.fixedHeight, track) : null;
+    if (variant) this.shaka.selectVariantTrack(variant, true);
+    else this.shaka.selectAudioTrack(track);
+  }
+
+  /**
+   * Nach dem Laden: der Originalton (Shaka nähme sonst womöglich eine Synchronfassung, etwa in der Sprache des PCs) –
+   * oder die Tonspur, die für dieses Video schon gewählt war.
+   */
+  #selectWantedAudio(stream) {
     const list = this.shaka.getAudioTracks?.() ?? [];
-    if (!want || list.length < 2) return;
-    const pick = list.find((t) => t.label === want.label) ?? list.find((t) => t.roles?.includes('main') && (!want.lang || t.language === want.lang));
-    if (pick && !pick.active) this.shaka.selectAudioTrack(pick);
+    if (list.length < 2) return;
+    const pick = (this.audioChoice && sameChoice(list, this.audioChoice)) ?? originalTrack(list, stream.audioTracks?.find((t) => t.original));
+    if (!pick) return;
+    if (pick.active) this.audio = pick;
+    else this.#switchAudio(pick);
   }
 
   /** "Statistiken für Interessierte": Auflösung, Bildrate, Codecs, Bitrate, Schätzung der Leitung, Puffer, verworfene Bilder. */
@@ -990,8 +1008,10 @@ export class Player {
     this.fixedHeight = height;
     this.#configure();
     if (!height) return this.onTracks();
-    const tracks = this.shaka.getVariantTracks().filter((t) => t.height === height).sort((a, b) => b.bandwidth - a.bandwidth);
-    if (tracks[0]) this.shaka.selectVariantTrack(tracks[0], true);
+    // Die Tonspur bleibt: Shaka führt jede Bildstufe mit jeder Sprache
+    const tracks = this.shaka.getVariantTracks();
+    const variant = variantFor(tracks, height, this.audio ?? tracks.find((t) => t.active));
+    if (variant) this.shaka.selectVariantTrack(variant, true);
     this.onTracks();
   }
 
