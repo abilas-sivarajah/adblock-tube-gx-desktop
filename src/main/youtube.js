@@ -50,7 +50,9 @@ const REFRESH_REJECTED = /refresh access token: 4\d\d|invalid_grant|Invalid toke
 
 // Diese Clients bekommen ein PO-Token (wie YouTube im Browser), wenn eins erzeugt werden kann
 const PO_CLIENTS = new Set(['MWEB', 'WEB']);
-const BOT_REASON = /bot|sign in|anmelden|confirm you/i;
+const BOT_REASON = /\bbot\b|sign in|anmelden|confirm you/i;
+/** Bot-Sperre? "Sign in to confirm your age" ist keine, sondern die Altersprüfung. */
+const isBotReason = (reason) => BOT_REASON.test(reason) && !AGE_REASON.test(reason);
 
 /**
  * Der Fernseher-Client wie ein Samsung-Fernseher (Tizen) mit der älteren App-Version 5 – so macht es auch
@@ -156,14 +158,20 @@ export const PLAYLIST_ID = /^[A-Za-z0-9_-]{12,64}$/;
 export const isMix = (id) => /^RD/.test(id ?? '');
 const channelIdOf = (value) => (CHANNEL_ID.test(value ?? '') ? value : null);
 // Zeilen wie "109.546 Aufrufe" oder "vor 3 Monaten" sind kein Kanalname
-const VIEWS_TEXT = /aufrufe|views|zuschauer|watching/i;
-const PUBLISHED_TEXT = /^vor |ago$|gestreamt|streamed|premiere/i;
+// (nur mit Zahl – Kanäle heißen auch mal "Santiago", "Street Views" oder "Vor Ort")
+const VIEWS_TEXT = /^(?:keine|no)\s+(?:aufrufe|views)\b|\d.*\b(?:aufrufe?\b|views?\b|zuschauer|watching\b)/i;
+const PUBLISHED_TEXT = /^vor (?:\d|ein)|\d.*\bago$|\b(?:gestreamt|streamed|premieres?)\b.*\d|\d.*\b(?:gestreamt|streamed)\b/i;
 
 // poTokens: { available(): boolean, mint(binding): Promise<string> } – siehe potoken.js
 // account: { loggedIn(), method(), cookieHeader(), deviceTokens(), onTokens(tokens), fetch, onExpired() } – siehe account.js
 let options = { lang: 'de', location: 'DE', fetch: undefined, cacheDir: undefined, poTokens: null, account: null };
 let clientPromise = null;
+let clientAt = 0;
 let accountPromise = null;
+let accountAt = 0;
+let accountEpoch = 0; // zählt mit jeder An- und Abmeldung hoch
+// GX Tube läuft oft tagelang im Infobereich: Besucher-ID und Player-Skript veralten irgendwann
+const CLIENT_TTL_MS = 12 * 60 * 60 * 1000;
 const searches = new Map();
 let searchCounter = 0;
 
@@ -178,8 +186,10 @@ function cache() {
 }
 
 export function client() {
-  if (!clientPromise) {
-    clientPromise = Innertube.create({
+  const old = clientPromise && Date.now() - clientAt > CLIENT_TTL_MS ? clientPromise : null;
+  if (!clientPromise || old) {
+    clientAt = Date.now();
+    const created = Innertube.create({
       lang: options.lang,
       location: options.location,
       retrieve_player: true,
@@ -191,9 +201,15 @@ export function client() {
       fetch: innertubeFetch(options.fetch),
       cache: cache(),
     }).catch((e) => {
-      clientPromise = null;
+      if (old) {
+        // Erneuern ging gerade nicht: mit dem alten weiter, in ein paar Minuten nochmal
+        clientAt = Date.now() - CLIENT_TTL_MS + 10 * 60 * 1000;
+        return old;
+      }
+      if (clientPromise === created) clientPromise = null;
       throw e;
     });
+    clientPromise = created;
   }
   return clientPromise;
 }
@@ -280,11 +296,15 @@ async function createAccountClient() {
 }
 
 function accountClient() {
+  if (accountPromise && Date.now() - accountAt > CLIENT_TTL_MS) accountPromise = null;
   if (!accountPromise) {
-    accountPromise = createAccountClient().catch((e) => {
-      accountPromise = null;
+    accountAt = Date.now();
+    const created = createAccountClient().catch((e) => {
+      // Inzwischen neu angemeldet: den Client des neuen Kontos stehen lassen
+      if (accountPromise === created) accountPromise = null;
       throw e;
     });
+    accountPromise = created;
   }
   return accountPromise;
 }
@@ -292,7 +312,9 @@ function accountClient() {
 /** Nach An- oder Abmelden: Konto-Client neu aufbauen. */
 export function resetAccount() {
   accountPromise = null;
+  accountEpoch++;
   accountFirstUntil = 0;
+  accountFeedCache = { at: 0, videos: null }; // Abo-Feed des vorigen Kontos
 }
 
 /** Name und Bild des angemeldeten Kontos (nur zur Anzeige). */
@@ -532,8 +554,12 @@ export async function search(query, filters = {}) {
 export async function searchMore(token) {
   const prev = searches.get(token);
   if (!prev) return { items: [], next: null };
-  searches.delete(token);
-  return guarded(async () => storeSearch(await prev.getContinuation()));
+  // Erst nach dem Laden vergessen – nach einem Netzfehler klappt es dann beim nächsten Versuch
+  return guarded(async () => {
+    const page = storeSearch(await prev.getContinuation());
+    searches.delete(token);
+    return page;
+  });
 }
 
 function storeSearch(res) {
@@ -714,22 +740,26 @@ export async function comments(id, sort = 'TOP_COMMENTS') {
 export async function commentsMore(token) {
   const prev = commentPages.get(token);
   if (!prev) return { count: '', items: [], next: null };
-  commentPages.delete(token);
-  return guarded(async () => commentPage(await prev.getContinuation()));
+  return guarded(async () => {
+    const page = commentPage(await prev.getContinuation());
+    commentPages.delete(token);
+    return page;
+  });
 }
 
 /** Antworten auf einen Kommentar (erste Seite bzw. weitere über [token] aus der letzten Antwort). */
 export async function commentReplies(token) {
   const entry = replyThreads.get(token);
   if (!entry) return { items: [], next: null };
-  replyThreads.delete(token);
   return guarded(async () => {
     if (entry.more) {
       const cont = await entry.thread.getContinuation();
+      replyThreads.delete(token);
       const list = cont?.contents ?? cont?.replies ?? [];
       return { items: list.map((t) => toComment(t.comment ?? t)).filter(Boolean), next: null };
     }
     const thread = await entry.getReplies();
+    replyThreads.delete(token);
     const items = (thread.replies ?? []).map((t) => toComment(t.comment ?? t)).filter(Boolean);
     return { items, next: thread.has_continuation ? remember(replyThreads, { more: true, thread }, 'r') : null };
   });
@@ -812,8 +842,11 @@ export async function playlist(id) {
 export async function playlistMore(token) {
   const prev = playlistPages.get(token);
   if (!prev) return { items: [], next: null };
-  playlistPages.delete(token);
-  return guarded(async () => storePlaylistVideos(await prev.pl.getContinuation(), prev.info));
+  return guarded(async () => {
+    const page = storePlaylistVideos(await prev.pl.getContinuation(), prev.info);
+    playlistPages.delete(token);
+    return page;
+  });
 }
 
 // ------------------------------------------------------------------ Entdecken (Startseite)
@@ -837,7 +870,8 @@ export async function explore(kind) {
     const memo = res.contents_memo;
     const nodes = memo ? ['LockupView', 'Video', 'GridVideo', 'CompactVideo'].flatMap((t) => memo.get(t) ?? []) : [];
     const videos = unique(nodes.map(toVideo)).filter((v) => !v.isShort).slice(0, 40);
-    exploreCache.set(kind, { at: Date.now(), videos });
+    // Leer (YouTube hat mal nichts geschickt) nicht eine halbe Stunde lang merken
+    if (videos.length) exploreCache.set(kind, { at: Date.now(), videos });
     return videos;
   });
 }
@@ -1151,7 +1185,7 @@ async function attemptClient(id, group, ctx, clientName, label) {
       const reason = status?.reason || status?.status || 'nicht abspielbar';
       failed(ctx, `${label}: ${reason}`);
       if (status?.status === 'ERROR') return { stop: true };
-      return { bot: BOT_REASON.test(reason) };
+      return { bot: isBotReason(reason) };
     }
     const sd = info.streaming_data;
     const b = info.basic_info;
@@ -1305,7 +1339,7 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
         const reason = status?.reason || status?.status || 'nicht abspielbar';
         failed(ctx, `${label}: ${reason}`);
         // Gelöscht/privat oder Bot-Sperre: der andere Web-Client ändert daran nichts
-        if (status?.status === 'ERROR' || BOT_REASON.test(reason)) return null;
+        if (status?.status === 'ERROR' || isBotReason(reason)) return null;
         continue;
       }
       const b = info.basic_info;
@@ -1500,7 +1534,7 @@ export async function stream(id, { maxHeight = 1080, exclude = [], clients = pre
   const reasons = ctx.reasons;
   const tried = reasons.filter((r) => !r.startsWith('Konto: ') && !notes.includes(r));
   // "Bot" nur melden, wenn wirklich alle Versuche daran scheiterten
-  const bot = tried.length > 0 && tried.every((r) => BOT_REASON.test(r));
+  const bot = tried.length > 0 && tried.every((r) => isBotReason(r));
   const age = tried.some((r) => AGE_REASON.test(r));
   const blocked = tried.length > 0 && tried.every((r) => /gesperrt|status code 403/i.test(r));
   const strip = (r) => r?.replace(/^(Konto )?[A-Z_]+: /, '');
@@ -1524,7 +1558,7 @@ export async function stream(id, { maxHeight = 1080, exclude = [], clients = pre
     // Ein Weg lief schon an und ist im Player gescheitert – das ist der eigentliche Grund
     message = 'Video konnte nicht abgespielt werden: ' + strip(notes.at(-1)).replace(/^SABR [A-Z_]+: /, '');
   } else {
-    message = 'Video konnte nicht geladen werden: ' + (strip(tried.find((r) => !BOT_REASON.test(r))) || strip(reasons[0]) || 'unbekannter Fehler');
+    message = 'Video konnte nicht geladen werden: ' + (strip(tried.find((r) => !isBotReason(r))) || strip(reasons[0]) || 'unbekannter Fehler');
   }
   // Per Code angemeldet und auch mit Konto gescheitert: Die Anmeldung im Fenster lädt wie YouTube im Browser
   const signInWindow = accountMethod() === 'device' && reasons.some((r) => r.startsWith(ACCOUNT_PREFIX));
@@ -1761,8 +1795,11 @@ function fittingThumb(list, width) {
 export async function channelMore(token) {
   const prev = continuations.get(token);
   if (!prev) return { items: [], next: null };
-  continuations.delete(token);
-  return guarded(async () => storeChannelList(await prev.list.getContinuation(), prev.channel, prev.tab));
+  return guarded(async () => {
+    const page = storeChannelList(await prev.list.getContinuation(), prev.channel, prev.tab);
+    continuations.delete(token);
+    return page;
+  });
 }
 
 const continuations = new Map();
@@ -1922,10 +1959,11 @@ let accountFeedCache = { at: 0, videos: null };
 /** Abo-Feed des angemeldeten Google-Kontos: eine einzige Anfrage statt einer pro Kanal. */
 async function accountSubscriptionFeed() {
   if (accountFeedCache.videos && Date.now() - accountFeedCache.at < FEED_TTL_MS) return accountFeedCache.videos;
+  const epoch = accountEpoch;
   const { yt } = await accountClient();
   const feed = await yt.getSubscriptionsFeed();
   const videos = unique((feed.videos ?? []).map(toVideo)).map((v) => ({ ...v, publishedAt: approxPublished(v.publishedText) }));
-  accountFeedCache = { at: Date.now(), videos };
+  if (epoch === accountEpoch) accountFeedCache = { at: Date.now(), videos };
   return videos;
 }
 

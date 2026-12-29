@@ -98,7 +98,7 @@ async function start() {
   TW.configure({
     fetch: (input, init) => net.fetch(input instanceof URL ? input.toString() : input, init),
     auth: TwitchAccount.auth,
-    unauthorized: () => twitchExpired(),
+    unauthorized: (token) => twitchUnauthorized(token),
   });
 
   setupMediaHeaders();
@@ -417,8 +417,9 @@ async function loadVideo({ video, startMs, exclude = [], fallback = false, notes
         if (token !== loadToken) return;
         session.setRelated(video.id, d.related);
         store.addRecommendations(d.related);
-        const enriched = { ...video, title: d.title || video.title, channelName: d.channelName || video.channelName, channelId: d.channelId || video.channelId || null, durationSec: d.durationSec > 0 ? d.durationSec : video.durationSec, isLive: d.isLive };
-        updateCurrentVideo(enriched);
+        // Vom laufenden Stand aus ergänzen: der Stream hat inzwischen vielleicht schon etwas nachgetragen
+        const v = current.video;
+        updateCurrentVideo({ ...v, title: d.title || v.title, channelName: d.channelName || v.channelName, channelId: d.channelId || v.channelId || null, durationSec: d.durationSec > 0 ? d.durationSec : v.durationSec, isLive: d.isLive });
         current.details = { ...d, related: d.related.slice(0, 20) };
         send('player:details', { token, details: current.details });
       })
@@ -441,13 +442,15 @@ async function loadVideo({ video, startMs, exclude = [], fallback = false, notes
     current.resolvedAt = Date.now();
     console.info(`[stream] ${video.id} über ${stream.client}${stream.poToken ? ' mit PO-Token' : ''}, bis ${stream.maxHeight}p${stream.note ? ` – ${stream.note}` : ''}${stream.degraded ? ` [${stream.attempts?.join(' | ')}]` : ''}`);
     if (stream.account && !Account.status().name) loadAccountProfile();
-    updateCurrentVideo({ ...video, title: stream.title || video.title, channelName: stream.channelName || video.channelName, channelId: stream.channelId || video.channelId || null, durationSec: stream.durationSec > 0 ? stream.durationSec : video.durationSec, isLive: stream.isLive });
+    const v = current.video;
+    updateCurrentVideo({ ...v, title: stream.title || v.title, channelName: stream.channelName || v.channelName, channelId: stream.channelId || v.channelId || null, durationSec: stream.durationSec > 0 ? stream.durationSec : v.durationSec, isLive: stream.isLive });
     send('player:source', { token, video: current.video, stream, startMs: stream.isLive ? null : resume, maxQuality: store.settings.maxQuality });
   } catch (err) {
     if (token !== loadToken || err?.name === 'AbortError') return;
     console.warn('Stream-Fehler', err?.reasons ?? err);
     current.error = err?.message ?? 'Video konnte nicht geladen werden';
     playback = { ...playback, status: 'error' };
+    setPowerBlock(false);
     send('player:error', { token, message: current.error, details: Array.isArray(err?.reasons) ? err.reasons : [], signIn: Boolean(err?.signIn), signInWindow: Boolean(err?.signInWindow) });
     broadcastState();
   }
@@ -471,6 +474,7 @@ async function loadTwitch(token, video, resume, again) {
     console.warn('[twitch]', failed?.message ?? failed);
     current.error = failed?.message ?? 'Stream konnte nicht geladen werden';
     playback = { ...playback, status: 'error' };
+    setPowerBlock(false);
     send('player:error', { token, message: current.error, details: current.notes ?? [], twitchSignIn: Boolean(failed?.signIn) && !TwitchAccount.loggedIn(), offline: failed?.code === 'offline', channelLogin: video.channelLogin ?? TW.parseId(video.id)?.login ?? null });
     broadcastState();
     return;
@@ -595,34 +599,62 @@ async function twitchChatAction(run) {
 }
 
 let twitchRefreshing = null;
+let twitchRefreshedAt = 0;
 
-/** Zugangs-Token kurz vor Ablauf erneuern. */
+/**
+ * Zugangs-Token erneuern – immer nur einmal zugleich: Das Erneuerungs-Token gilt nur ein einziges Mal,
+ * zwei Anfragen nebeneinander meldeten das Konto ab. Ergebnis: true, wenn es ein neues Token gibt.
+ */
+function refreshTwitchToken() {
+  twitchRefreshing ??= (async () => {
+    const before = TwitchAccount.currentTokens();
+    try {
+      const next = await TW.refreshTokens(before);
+      // Inzwischen abgemeldet oder neu angemeldet: das neuere Konto nicht überschreiben
+      if (TwitchAccount.currentTokens() !== before) return false;
+      twitchRefreshedAt = Date.now();
+      TwitchAccount.updateTokens(next);
+      return true;
+    } catch (err) {
+      // Kein Netz o. Ä. ist kein Grund, die Anmeldung wegzuwerfen – nur eine Ablehnung von Twitch
+      if (err?.signIn && TwitchAccount.currentTokens() === before) twitchExpired();
+      return false;
+    }
+  })().finally(() => {
+    twitchRefreshing = null;
+  });
+  return twitchRefreshing;
+}
+
+/** Zugangs-Token kurz vor Ablauf erneuern (läuft das schon, darauf warten). */
 async function ensureTwitchToken() {
-  if (!TwitchAccount.loggedIn() || !TwitchAccount.needsRefresh()) return;
-  twitchRefreshing ??= TW.refreshTokens(TwitchAccount.currentTokens())
-    .then((t) => TwitchAccount.updateTokens(t))
-    // Kein Netz o. Ä. ist kein Grund, die Anmeldung wegzuwerfen – nur eine Ablehnung von Twitch
-    .catch((err) => {
-      if (err?.signIn) twitchExpired();
-    })
-    .finally(() => {
-      twitchRefreshing = null;
-    });
-  await twitchRefreshing;
+  if (twitchRefreshing || (TwitchAccount.loggedIn() && TwitchAccount.needsRefresh())) await refreshTwitchToken();
+}
+
+/**
+ * Twitch hat eine Anfrage mit [token] abgelehnt (401): erst erneuern. Lehnt Twitch auch das frische Token ab,
+ * ist die Anmeldung wirklich abgelaufen.
+ */
+function twitchUnauthorized(token) {
+  if (!TwitchAccount.loggedIn() || twitchRefreshing) return;
+  if (token && token !== TwitchAccount.currentTokens()?.access_token) return; // Anfrage noch mit dem alten Token
+  if (Date.now() - twitchRefreshedAt < 60 * 1000) return twitchExpired();
+  refreshTwitchToken();
 }
 
 /** Beim Start und stündlich: Ist die Twitch-Anmeldung noch gültig? */
 async function checkTwitchLogin() {
   if (!TwitchAccount.loggedIn()) return;
   try {
-    const v = await TW.validate(TwitchAccount.currentTokens().access_token);
-    if (v) {
-      if (v.login && v.login !== TwitchAccount.status().login) TwitchAccount.setUser({ login: v.login, id: v.userId });
-      return;
-    }
-    TwitchAccount.updateTokens(await TW.refreshTokens(TwitchAccount.currentTokens()));
-  } catch (err) {
-    if (err?.signIn) twitchExpired();
+    await twitchRefreshing;
+    const token = TwitchAccount.currentTokens()?.access_token;
+    if (!token) return;
+    const v = await TW.validate(token);
+    if (TwitchAccount.currentTokens()?.access_token !== token) return; // inzwischen erneuert oder abgemeldet
+    if (!v) await refreshTwitchToken();
+    else if (v.login && v.login !== TwitchAccount.status().login) TwitchAccount.setUser({ login: v.login, id: v.userId });
+  } catch {
+    // Netz weg: in einer Stunde wieder
   }
 }
 
@@ -634,34 +666,44 @@ function twitchExpired() {
 
 // Anmeldung per Code (twitch.tv/activate): bestätigt auf dem Handy oder im Fenster am PC
 let twitchLogin = null;
+let twitchLoginStarting = null; // zwei schnelle Klicks teilen sich einen Code
 
 async function startTwitchLogin({ inWindow = false } = {}) {
-  if (!twitchLogin) {
-    const flow = await TW.startDeviceLogin();
-    twitchLogin = flow;
-    flow.done
-      .then(async (tokens) => {
-        const v = await TW.validate(tokens.access_token).catch(() => null);
-        const [u] = v?.login ? await TW.users([v.login]).catch(() => []) : [];
-        TwitchAccount.saveLogin(tokens, { id: v?.userId ?? u?.userId ?? null, login: v?.login ?? null, name: u?.name ?? v?.login ?? null, avatar: u?.avatar ?? null });
-        TwitchAccount.closeWindow();
-        send('twitch:login', { state: 'ok' });
-        send('twitch:account', TwitchAccount.status());
-        toast(`Bei Twitch angemeldet${u?.name ? ` als ${u.name}` : ''}`);
-        syncTwitchFollows({ report: true });
-        // Gerade gescheitert (z. B. nur für Abonnenten)? Gleich nochmal – diesmal mit Konto
-        if (current?.error && isTwitchVideo(current.video.id)) loadVideo({ video: current.video, startMs: playback.positionMs || current.startMs });
-      })
-      .catch((err) => {
-        console.warn('[twitch] Anmeldung:', err?.reason ?? err?.message ?? err);
-        send('twitch:login', { state: err?.reason ?? 'error', message: err?.message ?? String(err) });
-      })
-      .finally(() => {
-        if (twitchLogin === flow) twitchLogin = null;
-      });
+  let flow = twitchLogin;
+  if (!flow) {
+    twitchLoginStarting ??= beginTwitchLogin().finally(() => {
+      twitchLoginStarting = null;
+    });
+    flow = await twitchLoginStarting;
   }
-  if (inWindow) TwitchAccount.openWindow(twitchLogin.activateUrl, win);
-  return { userCode: twitchLogin.userCode, verificationUrl: twitchLogin.verificationUrl, expiresAt: twitchLogin.expiresAt };
+  if (inWindow) TwitchAccount.openWindow(flow.activateUrl, win);
+  return { userCode: flow.userCode, verificationUrl: flow.verificationUrl, expiresAt: flow.expiresAt };
+}
+
+async function beginTwitchLogin() {
+  const flow = await TW.startDeviceLogin();
+  twitchLogin = flow;
+  flow.done
+    .then(async (tokens) => {
+      const v = await TW.validate(tokens.access_token).catch(() => null);
+      const [u] = v?.login ? await TW.users([v.login]).catch(() => []) : [];
+      TwitchAccount.saveLogin(tokens, { id: v?.userId ?? u?.userId ?? null, login: v?.login ?? null, name: u?.name ?? v?.login ?? null, avatar: u?.avatar ?? null });
+      TwitchAccount.closeWindow();
+      send('twitch:login', { state: 'ok' });
+      send('twitch:account', TwitchAccount.status());
+      toast(`Bei Twitch angemeldet${u?.name ? ` als ${u.name}` : ''}`);
+      syncTwitchFollows({ report: true });
+      // Gerade gescheitert (z. B. nur für Abonnenten)? Gleich nochmal – diesmal mit Konto
+      if (current?.error && isTwitchVideo(current.video.id)) loadVideo({ video: current.video, startMs: playback.positionMs || current.startMs });
+    })
+    .catch((err) => {
+      console.warn('[twitch] Anmeldung:', err?.reason ?? err?.message ?? err);
+      send('twitch:login', { state: err?.reason ?? 'error', message: err?.message ?? String(err) });
+    })
+    .finally(() => {
+      if (twitchLogin === flow) twitchLogin = null;
+    });
+  return flow;
 }
 
 async function twitchLogout() {
@@ -768,9 +810,17 @@ function signedIn() {
 
 // Anmeldung per Code (wie YouTube auf dem Fernseher): Code am PC, bestätigt wird auf dem Handy
 let deviceLogin = null; // { userCode, verificationUrl, expiresAt, done, cancel }
+let deviceLoginStarting = null; // zwei schnelle Klicks teilen sich einen Code
 
 async function startDeviceLogin() {
   if (deviceLogin) return deviceInfo(deviceLogin);
+  deviceLoginStarting ??= beginDeviceLogin().finally(() => {
+    deviceLoginStarting = null;
+  });
+  return deviceInfo(await deviceLoginStarting);
+}
+
+async function beginDeviceLogin() {
   const flow = await YT.startDeviceLogin();
   deviceLogin = flow;
   flow.done
@@ -786,7 +836,7 @@ async function startDeviceLogin() {
     .finally(() => {
       if (deviceLogin === flow) deviceLogin = null;
     });
-  return deviceInfo(flow);
+  return flow;
 }
 
 function deviceInfo(flow) {
@@ -951,6 +1001,11 @@ function setPowerBlock(on) {
   }
 }
 
+/** Einreihen. Ist die Warteschlange zu Ende gelaufen, startet das Video gleich. Ergebnis wie [Session.add]. */
+function addToQueue(video, next) {
+  return session.add(video, { next, idle: playback.status === 'ended' });
+}
+
 // ------------------------------------------------------------------ Handy-Befehle
 
 function onRemoteCommand(cmd, peer) {
@@ -960,11 +1015,13 @@ function onRemoteCommand(cmd, peer) {
       showForCast();
       toast(`${peer.name}: ${cmd.video.title || 'Video'}`);
       break;
-    case 'add':
-      session.add(cmd.video, { next: cmd.next });
-      if (session.items.length > 1) toast(cmd.next ? `Als Nächstes: ${cmd.video.title}` : `Zur Warteschlange hinzugefügt: ${cmd.video.title}`);
-      else showForCast();
+    case 'add': {
+      const how = addToQueue(cmd.video, cmd.next);
+      if (how === 'started') showForCast();
+      else if (how === 'full') server?.sendTo(peer.id, { type: 'notice', message: 'Die Warteschlange am PC ist voll' });
+      else toast(cmd.next ? `Als Nächstes: ${cmd.video.title}` : `Zur Warteschlange hinzugefügt: ${cmd.video.title}`);
       break;
+    }
     case 'jump':
       session.jump(cmd.index);
       break;
@@ -1130,8 +1187,7 @@ function setupIpc() {
   ipcMain.handle('settings:set', (_e, patch) => {
     const before = store.settings;
     const s = store.updateSettings(patch);
-    if (!['youtube', 'twitch'].includes(s.platform)) s.platform = 'youtube';
-    if (!['de', 'en', ''].includes(s.twitchLanguage)) s.twitchLanguage = 'de';
+
     if (s.deviceName !== before.deviceName) {
       server?.setName(s.deviceName);
       updateTray();
@@ -1179,8 +1235,9 @@ function setupIpc() {
   ipcMain.on('session:add', (_e, video, next) => {
     const v = safeVideo(video);
     if (!v) return;
-    session.add(v, { next: next === true });
-    toast(next ? 'Wird als Nächstes abgespielt' : 'Zur Warteschlange hinzugefügt');
+    const how = addToQueue(v, next === true);
+    if (how === 'full') toast('Die Warteschlange ist voll');
+    else if (how === 'queued') toast(next ? 'Wird als Nächstes abgespielt' : 'Zur Warteschlange hinzugefügt');
   });
   ipcMain.on('session:jump', (_e, i) => Number.isInteger(i) && session.jump(i));
   ipcMain.on('session:remove', (_e, i) => Number.isInteger(i) && session.remove(i));
@@ -1245,6 +1302,7 @@ function setupIpc() {
       }
       current.error = 'Twitch hat den Stream abgebrochen.';
       playback = { ...playback, status: 'error' };
+      setPowerBlock(false);
       send('player:error', { token, message: current.error, details: notes });
       broadcastState();
       return;
@@ -1267,6 +1325,7 @@ function setupIpc() {
     }
     current.error = message || 'Wiedergabefehler';
     playback = { ...playback, status: 'error' };
+    setPowerBlock(false);
     send('player:error', { token, message: current.error, details: notes });
     broadcastState();
   });

@@ -82,19 +82,20 @@ export function commandSuggestions(prefix, me) {
 }
 
 /** Sekunden aus "10m", "1h", "2d", "1w", "30s" oder "600" (sonst null). */
-export function parseDuration(s) {
+export function parseDuration(s, unit = 's') {
   const m = /^(\d+)([smhdw]?)$/i.exec(String(s ?? '').trim());
   if (!m) return null;
   const n = Number(m[1]);
-  const f = { '': 1, s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[2].toLowerCase()];
+  const f = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[(m[2] || unit).toLowerCase()];
   return Math.min(n * f, 2 ** 31 - 1);
 }
 
 export function humanDuration(secs) {
-  if (secs < 60) return `${secs} Sekunden`;
-  if (secs < 3600) return `${Math.floor(secs / 60)} Minuten`;
-  if (secs < 86400) return `${Math.floor(secs / 3600)} Stunden`;
-  return `${Math.floor(secs / 86400)} Tage`;
+  const say = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  if (secs < 60) return say(secs, 'Sekunde', 'Sekunden');
+  if (secs < 3600) return say(Math.floor(secs / 60), 'Minute', 'Minuten');
+  if (secs < 86400) return say(Math.floor(secs / 3600), 'Stunde', 'Stunden');
+  return say(Math.floor(secs / 86400), 'Tag', 'Tage');
 }
 
 /** Twitchs feste Namensfarben (Eingabe ohne Unterstrich, z. B. "hotpink") → Wert für die API. */

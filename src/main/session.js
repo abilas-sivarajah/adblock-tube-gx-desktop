@@ -56,16 +56,23 @@ export class Session extends EventEmitter {
     this.#load(startMs, 'play');
   }
 
-  /** Hinten anhängen oder als Nächstes einreihen. Läuft nichts, startet das Video. */
-  add(video, { next = false } = {}) {
+  /**
+   * Hinten anhängen oder als Nächstes einreihen. Läuft nichts, startet das Video – auch wenn das letzte Video
+   * der Warteschlange schon zu Ende ist ([idle]). Ergebnis: 'started', 'queued' oder 'full' (nichts passiert).
+   */
+  add(video, { next = false, idle = false } = {}) {
     if (!this.current) {
       this.play(video);
-      return;
+      return 'started';
     }
-    if (this.items.length >= MAX_QUEUE) return;
+    if (this.items.length >= MAX_QUEUE) return 'full';
+    const start = idle && !this.hasNext;
     if (next) this.items.splice(this.index + 1, 0, video);
     else this.items.push(video);
+    if (start) this.index++;
     this.#changed();
+    if (start) this.#load(null, 'next');
+    return start ? 'started' : 'queued';
   }
 
   jump(index) {

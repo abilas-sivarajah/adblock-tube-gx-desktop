@@ -40,12 +40,15 @@ export function init(context) {
   });
   gx.onTwitchFollows((list) => {
     tw.follows = list;
-    tw.followed.loadedAt = 0; // neu laden – jemand kam dazu oder fiel weg
+    // neu laden – jemand kam dazu oder fiel weg (auch wenn gerade noch die alte Liste lädt)
+    tw.followed.loadedAt = 0;
+    tw.followed.loading = null;
     renderFollowButtons();
   });
   gx.onTwitchFavorites((list) => {
     tw.favorites = list;
     tw.favLive.loadedAt = 0;
+    tw.favLive.loading = null;
     renderFavoriteButtons();
   });
   gx.onTwitchLogin(onLoginResult);
@@ -196,16 +199,32 @@ async function homeData({ force = false } = {}) {
   if (fresh && !force) return h.data;
   if (h.loading && h.loadingLang === lang) return h.loading;
   h.loadingLang = lang;
-  h.loading = gx
+  const loading = gx
     .twitchHome(lang)
     .then((data) => {
       if (language() === lang) Object.assign(h, { data, loadedAt: Date.now(), language: lang });
       return data;
     })
     .finally(() => {
-      h.loading = null;
+      if (h.loading === loading) h.loading = null;
     });
-  return h.loading;
+  h.loading = loading;
+  return loading;
+}
+
+/** Liste mit Live-Status laden – gleichzeitige Anfragen teilen sich eine; eine überholte (loading ersetzt) gilt nicht mehr. */
+function loadLive(f, fetchList) {
+  if (f.loading) return f.loading;
+  const loading = fetchList()
+    .then((list) => {
+      if (f.loading === loading) Object.assign(f, { list, loadedAt: Date.now() });
+      return list;
+    })
+    .finally(() => {
+      if (f.loading === loading) f.loading = null;
+    });
+  f.loading = loading;
+  return loading;
 }
 
 /** Gefolgte Kanäle mit Live-Status (live zuerst, nach Zuschauern). */
@@ -213,17 +232,7 @@ async function followedData({ force = false } = {}) {
   const f = tw.followed;
   if (!tw.follows.length) return [];
   if (!force && Date.now() - f.loadedAt < 60 * 1000) return f.list;
-  f.loading ??= gx
-    .twitchFollowed()
-    .then((list) => {
-      f.list = list;
-      f.loadedAt = Date.now();
-      return list;
-    })
-    .finally(() => {
-      f.loading = null;
-    });
-  return f.loading;
+  return loadLive(f, () => gx.twitchFollowed());
 }
 
 /** Favoriten mit Live-Status (live zuerst). */
@@ -231,17 +240,7 @@ async function favoritesData({ force = false } = {}) {
   const f = tw.favLive;
   if (!tw.favorites.length) return [];
   if (!force && Date.now() - f.loadedAt < 60 * 1000) return f.list;
-  f.loading ??= gx
-    .twitchFavoritesLive()
-    .then((list) => {
-      f.list = list;
-      f.loadedAt = Date.now();
-      return list;
-    })
-    .finally(() => {
-      f.loading = null;
-    });
-  return f.loading;
+  return loadLive(f, () => gx.twitchFavoritesLive());
 }
 
 // ------------------------------------------------------------------ Karten
@@ -938,6 +937,7 @@ async function renderFavoritesTab(seq) {
 // ------------------------------------------------------------------ Durchsuchen
 
 let browseSeq = 0;
+const BROWSE_TTL_MS = 5 * 60 * 1000; // Zuschauerzahlen und wer live ist, veralten schnell
 
 export async function renderBrowse() {
   const b = tw.browse;
@@ -954,12 +954,17 @@ export async function renderBrowse() {
   b.shown = 0;
   showLoading($('twBrowseStatus'), b.tab === 'live' ? 'tw' : 'game', b.tab === 'live' ? 12 : 16);
   try {
+    const now = Date.now();
     if (b.tab === 'categories') {
-      b.games ??= (await gx.twitchGames()).items;
-    } else if (!b.streams || b.language !== language()) {
+      if (!b.games || now - b.gamesAt > BROWSE_TTL_MS) {
+        const { items } = await gx.twitchGames();
+        Object.assign(b, { games: items, gamesAt: Date.now() });
+      }
+    } else if (!b.streams || b.language !== language() || now - b.streamsAt > BROWSE_TTL_MS) {
       const lang = language();
-      b.streams = (await gx.twitchStreams(lang)).items;
-      b.language = lang;
+      const { items } = await gx.twitchStreams(lang);
+      if (seq !== browseSeq) return; // inzwischen andere Sprache oder anderer Reiter
+      Object.assign(b, { streams: items, language: lang, streamsAt: Date.now() });
     }
     if (seq !== browseSeq) return;
     $('twBrowseStatus').textContent = '';
@@ -977,7 +982,11 @@ function moreBrowse(n = STEP) {
   const next = list.slice(b.shown, b.shown + n);
   b.shown += next.length;
   $('twBrowseGrid').append(...next.map((x) => (b.tab === 'categories' ? gameCard(x) : streamCard(x))));
+  if (!scrolls('view-twbrowse')) moreBrowse();
 }
+
+/** Lässt sich die Seite scrollen? Sonst (großer Bildschirm) kämen weitere Karten nie nach. */
+const scrolls = (id) => $(id).scrollHeight > $(id).clientHeight + 40;
 
 // ------------------------------------------------------------------ Suche
 
@@ -1207,6 +1216,7 @@ function moreCategory(n = STEP) {
   const next = c.items.slice(c.shown, c.shown + n);
   c.shown += next.length;
   $('twCategoryGrid').append(...next.map((v) => streamCard(v)));
+  if (!scrolls('view-twcategory')) moreCategory();
 }
 
 function renderCategoryHead() {
@@ -1280,20 +1290,24 @@ export async function openChannel(login, name = '', tab = 'home') {
 async function loadMoreChannel() {
   const c = tw.channel;
   const v = c?.videos;
-  if (!c || c.loading || c.tab !== 'videos' || !v.next || v.loading) return;
+  if (!c || c.loading || c.tab !== 'videos' || !ctx.mayLoadMore(v)) return;
   v.loading = true;
   const seq = channelSeq;
+  let failed = false;
   try {
     const res = await gx.twitchChannelMore(c.login, v.next, v.type);
     if (seq !== channelSeq || c.videos !== v) return;
     v.items = [...v.items, ...res.items];
-    $('twChannelGrid').append(...res.items.map((x) => streamCard(x, { showChannel: false })));
+    if (c.tab === 'videos') $('twChannelGrid').append(...res.items.map((x) => streamCard(x, { showChannel: false })));
     v.next = res.next;
   } catch {
-    v.next = null;
+    failed = true;
   } finally {
     v.loading = false;
   }
+  if (seq !== channelSeq || c.videos !== v || c.tab !== 'videos') return;
+  if (failed) ctx.retryMore(v, 'view-twchannel', loadMoreChannel);
+  else ctx.fillMore(v, 'view-twchannel', loadMoreChannel);
 }
 
 /** Andere Art von Videos zeigen (Alle, Vergangene Übertragungen, Highlights, Hochgeladen). */
@@ -1548,7 +1562,7 @@ function renderChannelHead() {
 // ------------------------------------------------------------------ Anmeldung
 
 let windowOpen = false;
-const dialog = { open: false, phase: null, info: null, message: null };
+const dialog = { open: false, phase: null, info: null, message: null, seq: 0 };
 let dialogTimer = null;
 
 export function accountText(a = tw.account) {
@@ -1613,16 +1627,23 @@ export function renderAccount() {
 /** Anmelden: Code zeigen (twitch.tv/activate auf dem Handy) – oder gleich die Seite im Fenster öffnen. */
 export async function openLoginDialog({ inWindow = false } = {}) {
   ctx.closeMenu();
-  if (!dialog.open) {
-    dialog.open = true;
+  const my = ++dialog.seq;
+  dialog.open = true;
+  // Der Code steht schon da (nur das Fenster kommt dazu): stehen lassen – sonst einen (neuen) holen
+  if (dialog.phase !== 'code') {
     dialog.phase = 'loading';
     renderDialog();
   }
   try {
-    dialog.info = await gx.twitchLoginStart(inWindow);
+    const info = await gx.twitchLoginStart(inWindow);
+    if (my !== dialog.seq) return;
+    // Beim Holen des Codes schon wieder geschlossen: sonst wartete der Hauptprozess weiter auf die Bestätigung
+    if (!dialog.open) return gx.twitchLoginCancel();
+    dialog.info = info;
     windowOpen = windowOpen || inWindow;
-    if (dialog.open) dialog.phase = 'code';
+    dialog.phase = 'code';
   } catch (err) {
+    if (my !== dialog.seq || !dialog.open) return;
     dialog.phase = 'error';
     dialog.message = ctx.cleanError(err);
   }

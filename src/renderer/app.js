@@ -4,7 +4,7 @@ import { Player } from './player.js';
 import { hydrateIcons, icon, setIcon } from './icons.js';
 import { count, duration, durationMs, el, qualityLabel, relativeTime, speedLabel, variantLabel } from './format.js';
 import * as Twitch from './twitch-ui.js';
-import { TwitchChat, fragments as fragmentsOf, thirdPartyEmotes } from './twitch-chat.js';
+import { TwitchChat, fragments as fragmentsOf, replayStep, thirdPartyEmotes } from './twitch-chat.js';
 import { COMMANDS, allowed, commandSuggestions, findCommand, parseCommand } from './chat-commands.js';
 import { AdCover } from './ad-cover.js';
 import { stopPreview } from './live-preview.js';
@@ -114,7 +114,7 @@ async function boot() {
   state.info = info;
   state.clients = info.clients;
   state.queue = session;
-  await Twitch.init({ state, toast, showView, setWatch, openMenu, closeMenu, cleanError, onTwitchAccount: () => onTwitchAccount() });
+  await Twitch.init({ state, toast, showView, setWatch, openMenu, closeMenu, cleanError, mayLoadMore, retryMore, fillMore, onTwitchAccount: () => onTwitchAccount() });
   await player.init({ volume: settings.volume, speed: settings.speed });
   $('volumeSlider').value = String(settings.volume);
   state.fullscreen = await gx.isFullscreen();
@@ -152,14 +152,31 @@ async function boot() {
   });
   $('btnUpdate').addEventListener('click', () => gx.installUpdate());
   renderFullscreenButton();
-  $('autoplayToggle').checked = session.autoplay;
-
-  // Läuft schon etwas (z. B. Fenster neu geladen)?
-  if (session.current) {
-    onLoading({ token: session.current.token, video: session.current.video });
-    if (session.current.stream) onSource({ token: session.current.token, video: session.current.video, stream: session.current.stream, startMs: session.current.startMs, maxQuality: settings.maxQuality });
-    if (session.current.segments) onSegments({ token: session.current.token, segments: session.current.segments });
+  // Läuft schon etwas (Fenster neu geladen, oder das Handy hat beim Starten ein Video geschickt)? Frisch nachfragen:
+  // Was seit dem ersten Abruf oben kam, hat bis bindEvents() niemand gehört
+  const now = await gx.session();
+  state.queue = now;
+  $('autoplayToggle').checked = now.autoplay;
+  if (now.current && now.current.token !== state.token) {
+    onLoading({ token: now.current.token, video: now.current.video });
+    if (now.current.stream) onSource({ token: now.current.token, video: now.current.video, stream: now.current.stream, startMs: now.current.startMs, maxQuality: settings.maxQuality });
+    if (now.current.segments) onSegments({ token: now.current.token, segments: now.current.segments });
   }
+}
+
+let onlineAt = 0; // seit wann das Netz wieder da ist
+let errorWithoutNet = null; // { token, at }: dieses Video ließ sich nur mangels Netz nicht laden
+
+function retryAfterNet(ms) {
+  const failed = errorWithoutNet;
+  if (!failed) return;
+  setTimeout(() => {
+    if (errorWithoutNet !== failed || failed.token !== state.token || $('errorBox').hidden) return;
+    errorWithoutNet = null;
+    // Lange her und das Fenster ist zu: nicht plötzlich losspielen
+    if (document.hidden && Date.now() - failed.at > 10 * 60_000) return;
+    gx.retry();
+  }, ms);
 }
 
 function bindEvents() {
@@ -173,6 +190,17 @@ function bindEvents() {
     state.errorSignInWindow = Boolean(signInWindow);
     state.errorTwitch = { signIn: Boolean(twitchSignIn), channel: offline && channelLogin ? channelLogin : null };
     renderStatus('error');
+    // Ohne Netz geöffnet: sobald es (wieder) da ist, von selbst nochmal – nicht bei einer echten Absage
+    errorWithoutNet = !offline && !signIn && !twitchSignIn && (!navigator.onLine || Date.now() - onlineAt < 15_000) ? { token, at: Date.now() } : null;
+    if (navigator.onLine) retryAfterNet(3000);
+  });
+  window.addEventListener('offline', () => {
+    if (state.token) toast('Keine Internetverbindung – es geht von selbst weiter, sobald sie wieder da ist');
+  });
+  window.addEventListener('online', () => {
+    onlineAt = Date.now();
+    player.online();
+    retryAfterNet(1500);
   });
   gx.onVideo(({ token, video: v }) => {
     if (token !== state.token) return;
@@ -269,6 +297,8 @@ function onLoading({ token, video: v }) {
   state.comments = null;
   state.votes = null;
   state.captionTracks = [];
+  // Die Endlosschleife gilt nur für das Video, bei dem sie eingeschaltet wurde (sonst endet auch der nächste Film nie)
+  if (changed) video.loop = false;
   player.prepare(token);
   // Twitch: Seite wie twitch.tv (Chat rechts, Seitenleiste bleibt) – YouTube: zwei Spalten
   document.body.classList.toggle('tw-watching', isTwitch(v));
@@ -394,6 +424,7 @@ function bindTopbar() {
       }
       // Inzwischen gesucht oder weitergetippt? Dann nicht mehr anzeigen.
       if (seq !== suggestSeq || input.value !== q || document.activeElement !== input) return;
+      active = -1;
       showSuggestions(entries);
     }, 150);
   });
@@ -401,13 +432,18 @@ function bindTopbar() {
     const lib = await gx.library();
     // YouTube und Twitch haben getrennte Suchverläufe
     recent = (state.platform === 'twitch' ? lib.twitchSearchHistory : lib.searchHistory) ?? [];
-    if (!input.value.trim() && document.activeElement === input) showSuggestions(textEntries(recent.slice(0, 10), true));
+    if (!input.value.trim() && document.activeElement === input) {
+      active = -1;
+      showSuggestions(textEntries(recent.slice(0, 10), true));
+    }
   });
   input.addEventListener('keydown', (e) => {
     const items = [...$('suggestions').querySelectorAll('li')];
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       if (!items.length || $('suggestions').hidden) return;
       e.preventDefault();
+      // Noch nichts gewählt: „hoch“ beginnt beim letzten Eintrag
+      if (active < 0 && e.key === 'ArrowUp') active = 0;
       active = (active + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
       items.forEach((li, i) => li.classList.toggle('active', i === active));
       input.value = items[active].dataset.q;
@@ -430,18 +466,42 @@ function bindTopbar() {
     if (run) run();
     else runSearch(q);
   });
-  $('view-search').addEventListener('scroll', (e) => {
-    const v = e.currentTarget;
-    if (v.scrollTop + v.clientHeight > v.scrollHeight - 800) loadMoreSearch();
-  });
-  $('view-channel').addEventListener('scroll', (e) => {
-    const v = e.currentTarget;
-    if (v.scrollTop + v.clientHeight > v.scrollHeight - 800) loadMoreChannel();
-  });
-  $('view-playlist').addEventListener('scroll', (e) => {
-    const v = e.currentTarget;
-    if (v.scrollTop + v.clientHeight > v.scrollHeight - 800) loadMorePlaylist();
-  });
+  $('view-search').addEventListener('scroll', (e) => nearEnd(e.currentTarget) && loadMoreSearch());
+  $('view-channel').addEventListener('scroll', (e) => nearEnd(e.currentTarget) && loadMoreChannel());
+  $('view-playlist').addEventListener('scroll', (e) => nearEnd(e.currentTarget) && loadMorePlaylist());
+}
+
+// ------------------------------------------------------------------ Weiterblättern (Suche, Kanal, Playlist, Twitch)
+// Eine Liste: { next: Marke der nächsten Seite, loading, fails, retryAt, filled }
+
+const nearEnd = (v) => v.scrollTop + v.clientHeight > v.scrollHeight - 800;
+
+/** Gibt es eine nächste Seite, und darf sie jetzt geladen werden? */
+const mayLoadMore = (list) => Boolean(list?.next) && !list.loading && !(list.retryAt > Date.now());
+
+/**
+ * Nachladen ist gescheitert (Netz weg): Die nächste Seite bleibt gemerkt. Weiter geht es erst nach einer kurzen,
+ * wachsenden Pause – sonst käme beim Scrollen ohne Netz eine Anfrage nach der anderen.
+ */
+function retryMore(list, viewId, load) {
+  list.fails = (list.fails ?? 0) + 1;
+  const wait = Math.min(30_000, 3000 * 2 ** (list.fails - 1));
+  list.retryAt = Date.now() + wait;
+  setTimeout(() => {
+    if ($(viewId).classList.contains('active') && nearEnd($(viewId))) load();
+  }, wait + 50);
+}
+
+/**
+ * Passt alles ins Fenster (großer Bildschirm, wenige Treffer), gibt es nichts zu scrollen und die nächste Seite käme nie:
+ * dann gleich nachladen – höchstens dreimal je Liste.
+ */
+function fillMore(list, viewId, load) {
+  list.fails = 0;
+  const v = $(viewId);
+  if (!v.classList.contains('active') || !mayLoadMore(list) || v.scrollHeight > v.clientHeight + 40) return;
+  list.filled = (list.filled ?? 0) + 1;
+  if (list.filled <= 3) load();
 }
 
 /** Einfache Vorschläge (Text, Suchverlauf) für showSuggestions(). */
@@ -535,7 +595,8 @@ function setSearchFilter(key, value) {
 async function runSearch(q) {
   if (state.platform === 'twitch') return Twitch.search(q);
   showView('search');
-  state.search = { query: q, next: null, loading: true };
+  // Jede Suche hat ihr eigenes Objekt: Antworten einer älteren (auch mit demselben Text) erkennt man daran
+  const s = (state.search = { query: q, next: null, loading: true });
   renderSearchFilters();
   const grid = $('searchGrid');
   grid.replaceChildren();
@@ -544,33 +605,36 @@ async function runSearch(q) {
   $('view-search').scrollTop = 0;
   try {
     const res = await gx.search(q, filters);
-    if (state.searchFilters !== filters) return;
-    if (state.search.query !== q) return;
+    if (state.search !== s) return;
     appendResults(res.items);
-    state.search.next = res.next;
+    s.next = res.next;
     $('searchStatus').textContent = res.items.length ? '' : 'Keine Ergebnisse';
   } catch (err) {
-    $('searchStatus').textContent = 'Suche fehlgeschlagen: ' + cleanError(err);
+    if (state.search === s) $('searchStatus').textContent = 'Suche fehlgeschlagen: ' + cleanError(err);
   } finally {
-    state.search.loading = false;
+    s.loading = false;
   }
+  if (state.search === s) fillMore(s, 'view-search', loadMoreSearch);
 }
 
 async function loadMoreSearch() {
   const s = state.search;
-  if (s.loading || !s.next) return;
+  if (!mayLoadMore(s)) return;
   s.loading = true;
-  const q = s.query;
+  let failed = false;
   try {
     const res = await gx.searchMore(s.next);
-    if (state.search.query !== q) return;
+    if (state.search !== s) return;
     appendResults(res.items);
     s.next = res.next;
   } catch {
-    s.next = null;
+    failed = true;
   } finally {
     s.loading = false;
   }
+  if (state.search !== s) return;
+  if (failed) retryMore(s, 'view-search', loadMoreSearch);
+  else fillMore(s, 'view-search', loadMoreSearch);
 }
 
 function appendResults(items) {
@@ -661,8 +725,10 @@ function showView(name, { record = true } = {}) {
   if (name === 'history') renderHistoryPage();
   if (name === 'playlists') renderPlaylistsPage();
   if (name === 'later') renderLaterPage();
-  // Andere Seite: das Video läuft unten rechts im Miniplayer weiter (wie auf youtube.com)
+  // Andere Seite: das Video läuft unten rechts im Miniplayer weiter (wie auf youtube.com) –
+  // zurück auf der Videoseite (z. B. mit „Zurück“ vom Kanal) kommt es wieder groß
   if (name !== 'watch' && state.watch === 'full') applyWatch('mini');
+  else if (name === 'watch' && state.watch !== 'full') applyWatch('full');
   closeGuideOverlay();
   renderGuide();
 }
@@ -765,8 +831,7 @@ async function loadChannel(tab, sort, withHead = false) {
   const seq = ++channelSeq;
   c.tab = tab;
   c.sort = sort;
-  c.next = null;
-  c.loading = true;
+  Object.assign(c, { next: null, loading: true, fails: 0, retryAt: 0, filled: 0 });
   renderChannelTabs();
   $('channelGrid').replaceChildren();
   showLoading($('channelStatus'), tab === 'shorts' ? 'short' : 'card', 12);
@@ -787,6 +852,7 @@ async function loadChannel(tab, sort, withHead = false) {
   } finally {
     if (seq === channelSeq) c.loading = false;
   }
+  if (seq === channelSeq) fillMore(c, 'view-channel', loadMoreChannel);
 }
 
 function appendChannelItems(items) {
@@ -828,19 +894,23 @@ function renderChannelTabs() {
 
 async function loadMoreChannel() {
   const c = state.channel;
-  if (!c || c.loading || !c.next) return;
+  if (!mayLoadMore(c)) return;
   c.loading = true;
   const seq = channelSeq;
+  let failed = false;
   try {
     const res = await gx.channelMore(c.next);
     if (seq !== channelSeq) return;
     appendChannelItems(res.items);
     c.next = res.next;
   } catch {
-    c.next = null;
-  } finally {
-    c.loading = false;
+    failed = true;
   }
+  // Inzwischen anderer Reiter oder Kanal: dessen Ladezustand nicht anfassen
+  if (seq !== channelSeq) return;
+  c.loading = false;
+  if (failed) retryMore(c, 'view-channel', loadMoreChannel);
+  else fillMore(c, 'view-channel', loadMoreChannel);
 }
 
 function renderChannelHead() {
@@ -1163,9 +1233,12 @@ function bindHoverPreview(thumb, img, v) {
   };
   thumb.addEventListener('mouseenter', () => {
     wait = setTimeout(() => {
+      if (!thumb.isConnected) return;
       original = img.src;
       let frame = 0;
       const next = () => {
+        // Karte inzwischen weg (Liste neu gezeichnet): dann kommt kein „mouseleave“ mehr
+        if (!thumb.isConnected) return stop();
         frame = (frame % 3) + 1;
         const pre = new Image();
         pre.onload = () => {
@@ -1260,13 +1333,15 @@ async function openPlaylist(id, title = '') {
   } finally {
     if (seq === playlistSeq) state.playlist.loading = false;
   }
+  if (seq === playlistSeq) fillMore(state.playlist, 'view-playlist', loadMorePlaylist);
 }
 
 async function loadMorePlaylist() {
   const pl = state.playlist;
-  if (!pl || pl.loading || !pl.next) return;
+  if (!mayLoadMore(pl)) return;
   pl.loading = true;
   const seq = playlistSeq;
+  let failed = false;
   try {
     const res = await gx.playlistMore(pl.next);
     if (seq !== playlistSeq) return;
@@ -1276,10 +1351,13 @@ async function loadMorePlaylist() {
     pl.next = res.next;
     $('playlistGrid').append(...fresh.map((v) => videoCard(v, { queue: () => state.playlist?.items ?? null })));
   } catch {
-    pl.next = null;
+    failed = true;
   } finally {
     pl.loading = false;
   }
+  if (seq !== playlistSeq) return;
+  if (failed) retryMore(pl, 'view-playlist', loadMorePlaylist);
+  else fillMore(pl, 'view-playlist', loadMorePlaylist);
 }
 
 /** Ganze Playlist abspielen (der Reihe nach oder gemischt). */
@@ -1623,7 +1701,7 @@ function bindSeek() {
     if (!dragging) tip.hidden = true;
   });
   seek.addEventListener('mousedown', (e) => {
-    if (!timeline()) return;
+    if (e.button !== 0 || dragging || !timeline()) return;
     e.preventDefault();
     dragging = true;
     seek.classList.add('dragging');
@@ -2087,7 +2165,7 @@ function renderCaptionsButton() {
 async function selectCaption(track, { quiet = false } = {}) {
   const token = state.token;
   try {
-    await player.setCaption(track);
+    if (!(await player.setCaption(track))) return; // inzwischen etwas anderes gewählt
     if (token === state.token && !quiet) toast(track ? `Untertitel: ${track.label}` : 'Untertitel aus');
   } catch (err) {
     if (token === state.token && !quiet) toast('Untertitel konnten nicht geladen werden: ' + cleanError(err));
@@ -2405,9 +2483,11 @@ async function loadComments(sort = 'TOP_COMMENTS') {
   }
 }
 
-async function loadMoreComments() {
+/** Weitere Kommentare: beim Scrollen von selbst – oder über den Knopf ([asked]). */
+async function loadMoreComments({ asked = false } = {}) {
   const c = state.comments;
   if (!c || c.loading || !c.next || state.view !== 'watch') return;
+  if (!asked && c.retryAt > Date.now()) return;
   c.loading = true;
   renderComments();
   try {
@@ -2415,8 +2495,10 @@ async function loadMoreComments() {
     if (state.comments !== c) return;
     c.items = [...c.items, ...res.items];
     c.next = res.next;
-  } catch {
-    if (state.comments === c) c.next = null;
+  } catch (err) {
+    // Netz kurz weg: Knopf stehen lassen, beim Scrollen erst nach einer Pause wieder
+    c.retryAt = Date.now() + 5000;
+    if (asked && state.comments === c) toast('Kommentare konnten nicht geladen werden: ' + cleanError(err));
   } finally {
     if (state.comments === c) {
       c.loading = false;
@@ -2450,7 +2532,7 @@ function renderComments() {
   if (c.loading) box.append(...skeletons('comment', c.items.length ? 2 : 5));
   else if (c.next) {
     const more = el('button', 'pill small ghost comments-more', 'Weitere Kommentare');
-    more.addEventListener('click', () => loadMoreComments());
+    more.addEventListener('click', () => loadMoreComments({ asked: true }));
     box.append(more);
   } else if (!c.items.length) box.append(el('p', 'info-note', 'Noch keine Kommentare.'));
 }
@@ -2503,6 +2585,8 @@ function commentItem(cm, reply = false) {
       } finally {
         r.loading = false;
       }
+      // Liste inzwischen neu gezeichnet (weitere Kommentare geladen): dort fehlen die Antworten noch
+      if (!box.isConnected) renderComments();
     });
     body.append(box, btn);
   }
@@ -3052,7 +3136,7 @@ function fillAccountRow(row) {
 }
 
 // Anmeldung per Code: Der PC zeigt den Code, bestätigt wird auf dem Handy unter google.com/device
-const signInDialog = { open: false, phase: null, info: null, message: null };
+const signInDialog = { open: false, phase: null, info: null, message: null, seq: 0 };
 let signInTimer = null;
 
 async function openSignInDialog() {
@@ -3063,15 +3147,22 @@ async function openSignInDialog() {
 }
 
 async function requestSignInCode() {
-  signInDialog.phase = 'loading';
-  signInDialog.message = null;
+  const d = signInDialog;
+  const my = ++d.seq;
+  d.phase = 'loading';
+  d.message = null;
   renderSignInDialog();
   try {
-    signInDialog.info = await gx.deviceLoginStart();
-    if (signInDialog.open) signInDialog.phase = 'code';
+    const info = await gx.deviceLoginStart();
+    if (my !== d.seq) return;
+    // Beim Holen des Codes schon wieder geschlossen: sonst wartete der Hauptprozess weiter auf die Bestätigung
+    if (!d.open) return gx.deviceLoginCancel();
+    d.info = info;
+    d.phase = 'code';
   } catch (err) {
-    signInDialog.phase = 'error';
-    signInDialog.message = cleanError(err);
+    if (my !== d.seq || !d.open) return;
+    d.phase = 'error';
+    d.message = cleanError(err);
   }
   renderSignInDialog();
 }
@@ -3388,7 +3479,7 @@ function bindChat() {
       chatRoom = r;
       renderChatRoom();
       // Eigene Twitch-Emotes (Abos …) für die Auswahl und die eigene Nachricht
-      if (roomChanged && chat.auth) gx.twitchEmotes(r.roomId).then((map) => chat.setTwitchEmotes(map)).catch(() => {});
+      if (roomChanged && chat.auth) gx.twitchEmotes(r.roomId).then((map) => chatRoom.roomId === r.roomId && chat.setTwitchEmotes(map)).catch(() => {});
     },
     onMe: (me) => {
       chatMe = me;
@@ -3483,6 +3574,13 @@ async function startChat(login) {
   }
   const auth = await gx.twitchChatAuth().catch(() => null);
   if (chatLogin !== login) return;
+  if (!fresh && chat.auth?.login !== auth?.login) {
+    // Im selben Chat an-, ab- oder umgemeldet: Rechte und eigene Emotes gehören zum alten Konto
+    chatMe = null;
+    chatRoom = { ...chatRoom, roomId: null };
+    chat.setTwitchEmotes({});
+    renderChatRoom();
+  }
   chat.join(login, auth);
   if (state.settings?.twitchChatHistory !== false) chat.loadHistory();
   renderChatState();
@@ -3713,10 +3811,12 @@ function setChatReply(m) {
   if (m) $('chatInput').focus();
 }
 
+let chatCommandRuns = false;
+
 async function submitChat() {
   const input = $('chatInput');
   const text = input.value.trim();
-  if (!text) return;
+  if (!text || chatCommandRuns) return;
   hideChatSuggestions();
   const cmd = parseCommand(text);
   if (cmd && cmd.name !== 'me') {
@@ -3733,11 +3833,19 @@ async function submitChat() {
       input.value = '';
       return openChatCard(cmd.words[0].replace(/^@/, '').toLowerCase(), null);
     }
-    const r = await gx.twitchChatCommand(def.name, cmd.args, { roomId: chatRoom.roomId, broadcaster: Boolean(chatMe?.broadcaster), mod: Boolean(chatMe?.mod) });
+    // Gleich leeren: ein zweites Enter soll ihn nicht noch einmal ausführen, und was währenddessen getippt wird, bleibt
+    chatCommandRuns = true;
+    input.value = '';
+    const r = await gx
+      .twitchChatCommand(def.name, cmd.args, { roomId: chatRoom.roomId, broadcaster: Boolean(chatMe?.broadcaster), mod: Boolean(chatMe?.mod) })
+      .catch((err) => ({ ok: false, error: cleanError(err) }));
+    chatCommandRuns = false;
     if (r?.ok) {
-      input.value = '';
       if (r.message) chatInfo(r.message);
-    } else chatInfo(r?.error ?? 'Befehl fehlgeschlagen');
+    } else {
+      if (!input.value) input.value = text;
+      chatInfo(r?.error ?? 'Befehl fehlgeschlagen');
+    }
     return;
   }
   if (chat.send(text, { replyTo: chatReplyTo })) {
@@ -4075,16 +4183,26 @@ async function replayTick(r) {
   r.busy = true;
   try {
     const pos = Math.floor((player.positionMs || 0) / 1000);
-    const lastOffset = r.buffer.length ? r.buffer[r.buffer.length - 1].offset : -1;
-    // Gesprungen (oder Anfang): ab hier neu laden
-    if (!r.buffer.length || pos < r.start - 2 || pos > lastOffset + 90) {
+    const step = replayStep(r, pos, Date.now());
+    if (step === 'load') {
+      // Gesprungen (oder Anfang): ab hier neu laden
+      const atEnd = r.loadedAt && !r.cursor && pos >= r.start - 2;
       const from = Math.max(0, pos - 30);
       const page = await gx.twitchReplay(r.vod, from, null);
       if (replay !== r) return;
-      r.buffer = page.messages;
-      r.cursor = page.next;
-      r.start = from;
-      r.shown = 0;
+      r.loadedAt = Date.now();
+      // Hinter der letzten Nachricht kam auch jetzt nichts dazu: das Gezeigte stehen lassen
+      if (!atEnd || page.messages.length) {
+        r.buffer = page.messages;
+        r.cursor = page.next;
+        r.start = from;
+        r.shown = 0;
+        $('chatList').replaceChildren();
+      }
+    } else if (step === 'rewind') {
+      // Zurückgespult, aber noch im Geladenen: ab dort neu zeigen
+      const at = r.buffer.findIndex((m) => m.offset >= pos - 30);
+      r.shown = at < 0 ? r.buffer.length : at;
       $('chatList').replaceChildren();
     }
     let rounds = 0;
@@ -4724,7 +4842,11 @@ function openGear(page = 'main') {
   };
   const items = [];
   if (!tw) items.push({ icon: 'ambient', label: 'Ambient Mode', toggle: true, on: ambientOn(), keepOpen: true, run: again(() => setAmbient(!ambientOn())) });
-  if (!player.isLive) items.push({ icon: 'loop', label: 'Endlosschleife', toggle: true, on: video.loop, keepOpen: true, run: again(() => (video.loop = !video.loop)) });
+  if (!player.isLive) items.push({ icon: 'loop', label: 'Endlosschleife', toggle: true, on: video.loop, keepOpen: true, run: again(() => {
+    video.loop = !video.loop;
+    // In der Schleife endet das Video nie – „Am Ende des Videos“ käme nicht mehr
+    if (video.loop && sleep.atEnd) sleep.off();
+  }) });
   if (state.captionTracks.length) {
     const cur = state.captionTracks.find((t) => t.key === player.caption);
     items.push({ icon: 'cc', label: `Untertitel (${state.captionTracks.length})`, value: cur ? cur.label : 'Aus', page: true, keepOpen: true, run: () => openGear('captions') });
@@ -4749,6 +4871,7 @@ function sleepItems() {
   if (!player.isLive) {
     items.push({ label: 'Am Ende des Videos', checked: sleep.atEnd, run: () => {
       sleep.startAtEnd();
+      video.loop = false;
       toast('Nach diesem Video ist Schluss');
     } });
   }
@@ -4765,8 +4888,8 @@ function sleepItems() {
 /** Das gezeigte Bild in voller Auflösung als PNG speichern (Bilder → GX Tube). */
 async function saveFrame() {
   if (!state.video || video.readyState < 2 || !video.videoWidth) return toast('Gerade ist kein Bild da');
-  // Verdeckte Werbung ist auch kein Standbild
-  if (!$('adOverlay').hidden) return toast('Während der Werbepause geht kein Standbild');
+  // Verdeckte Werbung ist auch kein Standbild (der kleine Hinweis in der Ecke stört nicht)
+  if (!$('adOverlay').hidden && !$('adOverlay').classList.contains('small')) return toast('Während der Werbepause geht kein Standbild');
   try {
     const c = document.createElement('canvas');
     c.width = video.videoWidth;

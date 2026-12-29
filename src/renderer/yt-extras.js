@@ -41,6 +41,16 @@ export function stampToMs(stamp) {
 
 const PARTS = /(https?:\/\/[^\s<>"]+)|(?<![\d:])((?:\d{1,2}:)?\d{1,2}:\d{2})(?![\d:])/g;
 
+/** Satzzeichen hinter einem Link abschneiden – eine Klammer, die im Link auch aufgeht, gehört dazu (…/Foo_(Bar)). */
+function trimLink(link) {
+  let url = link;
+  for (;;) {
+    url = url.replace(/[,.;:!?'\]]+$/, '');
+    if (!url.endsWith(')') || url.split(')').length <= url.split('(').length) return url;
+    url = url.slice(0, -1);
+  }
+}
+
 /**
  * Text (Beschreibung, Kommentar) in Teile zerlegen: normaler Text, Links und Zeitstempel.
  * Satzzeichen am Ende eines Links gehören nicht zur Adresse.
@@ -52,7 +62,7 @@ export function textParts(text) {
   for (const m of src.matchAll(PARTS)) {
     if (m.index > last) parts.push({ type: 'text', text: src.slice(last, m.index) });
     if (m[1]) {
-      const url = m[1].replace(/[),.;:!?'\]]+$/, '');
+      const url = trimLink(m[1]);
       parts.push({ type: 'link', text: url, url });
       if (url.length < m[1].length) parts.push({ type: 'text', text: m[1].slice(url.length) });
     } else {

@@ -39,7 +39,7 @@ export function configure({ fetch: f, auth, unauthorized } = {}) {
 /** Für andere Module (Chat-Befehle): Anfrage mit dem eingestellten fetch und das Konto. */
 export const request = (...args) => fetchImpl(...args);
 export const account = () => authImpl();
-export const markUnauthorized = () => onUnauthorized();
+export const markUnauthorized = (token) => onUnauthorized(token);
 
 export class TwitchError extends Error {
   constructor(message, { code = null, signIn = false } = {}) {
@@ -106,7 +106,7 @@ export async function gql(query, variables = {}, { auth = false, clientId = null
   const res = await fetchImpl(GQL_URL, { method: 'POST', headers, body: JSON.stringify({ query, variables }) });
   const json = await res.json().catch(() => null);
   if (res.status === 401 || json?.status === 401) {
-    if (account) onUnauthorized();
+    if (account) onUnauthorized(account.token);
     throw new TwitchError('Twitch-Anmeldung abgelaufen', { code: 401, signIn: true });
   }
   if (!res.ok || !json) throw new TwitchError(`Twitch antwortet nicht (HTTP ${res.status})`, { code: res.status });
@@ -116,7 +116,7 @@ export async function gql(query, variables = {}, { auth = false, clientId = null
     throw new TwitchError(`Twitch: ${msg}`, { code: json.errors?.[0]?.extensions?.code ?? null });
   }
   if (json.errors?.length && auth && json.errors.some((e) => /unauthenticated/i.test(e.message ?? ''))) {
-    onUnauthorized();
+    onUnauthorized(account?.token);
     throw new TwitchError('Twitch-Anmeldung abgelaufen', { code: 401, signIn: true });
   }
   return json.data;
@@ -948,6 +948,8 @@ export async function startDeviceLogin({ wait = (ms) => new Promise((r) => setTi
       }
       if (/expired|invalid device code/i.test(msg)) throw new DeviceLoginError('expired', 'Der Code ist abgelaufen');
       if (/denied/i.test(msg)) throw new DeviceLoginError('denied', 'Die Anmeldung wurde abgelehnt');
+      // Twitch gerade überlastet oder gestört: der Code gilt weiter
+      if (r.status >= 500 || r.status === 429 || r.status === 408) continue;
       throw new DeviceLoginError('error', msg || `HTTP ${r.status}`);
     }
     throw new DeviceLoginError('cancelled', 'Abgebrochen');
@@ -980,8 +982,8 @@ export function tokensFrom(json, clientId) {
 export async function refreshTokens(tokens) {
   if (!tokens?.refresh_token) throw new TwitchError('Twitch-Anmeldung abgelaufen', { code: 401, signIn: true });
   const r = await postForm('https://id.twitch.tv/oauth2/token', { client_id: tokens.client_id ?? TV_CLIENT, grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
-  // Nur eine Ablehnung (4xx) heißt "abgelaufen" – Server- und Netzfehler sind vorübergehend
-  if (r.status >= 400 && r.status < 500) throw new TwitchError('Twitch-Anmeldung abgelaufen', { code: 401, signIn: true });
+  // Nur eine Ablehnung heißt "abgelaufen" – Server- und Netzfehler und "zu viele Anfragen" sind vorübergehend
+  if ([400, 401, 403].includes(r.status)) throw new TwitchError('Twitch-Anmeldung abgelaufen', { code: 401, signIn: true });
   if (!r.ok) throw new TwitchError(`Twitch ist gerade nicht erreichbar (HTTP ${r.status})`);
   if (!r.json.access_token) throw new TwitchError('Twitch-Anmeldung abgelaufen', { code: 401, signIn: true });
   return tokensFrom({ ...r.json, refresh_token: r.json.refresh_token ?? tokens.refresh_token }, tokens.client_id ?? TV_CLIENT);

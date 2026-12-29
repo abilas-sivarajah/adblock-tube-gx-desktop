@@ -200,7 +200,8 @@ class ShakaSabrAdapter {
       const response = await fetch(uri, init);
       headersReceived(headersObject(response.headers));
       if (meta && init.method !== 'HEAD' && response.headers.get('content-type') === UMP_TYPE) {
-        return this.handleUmpResponse(response, meta, uri, request, requestType, progressUpdated, controller, minBytes);
+        // await: sonst liefen Fehler daraus am catch unten vorbei (Shaka versucht es dann nicht noch einmal)
+        return await this.handleUmpResponse(response, meta, uri, request, requestType, progressUpdated, controller, minBytes);
       }
       const start = Date.now();
       const buffer = await response.arrayBuffer();

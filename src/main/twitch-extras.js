@@ -119,7 +119,7 @@ export async function helix(method, path, { query = {}, body = null } = {}) {
   if (res.ok) return json ?? {};
   if (res.status === 401 && /scope/i.test(message)) throw new TW.TwitchError('GX Tube fehlen dafür Rechte bei Twitch – Einstellungen → Twitch → abmelden und neu anmelden.', { code: 'scope', signIn: true });
   if (res.status === 401) {
-    TW.markUnauthorized();
+    TW.markUnauthorized(account.token);
     throw new TW.TwitchError('Twitch-Anmeldung abgelaufen', { code: 401, signIn: true });
   }
   if (res.status === 403) throw new TW.TwitchError(`Dafür fehlen dir in diesem Kanal die Rechte${message ? ` (${message})` : ''}`);
@@ -205,7 +205,7 @@ export async function runCommand(name, args, ctx = {}) {
   switch (cmd.name) {
     case 'color': {
       const c = words[0].toLowerCase().replace(/_/g, '');
-      const value = NAMED_COLORS[c] ?? (/^#?[0-9a-f]{6}$/.test(c) ? `#${c.replace('#', '').toUpperCase()}` : null);
+      const value = (Object.hasOwn(NAMED_COLORS, c) ? NAMED_COLORS[c] : null) ?? (/^#?[0-9a-f]{6}$/.test(c) ? `#${c.replace('#', '').toUpperCase()}` : null);
       if (!value) throw new TW.TwitchError('Unbekannte Farbe – z. B. blue, red, hotpink, seagreen oder #9146FF (Hex nur mit Turbo/Prime)');
       await helix('PUT', 'chat/color', { query: { user_id: me, color: value } });
       return `Deine Namensfarbe ist jetzt ${words[0]}.`;
@@ -245,7 +245,7 @@ export async function runCommand(name, args, ctx = {}) {
     case 'slowoff':
       return settings({ slow_mode: false });
     case 'followers':
-      return settings({ follower_mode: true, follower_mode_duration: Math.min(Math.max(Math.floor((parseDuration(words[0]) ?? 0) / 60), 0), 129600) });
+      return settings({ follower_mode: true, follower_mode_duration: Math.min(Math.max(Math.floor((parseDuration(words[0], 'm') ?? 0) / 60), 0), 129600) });
     case 'followersoff':
       return settings({ follower_mode: false });
     case 'subscribers':

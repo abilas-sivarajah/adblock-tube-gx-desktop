@@ -13,6 +13,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
 const GOOG_API_KEY = 'AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw';
 const WAA = 'https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa';
+const RUN_TIMEOUT_MS = 30 * 1000;
 
 let win = null;
 let windowReady = null;
@@ -30,35 +31,69 @@ function waaHeaders() {
   };
 }
 
+/** Fenster wegwerfen (lädt nicht, abgestürzt, antwortet nicht) – beim nächsten Mal gibt es ein neues. */
+function discard(w) {
+  if (win === w) {
+    win = null;
+    windowReady = null;
+    validUntil = 0;
+  }
+  setImmediate(() => {
+    if (!w.isDestroyed()) w.destroy();
+  });
+}
+
 function ensureWindow() {
   if (win && !win.isDestroyed()) return windowReady;
-  win = new BrowserWindow({
+  const w = new BrowserWindow({
     show: false,
     width: 320,
     height: 240,
     skipTaskbar: true,
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   });
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  win.webContents.on('will-navigate', (e) => e.preventDefault());
-  win.on('closed', () => {
+  win = w;
+  w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  w.webContents.on('will-navigate', (e) => e.preventDefault());
+  w.webContents.on('render-process-gone', () => discard(w));
+  w.on('closed', () => {
+    if (win !== w) return;
     win = null;
     windowReady = null;
     validUntil = 0;
   });
-  windowReady = win.loadFile(path.join(here, '..', 'potoken', 'index.html')).then(async () => {
-    // Warten, bis das Modul geladen ist
-    for (let i = 0; i < 50; i++) {
-      if (await win.webContents.executeJavaScript('Boolean(window.gxPot)')) return win;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    throw new Error('BotGuard-Fenster lädt nicht');
-  });
+  windowReady = w
+    .loadFile(path.join(here, '..', 'potoken', 'index.html'))
+    .then(async () => {
+      // Warten, bis das Modul geladen ist
+      for (let i = 0; i < 50; i++) {
+        if (await w.webContents.executeJavaScript('Boolean(window.gxPot)')) return w;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error('BotGuard-Fenster lädt nicht');
+    })
+    .catch((err) => {
+      discard(w);
+      throw err;
+    });
   return windowReady;
 }
 
-function run(w, call, arg) {
-  return w.webContents.executeJavaScript(`window.gxPot.${call}(${JSON.stringify(arg)})`);
+/** Aufruf im Fenster. Stürzt es dabei ab, käme nie eine Antwort – darum mit Zeitlimit. */
+async function run(w, call, arg) {
+  if (!w || w.isDestroyed()) throw new Error('BotGuard-Fenster ist weg');
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      discard(w);
+      reject(new Error('BotGuard antwortet nicht'));
+    }, RUN_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([w.webContents.executeJavaScript(`window.gxPot.${call}(${JSON.stringify(arg)})`), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function init() {

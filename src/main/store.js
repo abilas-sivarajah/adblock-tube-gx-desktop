@@ -48,7 +48,7 @@ export const DEFAULT_SETTINGS = {
 };
 
 // Einstellungen mit festen Werten und längere Texte (sonst höchstens 60 Zeichen)
-const CHOICES = { twitchProxyMode: ['off', 'fallback', 'always'] };
+const CHOICES = { platform: ['youtube', 'twitch'], twitchLanguage: ['de', 'en', ''], twitchProxyMode: ['off', 'fallback', 'always'] };
 const MAX_TEXT = { twitchProxyUrl: 500 };
 
 const MAX_HISTORY = 500;

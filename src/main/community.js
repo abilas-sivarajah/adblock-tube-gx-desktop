@@ -17,10 +17,11 @@ const prefixRequests = new Map(); // Hash-Präfix → Promise (gleichzeitige Anf
 
 const prefixOf = (id) => createHash('sha256').update(id).digest('hex').slice(0, 4);
 
-/** DeArrow-Titel aufbereiten: ein führendes ">" heißt nur "nicht automatisch formatieren". */
+/** DeArrow-Titel aufbereiten: ">" vor einem Wort heißt nur "dieses Wort nicht automatisch formatieren". */
 export function cleanTitle(title) {
   return String(title ?? '')
     .replace(/^>\s*/, '')
+    .replace(/(\s)>(?=\S)/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
 }

@@ -56,7 +56,7 @@ test('Befehle laufen über die Twitch-API (Helix)', async () => {
     unauthorized: () => {},
   });
   const ctx = { me: { userId: '42', mod: true }, roomId: '100', scopes: [] };
-  assert.equal(await TwChat.runCommand('timeout', '@Troll 1h spam', ctx), 'Troll ist für 1 Stunden gesperrt.');
+  assert.equal(await TwChat.runCommand('timeout', '@Troll 1h spam', ctx), 'Troll ist für 1 Stunde gesperrt.');
   const ban = calls.find((c) => c.url.includes('/moderation/bans'));
   assert.equal(ban.method, 'POST');
   assert.match(ban.url, /broadcaster_id=100&moderator_id=42/);

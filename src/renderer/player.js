@@ -90,6 +90,9 @@ export class Player {
     this.edgeEnd = null; // { end, last }: Ende der Playlist und Länge ihres letzten Stücks, zuletzt gesehen
     this.watch = null; // Wächter über Twitch live (#watchLive), erst wenn der Stream geladen ist
     this.reloads = { at: 0, count: 0 }; // neu geladen, weil er hing
+    this.waiting = null; // Netz weg: { token, load } wartet darauf, dass es wiederkommt (siehe online)
+    this.onlineAt = 0; // seit wann es wieder da ist
+    this.netTimer = 0;
     this.videoId = null;
     this.mutedBySponsor = false; // ein SponsorBlock-Abschnitt ist gerade stumm geschaltet
     this.forcedMute = new Set(); // Gründe, aus denen das Video stumm bleibt ('ad', 'sponsor')
@@ -152,7 +155,8 @@ export class Player {
     v.addEventListener('playing', () => this.#setStatus('playing'));
     v.addEventListener('pause', () => {
       // Beim Laden/Umschalten feuert das Video ein "pause" – das ist keine Pause des Nutzers
-      if (!v.ended && this.token && this.status !== 'loading') this.#setStatus('paused');
+      // … und nach einem Fehler bleibt es beim Fehler
+      if (!v.ended && this.token && this.status !== 'loading' && this.status !== 'error') this.#setStatus('paused');
     });
     v.addEventListener('waiting', () => this.token && this.#setStatus('buffering'));
     v.addEventListener('ended', () => {
@@ -359,13 +363,17 @@ export class Player {
     this.onStatus('loading');
     const seq = ++this.loadSeq;
     await this.shaka.unload().catch(() => {});
+    // Lädt inzwischen schon das nächste Video, gehört die SABR-Verbindung diesem
+    if (seq !== this.loadSeq) return false;
     this.#dropSabr();
-    return seq === this.loadSeq;
+    return true;
   }
 
   async load({ token, stream, startMs, maxQuality }) {
     const seq = ++this.loadSeq;
     clearTimeout(this.stallTimer);
+    clearTimeout(this.netTimer);
+    this.waiting = null;
     this.httpErrors = [];
     this.watch = null;
     this.edgeOffset = 0;
@@ -418,28 +426,57 @@ export class Player {
       if (seq !== this.loadSeq) return;
       // LOAD_INTERRUPTED (7000): ein neueres Video wird schon geladen
       if (err?.code === 7000) return;
-      this.#onShakaError(err);
+      this.#onShakaError(err, { token, stream, startMs, maxQuality });
     }
   }
 
   async stop() {
-    ++this.loadSeq;
+    const seq = ++this.loadSeq;
     clearTimeout(this.stallTimer);
+    clearTimeout(this.netTimer);
+    this.waiting = null;
     this.watch = null;
     this.#resetVideoState();
     this.token = null;
     this.status = 'idle';
     this.onStatus('idle');
     await this.shaka.unload().catch(() => {});
-    this.#dropSabr();
+    if (seq === this.loadSeq) this.#dropSabr();
   }
 
-  #onShakaError(err) {
+  /** Das Netz ist wieder da: dort weiterladen, wo es hängen blieb. */
+  online() {
+    this.onlineAt = Date.now();
+    if (this.waiting) this.#resumeSoon(1000);
+  }
+
+  #resumeSoon(ms) {
+    clearTimeout(this.netTimer);
+    this.netTimer = setTimeout(() => {
+      const w = this.waiting;
+      this.waiting = null;
+      if (!w || w.token !== this.token) return;
+      if (w.load) void this.load(w.load);
+      else this.shaka.retryStreaming();
+    }, ms);
+  }
+
+  /** [load]: Angaben zum Laden, wenn schon das gescheitert ist (nicht erst das Nachladen). */
+  #onShakaError(err, load = null) {
     if (!this.token) return;
     const code = err?.code;
     const http = code === 1001 || code === 1002 || code === 1003;
     if (http && !err.handled && this.watch) this.watch.failed = true;
     const status = code === 1001 ? err?.data?.[1] : null;
+    // Kein Netz: Daran ist weder YouTube noch Twitch schuld. Nicht den nächsten Zugang versuchen (nach vier Fehlversuchen
+    // stand da „YouTube hat den Stream abgelehnt“, und die Stelle war weg), sondern warten – der Vorrat läuft so lange weiter.
+    // Gleich nach der Rückkehr klappt oft noch nicht alles, deshalb gilt das noch ein paar Sekunden
+    if (http && status === null && (!navigator.onLine || Date.now() - this.onlineAt < 15_000)) {
+      console.warn('Player: kein Netz, wartet', errorDetail(err));
+      this.waiting = { token: this.token, load: load ?? this.waiting?.load ?? null };
+      if (navigator.onLine) this.#resumeSoon(2500);
+      return;
+    }
     // Shaka meldet Ladefehler als "behebbar" und versucht es endlos weiter. Ein einzelner Aussetzer
     // ist egal – lehnt YouTube aber ab (403) oder scheitert es wiederholt, hilft nur ein anderer Client.
     if (err?.severity !== undefined && err.severity !== shaka.util.Error.Severity.CRITICAL) {
@@ -603,6 +640,7 @@ export class Player {
    */
   async setCaption(track) {
     const seq = this.loadSeq;
+    const mine = (this.captionSeq = (this.captionSeq ?? 0) + 1);
     if (!track) {
       this.caption = null;
       this.#showCaption(null);
@@ -611,7 +649,8 @@ export class Player {
     let el = this.captions.get(track.key);
     if (!el) {
       const vtt = await window.gx.captionText(this.videoId, { url: track.url, lang: track.lang, auto: Boolean(track.auto) });
-      if (seq !== this.loadSeq) return false;
+      // Anderes Video – oder inzwischen eine andere Sprache gewählt bzw. ausgeschaltet: die gilt
+      if (seq !== this.loadSeq || mine !== this.captionSeq) return false;
       el = document.createElement('track');
       el.kind = 'subtitles';
       el.label = track.label;
@@ -950,7 +989,7 @@ export class Player {
   setQuality(height) {
     this.fixedHeight = height;
     this.#configure();
-    if (!height) return;
+    if (!height) return this.onTracks();
     const tracks = this.shaka.getVariantTracks().filter((t) => t.height === height).sort((a, b) => b.bandwidth - a.bandwidth);
     if (tracks[0]) this.shaka.selectVariantTrack(tracks[0], true);
     this.onTracks();

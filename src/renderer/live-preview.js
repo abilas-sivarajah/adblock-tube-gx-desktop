@@ -81,6 +81,7 @@ export function showPreview(stage, login, allowed) {
       videoEl.classList.remove('ready');
       stage.insertBefore(videoEl, stage.firstElementChild?.nextSibling ?? null);
       await p.load(url);
+      if (my !== seq) return; // inzwischen läuft schon die nächste Vorschau
       if (!ok()) return stopPreview();
       videoEl.play().catch(() => {});
     } catch {

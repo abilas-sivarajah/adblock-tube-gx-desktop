@@ -194,8 +194,15 @@ function addFfz(map, sets) {
   }
 }
 
+/** Emotes einmal laden und merken – antwortet keiner der drei Dienste (Netz weg), beim nächsten Mal wieder versuchen. */
 function loadEmotes(key, loader) {
-  if (!emoteCache.has(key)) emoteCache.set(key, loader());
+  if (!emoteCache.has(key)) {
+    const loading = loader().then(({ map, answered }) => {
+      if (!answered && emoteCache.get(key) === loading) emoteCache.delete(key);
+      return map;
+    });
+    emoteCache.set(key, loading);
+  }
   return emoteCache.get(key);
 }
 
@@ -217,7 +224,7 @@ export async function thirdPartyEmotes(roomId, split = false) {
     addFfz(map, ffz?.sets);
     addBttv(map, bttv);
     addSeventv(map, stv?.emotes);
-    return map;
+    return { map, answered: Boolean(ffz || bttv || stv) };
   });
   const room = roomId
     ? loadEmotes(roomId, async () => {
@@ -230,11 +237,25 @@ export async function thirdPartyEmotes(roomId, split = false) {
         addFfz(map, ffz?.sets);
         addBttv(map, [...(bttv?.channelEmotes ?? []), ...(bttv?.sharedEmotes ?? [])]);
         addSeventv(map, stv?.emote_set?.emotes);
-        return map;
+        return { map, answered: Boolean(ffz || bttv || stv) };
       })
     : Promise.resolve(new Map());
   const [g, r] = await Promise.all([global, room]);
   return split ? [r, g] : new Map([...g, ...r]);
+}
+
+/**
+ * Chat-Wiedergabe: Was ist an Stelle [pos] (s) zu tun? 'load' – ab hier neu laden (Anfang, zurück vor das Geladene oder weit
+ * voraus), 'rewind' – zurückgespult, aber noch geladen, null – nur weiterzeigen. Gibt es keine weiteren Nachrichten
+ * (Ende des Chats, stiller Chat), wird höchstens einmal pro Minute nachgesehen – nicht bei jedem Schritt.
+ * [r]: { buffer: [{ offset }], start, shown, cursor, loadedAt }
+ */
+export function replayStep(r, pos, now) {
+  if (!r.loadedAt || pos < r.start - 2) return 'load';
+  const last = r.buffer.length ? r.buffer[r.buffer.length - 1].offset : r.start;
+  if (pos > last + 90 && (r.cursor || now - r.loadedAt > 60_000)) return 'load';
+  if (r.shown > 0 && r.buffer[r.shown - 1].offset > pos + 5) return 'rewind';
+  return null;
 }
 
 // ------------------------------------------------------------------ Verbindung
@@ -300,9 +321,12 @@ export class TwitchChat {
     const same = this.channel === login;
     this.close();
     this.channel = login;
+    this.me = null; // Rechte und Abzeichen schickt Twitch nach dem Betreten neu
     this.auth = auth;
     this.backoff = 1000;
     if (!same) {
+      this.historyLoaded = null;
+      this.lastSent = 0; // der langsame Modus zählt je Kanal
       this.chatters.clear();
       this.twitchEmotes = new Map();
       this.room = { slow: 0, followersOnly: -1, subsOnly: false, emoteOnly: false, uniqueChat: false };
@@ -404,6 +428,8 @@ export class TwitchChat {
       if (this.ws !== ws) return;
       clearInterval(this.watchdog);
       this.ws = null;
+      // Was Twitch noch nicht bestätigt hat, kam nicht an – sonst bekäme die nächste Nachricht eine falsche ID
+      for (const id of this.pendingSelf.splice(0)) this.h.onUpdate?.({ id, failed: true });
       this.h.onState?.('closed');
       // Neu verbinden, mit wachsender Pause
       this.timer = setTimeout(() => this.#connect(), this.backoff);
@@ -570,7 +596,11 @@ export class TwitchChat {
    */
   send(text, { replyTo = null, action = false } = {}) {
     let msg = String(text).replace(/[\r\n]+/g, ' ').trim().slice(0, 500);
-    if (!msg || !this.canSend) return false;
+    if (!msg) return false;
+    if (!this.canSend) {
+      if (this.auth) this.h.onInfo?.('Der Chat ist gerade nicht verbunden – bitte gleich nochmal versuchen.');
+      return false;
+    }
     const me = /^\/me (.+)$/.exec(msg);
     if (me) {
       msg = me[1];
