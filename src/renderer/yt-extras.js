@@ -106,8 +106,9 @@ export function startFromUrl(url) {
 /**
  * DeArrow-Abfragen bündeln: Karten melden ihre Video-ID, nach kurzer Zeit geht eine Sammelanfrage raus.
  * [fetchBatch](ids) liefert { id: { title?, thumbnail? } }; Ergebnisse (auch "nichts") werden gemerkt.
+ * [partial]: Fehlt eine ID in der Antwort, ging die Abfrage dafür schief – dann später wieder fragen.
  */
-export function createBrandingLoader(fetchBatch, { delayMs = 60, chunk = 60 } = {}) {
+export function createBrandingLoader(fetchBatch, { delayMs = 60, chunk = 60, partial = false } = {}) {
   const cache = new Map();
   let pending = new Map();
   let timer = null;
@@ -125,6 +126,7 @@ export function createBrandingLoader(fetchBatch, { delayMs = 60, chunk = 60 } = 
         continue; // Dienst nicht erreichbar: diesmal ohne, später wieder fragen
       }
       for (const id of part) {
+        if (partial && !(id in result)) continue;
         const value = result[id] ?? null;
         cache.set(id, value);
         if (value) for (const cb of batch.get(id)) cb(value);

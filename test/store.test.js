@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Store } from '../src/main/store.js';
+import { Store, asStored } from '../src/main/store.js';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gxtube-store-'));
 const video = (id) => ({ id, title: id, channelName: 'K', durationSec: 600 });
@@ -67,6 +67,22 @@ test('Empfehlungen ohne Gesehenes, Shorts getrennt (für die Shorts-Reihe)', () 
   assert.deepEqual(s.shortRecommendations.map((v) => v.id), ['short2_____', 'short______']);
   s.saveLibraryNow();
   assert.deepEqual(new Store(dir).shortRecommendations.map((v) => v.id), ['short2_____', 'short______']);
+});
+
+test('Empfehlungen: keine Livestreams, und was seitdem gesehen wurde, fällt weg', () => {
+  const s = new Store(tmp());
+  s.addRecommendations([{ ...video('live_______'), isLive: true }, { ...video('bald_______'), isUpcoming: true }, video('eins_______'), video('zwei_______')]);
+  assert.deepEqual(s.recommendations.map((v) => v.id), ['eins_______', 'zwei_______']);
+  s.recordWatch(video('eins_______'));
+  assert.deepEqual(s.unseen(s.recommendations).map((v) => v.id), ['zwei_______']);
+});
+
+test('Verlauf: Ein vergangener Livestream steht nicht für immer als „LIVE“ da', () => {
+  const live = { video: { ...video('live_______'), isLive: true }, watchedAt: 1 };
+  assert.equal(asStored(live).video.isLive, false);
+  assert.equal(live.video.isLive, true);
+  const twitch = { video: { id: 'twitch:gronkh', isLive: true } };
+  assert.equal(asStored(twitch), twitch);
 });
 
 test('Abos: abonnieren, beenden, aus dem Konto dazunehmen, bleiben gespeichert', () => {

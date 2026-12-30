@@ -125,7 +125,72 @@ export function noAdFetch(base) {
 }
 
 /** Alle Anpassungen der Innertube-Anfragen. */
-const innertubeFetch = (base) => tvFetch(noAdFetch(base));
+const innertubeFetch = (base) => newTextsFetch(tvFetch(noAdFetch(base)));
+
+/** Texte, die YouTube.js seit YouTubes Umbau Ende 2026 nicht mehr findet, an die alten Stellen bringen. */
+function newTextsFetch(base) {
+  const fetchImpl = base ?? ((...args) => globalThis.fetch(...args));
+  return async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input?.url ?? '';
+    const res = await fetchImpl(input, init);
+    if (!res.ok || !/\/youtubei\/v1\/(?:browse|search|next)(?:\?|$)/.test(url)) return res;
+    const body = await res.text();
+    const headers = new Headers(res.headers);
+    // Der Text ist schon entpackt – die alten Angaben dazu stimmen nicht mehr
+    headers.delete('content-encoding');
+    headers.delete('content-length');
+    return new Response(withOldTexts(body), { status: res.status, statusText: res.statusText, headers });
+  };
+}
+
+const ICON = /YTICON_[A-Z0-9_]*(PERSON|VIDEO)/;
+const iconOf = (node) => ICON.exec(JSON.stringify(node ?? null))?.[1] ?? null;
+
+/** Kanalkopf: Abonnenten und Videos in einem Text, "2,31 Mio.38.618" – getrennt nur durch Symbole. */
+function splitCounts(part) {
+  const content = part?.text?.content;
+  if (!content) return [part];
+  const cuts = (part.text.attachmentRuns ?? []).map((r) => [Number(r.startIndex) || 0, iconOf(r)]).filter(([, icon]) => icon).sort((a, b) => a[0] - b[0]);
+  const lead = iconOf(part.leadingIcon);
+  if (!lead && !cuts.length) return [part];
+  const words = { PERSON: ['Abonnent', 'Abonnenten'], VIDEO: ['Video', 'Videos'] };
+  const marks = [[0, lead], ...cuts];
+  return marks
+    .map(([from, icon], i) => {
+      const number = content.slice(from, marks[i + 1]?.[0]).trim();
+      return { text: { content: icon && COUNT_TEXT.test(number) ? `${number} ${words[icon][number === '1' ? 0 : 1]}` : number } };
+    })
+    .filter((p) => p.text.content);
+}
+
+/**
+ * - Shorts-Kacheln: Aufrufe unter "secondRow" statt "secondaryText" (die Shorts standen ohne Aufrufe da)
+ * - Kanalkopf: siehe [splitCounts] (Abonnenten und Zahl der Videos fehlten)
+ */
+export function withOldTexts(body) {
+  const shorts = body.includes('"shortsLockupViewModel"') && body.includes('"secondRow"');
+  if (!shorts && !body.includes('"pageHeaderViewModel"')) return body;
+  let json;
+  try {
+    json = JSON.parse(body);
+  } catch {
+    return body;
+  }
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    const overlay = node.shortsLockupViewModel?.overlayMetadata;
+    if (overlay && !overlay.secondaryText) {
+      const content = (overlay.secondRow?.metadataParts ?? []).map((p) => p?.text?.content).filter(Boolean).join(' · ');
+      if (content) overlay.secondaryText = { content };
+    }
+    for (const row of node.pageHeaderViewModel?.metadata?.contentMetadataViewModel?.metadataRows ?? []) {
+      if (Array.isArray(row?.metadataParts)) row.metadataParts = row.metadataParts.flatMap(splitCounts);
+    }
+    for (const value of Object.values(node)) walk(value);
+  };
+  walk(json);
+  return JSON.stringify(json);
+}
 
 /** Innertube-Anfragen des Fernseher-Clients (TVHTML5) zu Samsung-Anfragen machen. */
 export function tvFetch(base) {
@@ -161,6 +226,32 @@ const channelIdOf = (value) => (CHANNEL_ID.test(value ?? '') ? value : null);
 // (nur mit Zahl – Kanäle heißen auch mal "Santiago", "Street Views" oder "Vor Ort")
 const VIEWS_TEXT = /^(?:keine|no)\s+(?:aufrufe|views)\b|\d.*\b(?:aufrufe?\b|views?\b|zuschauer|watching\b)/i;
 const PUBLISHED_TEXT = /^vor (?:\d|ein)|\d.*\bago$|\b(?:gestreamt|streamed|premieres?)\b.*\d|\d.*\b(?:gestreamt|streamed)\b/i;
+// Seit Ende 2026 kürzt YouTube die Kacheln: "1,3 Mio." statt "1,3 Mio. Aufrufe", "vor 7 Std." statt "vor 7 Stunden"
+const COUNT_TEXT = /^\d[\d.,]*\s*(?:Tsd\.?|Mio\.?|Mrd\.?|bn|[KMB])?$/i;
+// Geplanter Livestream oder Premiere: "8 warten", "Geplant für: 30.12.26, 20:00"
+const WAITING_TEXT = /^\d[\d.,]*\s*(?:warten|wartet|waiting)\b/i;
+const DATE_TIME = /(\d{1,2})\.(\d{1,2})\.(\d{2,4}),?\s+(\d{1,2}):(\d{2})/;
+
+/** "1,3 Mio." → "1,3 Mio. Aufrufe" (bzw. Zuschauer); Texte mit Wort bleiben. */
+function countText(value, live = false) {
+  const t = value.trim();
+  if (!COUNT_TEXT.test(t)) return t;
+  return `${t} ${live ? 'Zuschauer' : t === '1' ? 'Aufruf' : 'Aufrufe'}`;
+}
+
+const plannedFormat = new Intl.DateTimeFormat('de-DE', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' });
+
+/** Angaben eines noch nicht gestarteten Videos: wann es losgeht (null: unbekannt), als Zeitpunkt und als Text. */
+function plannedMeta(at) {
+  const known = at instanceof Date && Number.isFinite(at.getTime());
+  return { isUpcoming: true, ...(known ? { publishedAt: at.getTime() } : {}), publishedText: known ? `Geplant für ${plannedFormat.format(at)}` : 'Geplant' };
+}
+
+/** Zeitpunkt aus "Geplant für: 30.12.26, 20:00" (Ortszeit) oder null. */
+function plannedTime(value) {
+  const m = DATE_TIME.exec(value ?? '');
+  return m ? new Date(m[3].length > 2 ? Number(m[3]) : 2000 + Number(m[3]), Number(m[2]) - 1, Number(m[1]), Number(m[4]), Number(m[5])) : null;
+}
 
 // poTokens: { available(): boolean, mint(binding): Promise<string> } – siehe potoken.js
 // account: { loggedIn(), method(), cookieHeader(), deviceTokens(), onTokens(tokens), fetch, onExpired() } – siehe account.js
@@ -358,30 +449,37 @@ export function toVideo(node) {
     if (node.content_type !== 'VIDEO' && node.content_type !== 'SHORT') return null;
     const id = node.content_id;
     if (!VIDEO_ID.test(id || '')) return null;
-    const rows = node.metadata?.metadata?.metadata_rows ?? [];
-    const parts = rows.flatMap((r) => r.metadata_parts ?? []).map((p) => text(p.text)).filter(Boolean);
+    const rows = (node.metadata?.metadata?.metadata_rows ?? []).map((r) => (r.metadata_parts ?? []).map((p) => text(p.text)).filter(Boolean)).filter((r) => r.length);
+    // Bei mehreren Zeilen steht in der ersten der Kanal; auf Kanalseiten fehlt sie
+    const channelRow = rows.length > 1 ? rows[0].join(', ') : null;
+    const parts = rows.slice(channelRow ? 1 : 0).flat();
     const badges = (node.content_image?.overlays ?? []).flatMap((o) => o.badges ?? []);
+    const planned = parts.find((p) => DATE_TIME.test(p));
+    const upcoming = Boolean(planned) || parts.some((p) => WAITING_TEXT.test(p)) || badges.some((b) => /^(?:anstehend|demnächst|upcoming)$/i.test(b.text || ''));
     const durationText = badges.map((b) => b.text).find((t) => /^\d+(:\d+)+$/.test(t || ''));
     const live = badges.some((b) => /LIVE/i.test(b.badge_style || '') || /^live$/i.test(b.text || ''));
     return {
       id,
       title: text(node.metadata?.title),
-      channelName: parts.find((p) => !VIEWS_TEXT.test(p) && !PUBLISHED_TEXT.test(p)) || '',
+      channelName: channelRow ?? (parts.find((p) => ![VIEWS_TEXT, COUNT_TEXT, WAITING_TEXT, PUBLISHED_TEXT, DATE_TIME].some((r) => r.test(p))) || ''),
       // Kanal steckt im Klick aufs Kanalbild
       channelId: channelIdOf(node.metadata?.image?.renderer_context?.command_context?.on_tap?.payload?.browseId),
       thumbnail: bestThumb(node.content_image?.image ?? node.content_image?.primary_thumbnail?.image, id),
       durationSec: parseDuration(durationText),
-      viewsText: parts.find((p) => VIEWS_TEXT.test(p)) || '',
+      viewsText: upcoming ? '' : countText(parts.find((p) => VIEWS_TEXT.test(p) || COUNT_TEXT.test(p)) || '', live),
       publishedText: parts.find((p) => PUBLISHED_TEXT.test(p)) || '',
       isLive: live,
       isShort: node.content_type === 'SHORT',
       // Rundes Kanalbild neben dem Titel (wie auf youtube.com)
       channelAvatar: node.metadata?.image?.type === 'DecoratedAvatarView' ? bestThumb(node.metadata.image.avatar?.image) : null,
+      ...(upcoming && !live ? plannedMeta(plannedTime(planned)) : {}),
     };
   }
   if (node.type === 'ShortsLockupView') {
     const id = node.on_tap_endpoint?.payload?.videoId ?? node.entity_id?.replace(/^shorts-shelf-item-/, '');
     if (!VIDEO_ID.test(id || '')) return null;
+    // "9332 Aufrufe" oder (in der Suche) "9332 Aufrufe · vor 5 Std."
+    const parts = text(node.overlay_metadata?.secondary_text).split(/\s+[·•]\s+/).filter(Boolean);
     return {
       id,
       title: text(node.overlay_metadata?.primary_text),
@@ -389,8 +487,8 @@ export function toVideo(node) {
       channelId: null,
       thumbnail: bestThumb(node.thumbnail, id),
       durationSec: -1,
-      viewsText: text(node.overlay_metadata?.secondary_text),
-      publishedText: '',
+      viewsText: countText(parts[0] ?? ''),
+      publishedText: parts.find((p) => PUBLISHED_TEXT.test(p)) || '',
       isLive: false,
       isShort: true,
     };
@@ -406,12 +504,13 @@ export function toVideo(node) {
     channelId: channelIdOf(node.author?.id),
     thumbnail: bestThumb(node.thumbnails ?? node.thumbnail, id),
     durationSec,
-    viewsText: text(node.short_view_count ?? node.view_count ?? node.views),
+    viewsText: node.is_upcoming ? '' : countText(text(node.short_view_count ?? node.view_count ?? node.views), node.is_live),
     publishedText: text(node.published),
     isLive: Boolean(node.is_live),
     isShort: node.type === 'ReelItem',
     channelAvatar: bestThumb(node.author?.thumbnails),
     verified: Boolean(node.author?.is_verified || node.author?.is_verified_artist),
+    ...(node.is_upcoming ? plannedMeta(node.upcoming) : {}),
   };
 }
 
@@ -457,7 +556,8 @@ function toChannel(node) {
     id: node.id,
     name: node.author?.name ?? '',
     thumbnail: bestThumb(node.author?.thumbnails),
-    subscribersText: text(node.subscriber_count ?? node.video_count),
+    // Hat der Kanal einen @Namen, steht der bei den Abonnenten und deren Zahl bei den Videos
+    subscribersText: [node.subscriber_count, node.video_count].map(text).find((t) => t && !t.startsWith('@')) ?? '',
   };
 }
 
@@ -664,11 +764,12 @@ export function detailsFrom(id, info) {
     durationSec: -1,
     viewsText,
     dateText: text(p?.published),
-    relativeDate: text(p?.relative_date),
+    relativeDate: text(p?.relative_date).replace(/^N\/A$/, ''),
     likeCount: Number.isFinite(info?.basic_info?.like_count) ? info.basic_info.like_count : null,
     description,
     chapters: chapters.length ? chapters : chaptersFromDescription(description),
-    isLive: Boolean(p?.view_count?.is_live),
+    // Geplante Streams meldet YouTube hier auch als live ("7 warten")
+    isLive: Boolean(p?.view_count?.is_live) && !WAITING_TEXT.test(viewsText),
     // Regale (z. B. Shorts) aufklappen: Autoplay und die Seitenleiste lassen Shorts aus, die Startseite zeigt sie
     related: unique((info?.watch_next_feed ?? []).flatMap((n) => (/Shelf/.test(n?.type ?? '') ? [...(n.items ?? n.contents ?? [])] : [n])).map(toVideo)),
   };
@@ -877,9 +978,11 @@ export async function explore(kind) {
 }
 
 class StreamError extends Error {
-  constructor(message, reasons, { signIn = false, signInWindow = false } = {}) {
+  constructor(message, reasons, { signIn = false, signInWindow = false, unavailable = false } = {}) {
     super(message);
     this.reasons = reasons;
+    // Liegt es am Video (gelöscht, privat, noch nicht gestartet)? Dann hilft kein neuer Versuch
+    this.unavailable = unavailable;
     // Würde eine Anmeldung mit Google helfen? (signInWindow: die im Fenster statt per Code)
     this.signIn = signIn;
     this.signInWindow = signInWindow;
@@ -1004,6 +1107,23 @@ function shortError(e) {
 function failed(ctx, reason) {
   ctx.reasons.push(reason);
   ctx.trail.push(reason);
+}
+
+/** YouTube gibt das Video nicht her (anders als bei einer Bot-Sperre oder ohne Netz). */
+function refused(ctx, label, status) {
+  const reason = status?.reason || status?.status || 'nicht abspielbar';
+  failed(ctx, `${label}: ${reason}`);
+  if (!isBotReason(reason)) ctx.verdict.refused++;
+  return reason;
+}
+
+/** Geplanter Livestream oder Premiere, noch nicht gestartet: Grund samt Startzeit, damit niemand weitersucht. */
+function notStarted(ctx, info) {
+  const status = info.playability_status;
+  if (status?.status !== 'LIVE_STREAM_OFFLINE') return false;
+  const at = info.basic_info?.start_timestamp;
+  ctx.verdict.notStarted = [status.reason || 'Der Livestream hat noch nicht begonnen.', at instanceof Date && at > new Date() ? `${plannedMeta(at).publishedText} Uhr` : ''].filter(Boolean).join('\n');
+  return true;
 }
 
 /** Die Suche nach einem Stream wurde abgebrochen (inzwischen läuft ein anderes Video). */
@@ -1133,6 +1253,8 @@ export function clientsLeft(exclude = []) {
  */
 async function tryClients(id, group, ctx) {
   let botBlocks = 0;
+  let gone = 0;
+  ctx.verdict.gone = false;
   for (const clientName of withLastGoodFirst(group.clients, group.prefix)) {
     checkAborted(ctx);
     const label = group.prefix + clientName;
@@ -1149,11 +1271,18 @@ async function tryClients(id, group, ctx) {
         failed(ctx, `Konto: ${EXPIRED_MESSAGE}`);
         return null;
       }
+      // Gelöscht: YouTube.js wirft das als Fehler (Text auf Englisch, der von YouTube steht dabei). Sagen das zwei
+      // Clients, ändern die anderen daran nichts
+      if (e?.info?.status === 'ERROR') {
+        refused(ctx, label, e.info);
+        if (++gone < 2) continue;
+        ctx.verdict.gone = true;
+        return null;
+      }
       failed(ctx, `${label}: ${shortError(e)}`);
       continue;
     }
     if (outcome.result) return outcome.result;
-    // Privat / gelöscht: andere Clients ändern daran nichts
     if (outcome.stop) return null;
     // Bot-Sperre gilt fürs ganze Netz – nicht alle Clients durchprobieren (das macht es nur schlimmer)
     if (outcome.bot && ++botBlocks >= 2) {
@@ -1182,9 +1311,8 @@ async function attemptClient(id, group, ctx, clientName, label) {
     checkAborted(ctx);
     const status = info.playability_status;
     if (status?.status !== 'OK') {
-      const reason = status?.reason || status?.status || 'nicht abspielbar';
-      failed(ctx, `${label}: ${reason}`);
-      if (status?.status === 'ERROR') return { stop: true };
+      const reason = refused(ctx, label, status);
+      if (notStarted(ctx, info)) return { stop: true };
       return { bot: isBotReason(reason) };
     }
     const sd = info.streaming_data;
@@ -1336,10 +1464,9 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
       checkAborted(ctx);
       const status = info.playability_status;
       if (status?.status !== 'OK') {
-        const reason = status?.reason || status?.status || 'nicht abspielbar';
-        failed(ctx, `${label}: ${reason}`);
-        // Gelöscht/privat oder Bot-Sperre: der andere Web-Client ändert daran nichts
-        if (status?.status === 'ERROR' || isBotReason(reason)) return null;
+        const reason = refused(ctx, label, status);
+        // Noch nicht gestartet oder Bot-Sperre: der andere Web-Client ändert daran nichts
+        if (notStarted(ctx, info) || isBotReason(reason)) return null;
         continue;
       }
       const b = info.basic_info;
@@ -1389,7 +1516,8 @@ async function trySabr(id, group, ctx, names = SABR_CLIENTS) {
       };
     } catch (e) {
       if (e instanceof StreamAborted) throw e;
-      failed(ctx, `${label}: ${shortError(e)}`);
+      if (e?.info?.status === 'ERROR') refused(ctx, label, e.info);
+      else failed(ctx, `${label}: ${shortError(e)}`);
     }
   }
   return null;
@@ -1448,7 +1576,9 @@ export async function stream(id, { maxHeight = 1080, exclude = [], clients = pre
   if (!VIDEO_ID.test(id)) throw new Error('Ungültige Video-ID');
   // [notes]: was bei diesem Video schon im Player gescheitert ist (steht mit in den Details)
   // [signal]: bricht die Suche ab, sobald ein anderes Video gewählt wird (keine Anfragen für Weggeklicktes)
-  const ctx = { reasons: [...notes], candidates: [], trail: [...notes], maxHeight, check, fetchImpl: options.fetch ?? globalThis.fetch, signal };
+  // [verdict]: was YouTube über das Video selbst sagt – ein eigenes Objekt, weil die Versuche mit einer Ableitung von
+  // ctx arbeiten (siehe withPlayerLock)
+  const ctx = { reasons: [...notes], candidates: [], trail: [...notes], verdict: { refused: 0, gone: false, notStarted: null }, maxHeight, check, fetchImpl: options.fetch ?? globalThis.fetch, signal };
   const withAccount = Boolean(options.account?.loggedIn());
 
   const anonymous = async () => {
@@ -1490,6 +1620,7 @@ export async function stream(id, { maxHeight = 1080, exclude = [], clients = pre
   let accountExpired = false;
   for (const group of order) {
     checkAborted(ctx);
+    if (ctx.verdict.notStarted) break;
     let g;
     try {
       g = await group();
@@ -1509,8 +1640,9 @@ export async function stream(id, { maxHeight = 1080, exclude = [], clients = pre
   // Anonym nicht bei einer Bot-Sperre (das wären nur weitere Anfragen, die die Sperre verlängern) –
   // mit Konto schon, dann sogar zuerst: Der TV-Client kommt mit Konto durch die Sperre.
   const sabrTries = [];
-  if (sabrAllowed(false) && !(ctx.botStop && !ctx.candidates.length)) sabrTries.push([false, sabrAnonymous]);
-  if (sabrAllowed(true) && !accountExpired && !ctx.accountExpired) sabrTries.push([true, sabrAccount]);
+  const final = ctx.verdict.gone || ctx.verdict.notStarted;
+  if (!final && sabrAllowed(false) && !(ctx.botStop && !ctx.candidates.length)) sabrTries.push([false, sabrAnonymous]);
+  if (!final && sabrAllowed(true) && !accountExpired && !ctx.accountExpired) sabrTries.push([true, sabrAccount]);
   if (ctx.botStop) sabrTries.reverse();
   for (const [useAccount, attempt] of sabrTries) {
     try {
@@ -1540,7 +1672,9 @@ export async function stream(id, { maxHeight = 1080, exclude = [], clients = pre
   const strip = (r) => r?.replace(/^(Konto )?[A-Z_]+: /, '');
   let message;
   let signIn = false;
-  if (accountExpired || ctx.accountExpired) {
+  if (ctx.verdict.notStarted) {
+    message = ctx.verdict.notStarted;
+  } else if (accountExpired || ctx.accountExpired) {
     message = 'Deine Google-Anmeldung ist abgelaufen. Bitte melde dich neu an.';
     signIn = true;
   } else if (age) {
@@ -1561,9 +1695,10 @@ export async function stream(id, { maxHeight = 1080, exclude = [], clients = pre
     message = 'Video konnte nicht geladen werden: ' + (strip(tried.find((r) => !isBotReason(r))) || strip(reasons[0]) || 'unbekannter Fehler');
   }
   // Per Code angemeldet und auch mit Konto gescheitert: Die Anmeldung im Fenster lädt wie YouTube im Browser
-  const signInWindow = accountMethod() === 'device' && reasons.some((r) => r.startsWith(ACCOUNT_PREFIX));
+  const signInWindow = !ctx.verdict.notStarted && !ctx.verdict.gone && accountMethod() === 'device' && reasons.some((r) => r.startsWith(ACCOUNT_PREFIX));
   if (signInWindow) message += ' Tipp: Im Fenster anmelden – dann lädt GX Tube wie YouTube im Browser.';
-  throw new StreamError(message, reasons, { signIn, signInWindow });
+  const unavailable = Boolean(final) || (tried.length > 0 && !bot && ctx.verdict.refused >= tried.length);
+  throw new StreamError(message, reasons, { signIn, signInWindow, unavailable });
 }
 
 // ------------------------------------------------------------------ Untertitel
@@ -1909,12 +2044,18 @@ export function parseFeed(xml, channelInfo = {}) {
   return out;
 }
 
-/** Ungefährer Zeitpunkt aus "vor 3 Tagen" / "3 days ago" (für die Sortierung). */
+/** Ungefährer Zeitpunkt aus "vor 3 Tagen", kurz "vor 7 Std." oder "3 days ago" (für die Sortierung). */
 export function approxPublished(textValue, now = Date.now()) {
-  const units = { sekunde: 1e3, second: 1e3, minute: 6e4, stunde: 36e5, hour: 36e5, tag: 864e5, day: 864e5, woche: 6048e5, week: 6048e5, monat: 2592e6, month: 2592e6, jahr: 31536e6, year: 31536e6 };
-  const m = String(textValue ?? '').toLowerCase().match(/(\d+)\s*(sekunde|second|minute|stunde|hour|tag|day|woche|week|monat|month|jahr|year)/);
-  return m ? now - Number(m[1]) * units[m[2]] : 0;
+  const units = { sek: 1e3, sec: 1e3, min: 6e4, st: 36e5, h: 36e5, tag: 864e5, day: 864e5, wo: 6048e5, wch: 6048e5, week: 6048e5, wk: 6048e5, mon: 2592e6, mo: 2592e6, jahr: 31536e6, year: 31536e6, yr: 31536e6 };
+  // Der Anfang des Worts reicht: "Std.", "Stunden", "Min.", "Minuten", "hr", "hours"
+  const m = String(textValue ?? '').toLowerCase().match(/(\d+)\s*(sek|sec|min|std?|h|tag|day|wchn?|woche|wo|week|wk|mon|mo|jahr|year|yr)/);
+  if (!m) return 0;
+  const unit = Object.keys(units).filter((u) => m[2].startsWith(u)).sort((a, b) => b.length - a.length)[0];
+  return now - Number(m[1]) * units[unit];
 }
+
+/** Für gemerkte Listen: Zeitpunkt statt "vor 1 Tag" – der Text stünde sonst auch nach Wochen noch da. */
+export const withPublishedAt = (v) => (v.isUpcoming || v.publishedAt ? v : { ...v, publishedText: '', publishedAt: approxPublished(v.publishedText) || null });
 
 // YouTube schaltet die RSS-Feeds zeitweise ab (404) – dann eine Weile gleich die Kanalseite nehmen
 let rssFailures = 0;
@@ -1948,7 +2089,7 @@ async function channelFeed(c, budget) {
     if (budget.pages <= 0) return cached?.videos ?? [];
     budget.pages--;
     const page = await channel(c.id);
-    videos = page.items.map((v) => ({ ...v, publishedAt: approxPublished(v.publishedText) }));
+    videos = page.items.map((v) => ({ ...v, publishedAt: v.publishedAt ?? approxPublished(v.publishedText) }));
   }
   feedCache.set(c.id, { at: Date.now(), videos });
   return videos;
@@ -1962,7 +2103,7 @@ async function accountSubscriptionFeed() {
   const epoch = accountEpoch;
   const { yt } = await accountClient();
   const feed = await yt.getSubscriptionsFeed();
-  const videos = unique((feed.videos ?? []).map(toVideo)).map((v) => ({ ...v, publishedAt: approxPublished(v.publishedText) }));
+  const videos = unique((feed.videos ?? []).map(toVideo)).map((v) => ({ ...v, publishedAt: v.publishedAt ?? approxPublished(v.publishedText) }));
   if (epoch === accountEpoch) accountFeedCache = { at: Date.now(), videos };
   return videos;
 }
@@ -1975,6 +2116,13 @@ export function _setRssOff(until) {
   accountFeedCache = { at: 0, videos: null };
 }
 
+/** Platz im Abo-Feed: Neuestes zuerst. Was gerade live ist, gehört nach oben; was erst in Tagen beginnt, nicht. */
+export function feedOrder(v, now = Date.now()) {
+  if (v.isLive) return now;
+  if (v.isUpcoming) return v.publishedAt && v.publishedAt < now + 864e5 ? Math.min(v.publishedAt, now) : 0;
+  return v.publishedAt || 0;
+}
+
 /** Neueste Videos aller Abos (ohne Shorts – mit [shorts] nur die Shorts), neueste zuerst. */
 export async function subscriptionFeed(channels, limit = 48, { shorts = false } = {}) {
   // Früher nur die ersten 100 Abos – von allen weiteren Kanälen kam nie ein neues Video
@@ -1982,7 +2130,7 @@ export async function subscriptionFeed(channels, limit = 48, { shorts = false } 
   const finish = (videos) =>
     unique(videos)
       .filter((v) => Boolean(v.isShort) === shorts)
-      .sort((a, b) => b.publishedAt - a.publishedAt)
+      .sort((a, b) => feedOrder(b) - feedOrder(a))
       .slice(0, limit);
   // RSS gerade abgeschaltet und im Fenster bei Google angemeldet: der Abo-Feed von YouTube selbst
   const useAccountFeed = () => Date.now() < rssOffUntil && accountMethod() === 'cookies';

@@ -159,6 +159,7 @@ Oben links **YouTube | Twitch** umschalten (GX Tube merkt sich die Wahl):
 | **Wiedergabeseite** | Wie auf youtube.com: Video oben, darunter Titel, Kanal mit Abonnieren, Daumen, Teilen, aufklappbare Beschreibung mit Kapiteln und Kommentare (laden beim Hinscrollen); rechts Warteschlange und Empfehlungen mit Filtern (Alle, Von <Kanal>, Ähnlich, Angesehen). **Kinomodus**, **Ambient Mode** (die Farben des Videos leuchten in den Hintergrund), verschiebbarer **Miniplayer** beim Stöbern, Bild im Bild. In schmalen Fenstern einspaltig |
 | **Shorts** | Eigene Seite, Shorts-Reihen auf der Startseite (neue Shorts deiner Abos und ähnliche) und in der Suche – abschaltbar unter Einstellungen („Shorts anzeigen“) |
 | **Player** | Bis 4K, Qualität mit Bildrate und HDR (z. B. 1080p60, 2160p HDR), Geschwindigkeit, Autoplay, Vollbild, Medientasten der Tastatur. **Zahnrad-Menü** wie auf youtube.com (Ambient Mode, Endlosschleife, Untertitel, Geschwindigkeit, Tonspur, Qualität mit HD-/4K-Abzeichen, „Statistiken für Interessierte“). **Kapitel** (Striche auf der Zeitleiste, Name neben der Zeit), **Vorschaubilder** beim Überfahren der Zeitleiste, **Untertitel** (CC, auf Wunsch automatisch in deiner Sprache). **Tonspur:** standardmäßig der Originalton, Synchronfassungen lassen sich wählen. **Livestreams:** bis zu einer Stunde zurückspulen, der Knopf **„● LIVE“** holt wieder auf |
+| **Originaltitel, Zurück & Weiter** | Videotitel stehen so da, wie der Kanal sie geschrieben hat, nicht in YouTubes Übersetzung. „Zurück“ führt zum Video davor, auch nach einem angeklickten Vorschlag. Playlists laufen bis 500 Videos durch, Gelöschtes und Privates wird übersprungen |
 | **Infos & Kommentare** | Unter dem Video: Titel, Aufrufe, Datum, Likes, Kanal mit Abonnieren, Kapitel, Beschreibung mit klickbaren Links und Zeitstempeln, Kommentare (Top oder neueste, mit Antworten) |
 | **Community (optional)** | **DeArrow**: Titel und Vorschaubilder ohne Clickbait. **Return YouTube Dislike**: Dislike-Zahl in den Infos. Beide standardmäßig aus |
 | **Später ansehen** | Uhr auf dem Vorschaubild oder „Merken“ unter dem Video; eigene Seite mit „Alle abspielen“ und „Gesehene entfernen“ (nur auf diesem PC) |
@@ -247,6 +248,7 @@ BLOCK_CLIENT=IOS npm run debug:play -- dQw4w9WgXcQ 60   # simuliert eine YouTube
 | Player-Skript | Die Entschlüsselung der Stream-Adressen (Code aus YouTubes Player-Skript) läuft in einem abgeschotteten `vm`-Kontext ohne Node-Zugriff, ohne `eval` und mit Zeitlimit |
 | Details | Nur die `/next`-Abfrage (Titel, Beschreibung, Kapitel, ähnliche Videos) – keine zusätzliche Player-Anfrage pro Video. Die Stream-Suche bricht ab, sobald ein anderes Video gewählt wird |
 | Abos | RSS-Feeds der Kanäle; fallen sie aus, höchstens 25 Kanalseiten pro Aktualisierung – mit Google angemeldet stattdessen der Abo-Feed des Kontos (eine Anfrage) |
+| Titel | Im Original: YouTube schickt sie auf Deutsch übersetzt, das Original kommt aus der oEmbed-Auskunft von YouTube (ohne Konto) – erst, wenn die Kachel in Sichtweite kommt |
 | Community | DeArrow (Titel über Hash-Präfix; Vorschaubilder vom DeArrow-Server) und Return YouTube Dislike – nur wenn eingeschaltet |
 | Twitch | GraphQL-Abfragen wie twitch.tv (ohne Konto mit der Kennung der Fernseher-App, dort verlangt Twitch beim Weiterblättern keine Integritätsprüfung), HLS über `usher.ttvnw.net`. Werbeblocker: `third_party/adblock-gx/twitch_worker.js` aus Adblock GX (Techniken nach [TTV-AB](https://github.com/GosuDRM/TTV-AB), MIT) hängt sich im Fenster vor Shaka in `fetch` ein und schreibt die Playlisten um. fMP4-Kanäle (Bild und Ton in einer Datei): `renderer/mp4-fix.js` holt in jedem Stück die Bildspur nach vorn – Shaka liest sonst den Zeitstempel der Tonspur mit der Zeitbasis der Bildspur, setzt die Stücke an falsche Stellen und das Bild friert ein. Chat über IRC-WebSocket, Raids über PubSub. Werbefreier Proxy nur als Notlösung: nur Playlists mit Twitch-Adressen, ohne Anmeldung, Cookies und Geräte-IDs, nur über `https`. Anmeldung: OAuth-Geräteanmeldung (twitch.tv/activate) |
 
@@ -265,6 +267,7 @@ src/
 │   ├── twitch-extras.js     # Chat-Extras: Abzeichen, Profilkarten, Chat-Wiedergabe, /-Befehle (Helix)
 │   ├── twitch-raid.js       # Raids über PubSub (mitgehen wie auf twitch.tv)
 │   ├── sponsorblock.js      # Überspringen, Stummschalten, Highlight, Kapitel
+│   ├── titles.js            # Videotitel im Original (YouTube schickt sie übersetzt)
 │   ├── community.js         # DeArrow, Return YouTube Dislike (optional)
 │   ├── store.js             # Einstellungen, Verlauf (JSON im Benutzerordner)
 │   └── updater.js           # automatische Updates (GitHub-Releases)

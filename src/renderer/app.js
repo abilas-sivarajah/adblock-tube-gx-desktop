@@ -80,14 +80,38 @@ const sleep = new SleepTimer({
 // DeArrow: Titel/Vorschaubilder ohne Clickbait – Karten melden ihre Video-IDs, abgefragt wird gebündelt
 const branding = createBrandingLoader((ids) => gx.branding(ids));
 
-/** DeArrow auf eine Kachel anwenden (nur wenn eingeschaltet und es etwas gibt). */
-function applyBranding(v, titleEl, img = null) {
-  if (!state.settings?.dearrow || !v?.id || isTwitch(v)) return;
-  branding.get(v.id, (b) => {
-    if (b.title && titleEl) {
-      titleEl.textContent = b.title;
-      titleEl.title = `Original: ${v.title || ''}`;
+// Titel im Original: YouTube schickt sie in Listen auf Deutsch übersetzt
+const originals = createBrandingLoader((ids) => gx.titles(ids), { partial: true });
+
+// Erst fragen, wenn die Kachel in die Nähe des Bildschirms kommt – eine Warteschlange hat bis zu 500 Einträge
+const whenNear = new WeakMap();
+const nearObserver = new IntersectionObserver(
+  (entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      nearObserver.unobserve(e.target);
+      whenNear.get(e.target)?.();
+      whenNear.delete(e.target);
     }
+  },
+  { rootMargin: '600px' },
+);
+
+/** Titel der Kachel im Original, mit DeArrow (falls eingeschaltet) dessen Titel und Vorschaubild. */
+function applyBranding(v, titleEl, img = null) {
+  const show = () => {
+    const original = originalTitle(v);
+    const shown = displayTitle(v);
+    titleEl.textContent = shown || 'Video';
+    titleEl.title = shown === original ? shown : `Original: ${original}`;
+  };
+  show();
+  if (!v?.id || isTwitch(v)) return;
+  whenNear.set(titleEl, () => originals.get(v.id, show));
+  nearObserver.observe(titleEl);
+  if (!state.settings?.dearrow) return;
+  branding.get(v.id, (b) => {
+    if (b.title) show();
     if (b.thumbnail && img) {
       const original = img.src;
       img.addEventListener('error', () => {
@@ -98,8 +122,17 @@ function applyBranding(v, titleEl, img = null) {
   });
 }
 
+/** Titel, wie ihn der Kanal geschrieben hat – solange der nicht da ist, der aus der Liste. */
+const originalTitle = (v) => (v?.id && !isTwitch(v) ? originals.peek(v.id) : null) || v?.title || '';
 /** Titel eines Videos – mit DeArrow, falls schon bekannt. */
-const displayTitle = (v) => (state.settings?.dearrow && v?.id ? branding.peek(v.id)?.title : null) || v?.title || '';
+const displayTitle = (v) => (state.settings?.dearrow && v?.id ? branding.peek(v.id)?.title : null) || originalTitle(v);
+
+/** Marke unten rechts auf dem Bild: LIVE, Demnächst oder die Länge. */
+function lengthBadge(v) {
+  if (v.isLive) return el('span', 'duration live', 'LIVE');
+  if (v.isUpcoming) return el('span', 'duration', 'Demnächst');
+  return v.durationSec > 0 ? el('span', 'duration', duration(v.durationSec)) : null;
+}
 
 // ------------------------------------------------------------------ Start
 
@@ -1133,16 +1166,14 @@ function renderCastPopover() {
 
 // ------------------------------------------------------------------ Karten
 
-function videoCard(v, { progress = null, historyId = null, queue = null } = {}) {
+function videoCard(v, { progress = null, historyId = null, queue = null, play = null } = {}) {
   const card = el('div', v.isShort ? 'card short' : 'card');
   const thumb = el('div', 'thumb');
   const img = el('img');
   img.loading = 'lazy';
   img.src = v.thumbnail || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`;
   img.alt = '';
-  thumb.append(img);
-  if (v.isLive) thumb.append(el('span', 'duration live', 'LIVE'));
-  else if (v.durationSec > 0) thumb.append(el('span', 'duration', duration(v.durationSec)));
+  thumb.append(img, lengthBadge(v) ?? '');
   if (progress != null) {
     const bar = el('div', 'progress');
     const fill = el('div');
@@ -1150,7 +1181,7 @@ function videoCard(v, { progress = null, historyId = null, queue = null } = {}) 
     bar.append(fill);
     thumb.append(bar);
   }
-  if (!v.isLive && !v.isShort && !isTwitch(v)) bindHoverPreview(thumb, img, v);
+  if (!v.isLive && !v.isUpcoming && !v.isShort && !isTwitch(v)) bindHoverPreview(thumb, img, v);
   if (!isTwitch(v)) thumb.append(laterButton(v));
   const body = el('div', 'card-body');
   // Rundes Kanalbild neben dem Titel (wie auf youtube.com) – führt zum Kanal
@@ -1169,8 +1200,7 @@ function videoCard(v, { progress = null, historyId = null, queue = null } = {}) 
     body.append(av);
   }
   const text = el('div', 'card-text');
-  const title = el('div', 'card-title', v.title || 'Video');
-  title.title = v.title || '';
+  const title = el('div', 'card-title');
   text.append(title);
   applyBranding(v, title, img);
   // Kanalname (mit Haken) führt zur Kanalseite, darunter Aufrufe und Alter
@@ -1208,7 +1238,8 @@ function videoCard(v, { progress = null, historyId = null, queue = null } = {}) 
   body.append(text, more);
   card.append(thumb, body);
   card.addEventListener('click', () => {
-    // In einer Playlist: die Playlist ab hier als Warteschlange
+    if (play) return play();
+    // In einer Liste ("Später ansehen"): die Liste ab hier als Warteschlange
     const list = queue ? queue() : null;
     gx.play(toRef(v), list ? list.map(toRef) : null);
     setWatch('full');
@@ -1326,52 +1357,77 @@ async function openPlaylist(id, title = '') {
     state.playlist.items = data.items;
     state.playlist.next = data.next;
     renderPlaylistHead();
-    $('playlistGrid').append(...data.items.map((v) => videoCard(v, { queue: () => state.playlist?.items ?? null })));
+    $('playlistGrid').append(...data.items.map((v) => videoCard(v, { play: () => playInPlaylist(v, [...state.playlist.items]) })));
     $('playlistStatus').textContent = data.items.length ? '' : 'Diese Playlist ist leer';
   } catch (err) {
     if (seq === playlistSeq) $('playlistStatus').textContent = 'Playlist konnte nicht geladen werden: ' + cleanError(err);
   } finally {
     if (seq === playlistSeq) state.playlist.loading = false;
   }
+  if (seq === playlistSeq && state.playlist.play && state.view === 'playlist') return playPlaylist(state.playlist.play.shuffle);
   if (seq === playlistSeq) fillMore(state.playlist, 'view-playlist', loadMorePlaylist);
 }
 
-async function loadMorePlaylist() {
+/** Nächste Seite der Playlist. [now]: auch gleich nach einem Fehlschlag. Gibt true zurück, wenn sie kam. */
+async function loadMorePlaylist({ now = false } = {}) {
   const pl = state.playlist;
-  if (!mayLoadMore(pl)) return;
+  if (now ? !pl?.next || pl.loading : !mayLoadMore(pl)) return false;
   pl.loading = true;
   const seq = playlistSeq;
   let failed = false;
   try {
     const res = await gx.playlistMore(pl.next);
-    if (seq !== playlistSeq) return;
+    if (seq !== playlistSeq) return false;
     const known = new Set(pl.items.map((v) => v.id));
     const fresh = res.items.filter((v) => !known.has(v.id));
     pl.items = [...pl.items, ...fresh];
     pl.next = res.next;
-    $('playlistGrid').append(...fresh.map((v) => videoCard(v, { queue: () => state.playlist?.items ?? null })));
+    $('playlistGrid').append(...fresh.map((v) => videoCard(v, { play: () => playInPlaylist(v, [...state.playlist.items]) })));
   } catch {
     failed = true;
   } finally {
     pl.loading = false;
   }
-  if (seq !== playlistSeq) return;
+  if (seq !== playlistSeq) return false;
   if (failed) retryMore(pl, 'view-playlist', loadMorePlaylist);
   else fillMore(pl, 'view-playlist', loadMorePlaylist);
+  return !failed;
 }
 
 /** Ganze Playlist abspielen (der Reihe nach oder gemischt). */
 function playPlaylist(shuffle = false) {
   const items = [...(state.playlist?.items ?? [])];
-  if (!items.length) return;
+  if (!items.length) {
+    // Lädt noch: gleich danach loslegen
+    if (state.playlist?.loading) state.playlist.play = { shuffle };
+    return;
+  }
   if (shuffle) {
     for (let i = items.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [items[i], items[j]] = [items[j], items[i]];
     }
   }
-  gx.play(toRef(items[0]), items.map(toRef));
+  playInPlaylist(items[0], items, shuffle);
+}
+
+/** [v] mit der Playlist als Warteschlange abspielen. Geladen ist oft erst die erste Seite – der Rest kommt nach. */
+async function playInPlaylist(v, items, shuffle = false) {
+  const pl = state.playlist;
+  gx.play(toRef(v), items.map(toRef));
   setWatch('full');
+  let last = items.at(-1).id;
+  let from = pl.items.length;
+  // Dieselben Seiten wie beim Blättern: So stehen sie auch gleich auf der Playlist-Seite. Ein Mix endet nie
+  while ((pl.next || pl.loading || pl.items.length > from) && state.playlist === pl && !(pl.data?.mix && from >= 100)) {
+    if (pl.loading) await new Promise((r) => setTimeout(r, 200));
+    else if (pl.items.length === from && !(await loadMorePlaylist({ now: true }))) return;
+    const fresh = pl.items.slice(from);
+    if (!fresh.length) continue;
+    from = pl.items.length;
+    if (!(await gx.extendQueue(last, fresh.map(toRef), shuffle))) return;
+    if (!shuffle) last = fresh.at(-1).id;
+  }
 }
 
 function renderPlaylistHead() {
@@ -1433,7 +1489,7 @@ function channelCard(c) {
 }
 
 function toRef(v) {
-  return { id: v.id, title: v.title ?? '', channelName: v.channelName ?? '', channelId: v.channelId ?? null, thumbnail: v.thumbnail ?? null, durationSec: v.durationSec ?? -1, isLive: Boolean(v.isLive) };
+  return { id: v.id, title: originalTitle(v), channelName: v.channelName ?? '', channelId: v.channelId ?? null, thumbnail: v.thumbnail ?? null, durationSec: v.durationSec ?? -1, isLive: Boolean(v.isLive) };
 }
 
 /**
@@ -2001,7 +2057,9 @@ function renderQueue() {
     img.alt = '';
     img.loading = 'lazy';
     const text = el('div', 'q-text');
-    text.append(el('div', 'q-title', v.title || 'Video'), el('div', 'q-meta', [v.channelName, v.durationSec > 0 ? duration(v.durationSec) : '', v.autoplay ? 'Autoplay' : ''].filter(Boolean).join(' • ')));
+    const title = el('div', 'q-title');
+    applyBranding(v, title);
+    text.append(title, el('div', 'q-meta', [v.channelName, v.durationSec > 0 ? duration(v.durationSec) : '', v.autoplay ? 'Autoplay' : ''].filter(Boolean).join(' • ')));
     const rm = el('button', 'icon-btn q-remove');
     rm.title = 'Entfernen';
     rm.append(icon('close'));
@@ -2024,8 +2082,8 @@ let watchedAt = 0;
 async function refreshWatched() {
   if (Date.now() - watchedAt < 60_000) return;
   watchedAt = Date.now();
-  const lib = await gx.library().catch(() => null);
-  if (lib) watchedIds = new Set(lib.history.map((h) => h.video.id));
+  const seen = await gx.history().catch(() => null);
+  if (seen) watchedIds = new Set(seen.map((h) => h.video.id));
 }
 
 function renderRelated() {
@@ -2075,12 +2133,9 @@ function relatedItem(v) {
   img.src = v.thumbnail || `https://i.ytimg.com/vi/${v.id}/mqdefault.jpg`;
   img.alt = '';
   img.loading = 'lazy';
-  thumb.append(img);
-  if (v.isLive) thumb.append(el('span', 'duration live', 'LIVE'));
-  else if (v.durationSec > 0) thumb.append(el('span', 'duration', duration(v.durationSec)));
+  thumb.append(img, lengthBadge(v) ?? '');
   const text = el('div', 'rel-text');
-  const title = el('div', 'rel-title', v.title || 'Video');
-  title.title = v.title || '';
+  const title = el('div', 'rel-title');
   const channel = el('div', 'rel-meta');
   const name = el('span', v.channelId ? 'card-channel' : null, v.channelName || '');
   if (v.channelId) {
@@ -4715,7 +4770,7 @@ async function renderHistoryPage() {
   const all = (await gx.history()).filter((h) => !isTwitch(h.video));
   if (state.view !== 'history') return;
   const q = $('historySearch').value.trim().toLowerCase();
-  const list = q ? all.filter((h) => `${h.video.title} ${h.video.channelName}`.toLowerCase().includes(q)) : all;
+  const list = q ? all.filter((h) => `${h.video.title} ${displayTitle(h.video)} ${h.video.channelName}`.toLowerCase().includes(q)) : all;
   $('btnHistoryClear').hidden = !all.length;
   $('historySearch').hidden = !all.length;
   const parts = [];

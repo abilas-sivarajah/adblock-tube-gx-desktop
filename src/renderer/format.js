@@ -43,7 +43,8 @@ export function relativeTime(ms) {
   ];
   for (const [size, one, many] of steps) {
     const n = Math.floor(diff / size);
-    if (n >= 1) return `vor ${n} ${n === 1 ? one : many}`;
+    // 360 bis 364 Tage: noch kein Jahr, aber auch keine „12 Monate“
+    if (n >= 1) return one === 'Monat' && n > 11 ? 'vor 11 Monaten' : `vor ${n} ${n === 1 ? one : many}`;
   }
   return 'gerade eben';
 }

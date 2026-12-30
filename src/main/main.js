@@ -10,6 +10,7 @@ import * as SponsorBlock from './sponsorblock.js';
 import * as Community from './community.js';
 import * as PoToken from './potoken.js';
 import * as Account from './account.js';
+import { knownTitle, originalTitles } from './titles.js';
 import * as TW from './twitch.js';
 import * as TwitchAccount from './twitch-account.js';
 import * as TwChat from './twitch-extras.js';
@@ -18,7 +19,7 @@ import { isConfiguredHttpProxy, twitchProxyFetch } from './twitch-proxy.js';
 import { CastServer } from './cast-server.js';
 import { powerAction } from './power.js';
 import { Session } from './session.js';
-import { Store, lanAddresses } from './store.js';
+import { Store, asStored, lanAddresses } from './store.js';
 import { isTwitchVideo, sanitizeChannel, sanitizeTwitchChannel, sanitizeVideo } from './protocol.js';
 import { checkForUpdates, installUpdate, setupUpdates, updateStatus } from './updater.js';
 
@@ -107,6 +108,7 @@ async function start() {
   session = new Session({
     autoplay: store.settings.autoplay,
     recentlyWatched: () => store.history.slice(0, 50).map((h) => h.video.id),
+    broken: () => playback.status === 'error',
   });
   session.on('queue', (snap) => {
     send('session:queue', snap);
@@ -371,9 +373,10 @@ function setupMediaHeaders() {
  * Video laden. [exclude]: YouTube-Clients, deren Stream bei diesem Video schon abgelehnt
  * wurde ([fallback] = gleiches Video, nur anderer Client – Details/SponsorBlock bleiben).
  */
-async function loadVideo({ video, startMs, exclude = [], fallback = false, notes = [], resetAttempts = false }) {
+async function loadVideo({ video, startMs, reason = null, exclude = [], fallback = false, notes = [], resetAttempts = false }) {
   const previous = fallback && current?.video.id === video.id ? current : null;
   if (!previous) saveProgress();
+  if (knownTitle(video.id)) video = { ...video, title: knownTitle(video.id) };
   const token = ++loadToken;
   streamAbort?.abort();
   streamAbort = new AbortController();
@@ -412,11 +415,15 @@ async function loadVideo({ video, startMs, exclude = [], fallback = false, notes
     if (current.segments.length || current.sponsor) send('player:segments', { token, segments: current.segments, ...(current.sponsor ?? {}) });
   } else {
     // Details (Titel, ähnliche Videos) und SponsorBlock parallel zum Stream
+    originalTitles([video.id], (u, i) => net.fetch(u, i)).then(() => {
+      const title = knownTitle(video.id);
+      if (token === loadToken && title && title !== current.video.title) updateCurrentVideo(current.video);
+    });
     YT.details(video.id)
       .then((d) => {
         if (token !== loadToken) return;
         session.setRelated(video.id, d.related);
-        store.addRecommendations(d.related);
+        store.addRecommendations(d.related.map(YT.withPublishedAt));
         // Vom laufenden Stand aus ergänzen: der Stream hat inzwischen vielleicht schon etwas nachgetragen
         const v = current.video;
         updateCurrentVideo({ ...v, title: d.title || v.title, channelName: d.channelName || v.channelName, channelId: d.channelId || v.channelId || null, durationSec: d.durationSec > 0 ? d.durationSec : v.durationSec, isLive: d.isLive });
@@ -448,6 +455,14 @@ async function loadVideo({ video, startMs, exclude = [], fallback = false, notes
   } catch (err) {
     if (token !== loadToken || err?.name === 'AbortError') return;
     console.warn('Stream-Fehler', err?.reasons ?? err);
+    // In einer Playlist von selbst oder mit „Weiter“/„Zurück“ hierher gekommen: Gelöschtes und Privates überspringen
+    if (err?.unavailable && ((reason === 'next' && session.hasNext) || (reason === 'previous' && session.index > 0))) {
+      toast(`Übersprungen, nicht verfügbar: ${current.video.title || 'Video'}`);
+      playback = { ...playback, status: 'error' };
+      if (reason === 'next') session.next();
+      else session.previous(0);
+      return;
+    }
     current.error = err?.message ?? 'Video konnte nicht geladen werden';
     playback = { ...playback, status: 'error' };
     setPowerBlock(false);
@@ -896,9 +911,18 @@ async function logout() {
   return Account.status();
 }
 
+/** Zurück: voriges Video – oder, wenn es keins gibt, das laufende an den Anfang. */
+function goBack(positionMs) {
+  // Lädt es noch oder ging es nicht, steht in der Position nur die gemerkte Stelle: gleich zum vorigen
+  const playing = !['loading', 'error'].includes(playback.status);
+  if (!session.previous(playing ? positionMs : 0)) send('player:command', { type: 'seek', positionMs: 0 });
+}
+
 /** Titel/Dauer nachtragen, wenn das Handy nur die ID geschickt hat. */
-function updateCurrentVideo(video) {
-  if (!current || current.video.id !== video.id) return;
+function updateCurrentVideo(update) {
+  if (!current || current.video.id !== update.id) return;
+  // YouTube nennt auch hier den übersetzten Titel
+  const video = { ...update, title: knownTitle(update.id) ?? update.title };
   current.video = video;
   const idx = session.index;
   if (session.items[idx]?.id === video.id) session.items[idx] = { ...session.items[idx], ...video };
@@ -1035,7 +1059,7 @@ function onRemoteCommand(cmd, peer) {
       if (!session.next()) toast('Kein weiteres Video');
       break;
     case 'previous':
-      if (!session.previous(playback.positionMs)) send('player:command', { type: 'seek', positionMs: 0 });
+      goBack(playback.positionMs);
       break;
     case 'autoplay':
       session.setAutoplay(cmd.enabled);
@@ -1113,7 +1137,7 @@ function stateMessage() {
     queueIndex: session.index,
     queueLength: session.items.length,
     hasNext: session.hasNext || (session.autoplay && Boolean(session.nextRelated())),
-    hasPrevious: session.index > 0,
+    hasPrevious: session.hasPrevious,
     autoplay: session.autoplay,
     // Fenster am PC: Vollbild und Bildschirm (zum Umschalten vom Handy)
     fullscreen: Boolean(win && !win.isDestroyed() && win.isFullScreen()),
@@ -1199,14 +1223,14 @@ function setupIpc() {
     broadcastState();
     return s;
   });
-  ipcMain.handle('library:get', () => ({ history: store.history.slice(0, 60), recommendations: store.recommendations.slice(0, 60), shorts: store.shortRecommendations.slice(0, 30), searchHistory: store.searchHistory, twitchSearchHistory: store.twitchSearchHistory, savedPlaylists: store.savedPlaylists }));
+  ipcMain.handle('library:get', () => ({ history: store.history.slice(0, 60).map(asStored), recommendations: store.unseen(store.recommendations).slice(0, 60), shorts: store.unseen(store.shortRecommendations).slice(0, 30), searchHistory: store.searchHistory, twitchSearchHistory: store.twitchSearchHistory, savedPlaylists: store.savedPlaylists }));
   // Seite "Verlauf": mehr Einträge als die Startseite braucht
-  ipcMain.handle('library:history', () => store.history.slice(0, 300));
+  ipcMain.handle('library:history', () => store.history.slice(0, 300).map(asStored));
   ipcMain.handle('library:savePlaylist', (_e, playlist, on) => store.setPlaylistSaved(playlist, on === true));
   // "Später ansehen" – mit dem Stand aus dem Verlauf (wie weit gesehen)
   ipcMain.handle('library:watchLater', () => {
     const seen = new Map(store.history.map((h) => [h.video.id, h]));
-    return store.watchLater.map((w) => ({ ...w, positionMs: seen.get(w.video.id)?.positionMs ?? 0, durationMs: seen.get(w.video.id)?.durationMs ?? 0 }));
+    return store.watchLater.map(asStored).map((w) => ({ ...w, positionMs: seen.get(w.video.id)?.positionMs ?? 0, durationMs: seen.get(w.video.id)?.durationMs ?? 0 }));
   });
   ipcMain.handle('library:setWatchLater', (_e, video, on) => {
     const v = safeVideo(video);
@@ -1241,10 +1265,11 @@ function setupIpc() {
   });
   ipcMain.on('session:jump', (_e, i) => Number.isInteger(i) && session.jump(i));
   ipcMain.on('session:remove', (_e, i) => Number.isInteger(i) && session.remove(i));
-  ipcMain.on('session:next', () => session.next());
-  ipcMain.on('session:previous', (_e, positionMs) => {
-    if (!session.previous(Number(positionMs) || 0)) send('player:command', { type: 'seek', positionMs: 0 });
+  ipcMain.on('session:next', () => {
+    if (!session.next()) toast('Kein weiteres Video');
   });
+  ipcMain.on('session:previous', (_e, positionMs) => goBack(Number(positionMs) || 0));
+  ipcMain.handle('session:extend', (_e, last, videos, shuffle) => session.extend(String(last), (Array.isArray(videos) ? videos : []).map(safeVideo).filter(Boolean), shuffle === true));
   ipcMain.on('session:clearUpcoming', () => session.clearUpcoming());
   ipcMain.on('session:stop', () => session.clear());
   ipcMain.on('session:retry', () => {
@@ -1351,6 +1376,8 @@ function setupIpc() {
   );
   // Community-Dienste nur, wenn eingeschaltet (sonst geht keine Anfrage raus)
   ipcMain.handle('community:branding', (_e, ids) => (store.settings.dearrow ? Community.brandingFor(Array.isArray(ids) ? ids.map(String) : [], (u, i) => net.fetch(u, i)) : {}));
+  // Titel im Original statt in YouTubes Übersetzung
+  ipcMain.handle('yt:titles', (_e, ids) => originalTitles(Array.isArray(ids) ? ids.map(String) : [], (u, i) => net.fetch(u, i)));
   ipcMain.handle('community:votes', (_e, id) => (store.settings.returnDislike ? Community.votes(String(id), (u, i) => net.fetch(u, i)) : null));
   ipcMain.handle('yt:channelMore', (_e, token) => YT.channelMore(String(token)));
   ipcMain.handle('subs:list', () => store.subscriptions);

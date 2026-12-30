@@ -86,6 +86,9 @@ function writeJson(file, data) {
   fs.renameSync(tmp, file);
 }
 
+/** Gemerkter Eintrag (Verlauf, "Später ansehen"): War das Video damals live, ist es das heute nicht mehr. */
+export const asStored = (entry) => (entry.video?.isLive && !String(entry.video.id).startsWith('twitch:') ? { ...entry, video: { ...entry.video, isLive: false, durationSec: -1 } } : entry);
+
 export class Store {
   constructor(dir) {
     this.dir = dir;
@@ -207,6 +210,12 @@ export class Store {
     this.saveLibrarySoon();
   }
 
+  /** Empfehlungen ohne das, was seitdem gesehen wurde – und ohne Livestreams, die ältere Versionen noch merkten. */
+  unseen(list) {
+    const watched = new Set(this.history.map((h) => h.video.id));
+    return list.filter((v) => v?.id && !v.isLive && !watched.has(v.id));
+  }
+
   /** Ähnliche Videos merken – Shorts getrennt (für die Shorts-Reihe der Startseite). */
   addRecommendations(list) {
     const watched = new Set(this.history.slice(0, 100).map((h) => h.video.id));
@@ -214,7 +223,8 @@ export class Store {
       const ids = new Set(add.map((v) => v.id));
       return [...add, ...old.filter((v) => !ids.has(v.id))].slice(0, max);
     };
-    const fresh = (list ?? []).filter((v) => v && !watched.has(v.id));
+    // Livestreams nicht: Die Liste bleibt Wochen, dann sind sie längst vorbei (stünden aber noch mit „LIVE“ da)
+    const fresh = (list ?? []).filter((v) => v && !v.isLive && !v.isUpcoming && !watched.has(v.id));
     this.recommendations = merge(this.recommendations, fresh.filter((v) => !v.isShort).slice(0, 12), MAX_RECOMMENDATIONS);
     this.shortRecommendations = merge(this.shortRecommendations, fresh.filter((v) => v.isShort).slice(0, 10), MAX_SHORT_RECOMMENDATIONS);
     this.saveLibrarySoon();

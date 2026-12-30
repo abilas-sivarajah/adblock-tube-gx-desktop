@@ -41,6 +41,14 @@ test('Online: Suche und Stream (nur mit GXTUBE_ONLINE_TESTS=1)', { skip: !proces
   assert.match(s.manifest, /<MPD/);
 });
 
+test('Online: Gelöschtes Video – zwei Anfragen reichen, Grund auf Deutsch', { skip: !process.env.GXTUBE_ONLINE_TESTS }, async () => {
+  const yt = await import('../src/main/youtube.js');
+  const err = await yt.stream('aaaaaaaaaaa').catch((e) => e);
+  assert.equal(err.unavailable, true);
+  assert.equal(err.reasons.length, 2);
+  assert.match(err.message, /nicht verfügbar/);
+});
+
 test('Clients, die mitten im Video abgelehnt wurden, kommen ans Ende', async () => {
   const yt = await import('../src/main/youtube.js');
   const first = yt.STREAM_CLIENTS[0];
@@ -206,4 +214,82 @@ test('Abo-Feed: Sonderzeichen im Titel (auch hexadezimal) werden lesbar', async 
   const xml = '<feed><entry><yt:videoId>dQw4w9WgXcQ</yt:videoId><title>Rock &#x26; Roll &amp; mehr &#39;live&#39;</title><published>2026-01-01T00:00:00Z</published></entry></feed>';
   const [v] = parseFeed(xml, { id: 'UCuAXFkgsw1L7xaCfnd5JJOw', name: 'Rick' });
   assert.equal(v.title, "Rock & Roll & mehr 'live'");
+});
+
+// Seit Ende 2026 kürzt YouTube die Kacheln – die Texte hier sind so gekommen
+const tile = (rows, badges = [], extra = {}) =>
+  toVideo({
+    type: 'LockupView',
+    content_type: 'VIDEO',
+    content_id: 'dQw4w9WgXcQ',
+    metadata: { title: { text: 'Titel' }, metadata: { metadata_rows: rows.map((r) => ({ metadata_parts: r.map((t) => ({ text: { text: t } })) })) } },
+    content_image: { overlays: [{ badges: badges.map((t) => ({ text: t })) }] },
+    ...extra,
+  });
+
+test('Aufrufe ohne das Wort „Aufrufe“ und kurze Zeiten', () => {
+  const v = tile([['Kanal'], ['1,3 Mio.', 'vor 7 Std.']], ['12:34']);
+  assert.equal(v.channelName, 'Kanal');
+  assert.equal(v.viewsText, '1,3 Mio. Aufrufe');
+  assert.equal(v.publishedText, 'vor 7 Std.');
+  assert.equal(tile([['Kanal'], ['258.684', 'vor 1 Tag']]).viewsText, '258.684 Aufrufe');
+  assert.equal(tile([['Kanal'], ['1', 'vor 2 Min.']]).viewsText, '1 Aufruf');
+  assert.equal(tile([['Kanal'], ['8,4 Mio. Aufrufe', 'vor 2 Jahren']]).viewsText, '8,4 Mio. Aufrufe');
+});
+
+test('Kanalseite: Die Zahl ist kein Kanalname – ein Kanal, der wie eine Zahl heißt, schon', () => {
+  assert.equal(tile([['1591', 'vor 2 Min.']]).channelName, '');
+  const v = tile([['1337'], ['49', 'vor 3 Tagen']]);
+  assert.equal(v.channelName, '1337');
+  assert.equal(v.viewsText, '49 Aufrufe');
+});
+
+test('Geplanter Livestream: Startzeit statt Aufrufen', () => {
+  const v = tile([['tagesschau'], ['5 warten', 'Geplant für: 30.12.26, 19:00']], ['Anstehend']);
+  assert.equal(v.isUpcoming, true);
+  assert.equal(v.isLive, false);
+  assert.equal(v.viewsText, '');
+  assert.equal(v.publishedText, 'Geplant für 30.12.26, 19:00');
+  assert.equal(v.publishedAt, new Date(2026, 11, 30, 19, 0).getTime());
+  const search = toVideo({ type: 'Video', video_id: 'dQw4w9WgXcQ', author: { name: 'X' }, is_upcoming: true, upcoming: new Date(2027, 0, 4, 7, 0) });
+  assert.equal(search.isUpcoming, true);
+  assert.equal(search.publishedText, 'Geplant für 04.01.27, 07:00');
+  assert.equal('isUpcoming' in tile([['Kanal'], ['49', 'vor 3 Tagen']]), false);
+});
+
+test('Shorts: Aufrufe aus der neuen Stelle', async () => {
+  const { withOldTexts } = await import('../src/main/youtube.js');
+  const body = (overlay) => JSON.stringify({ contents: [{ shortsLockupViewModel: { overlayMetadata: overlay } }] });
+  const row = { secondRow: { metadataParts: [{ text: { content: '62.532 Aufrufe' } }, { text: { content: 'vor 5 Std.' } }] } };
+  const got = JSON.parse(withOldTexts(body(row))).contents[0].shortsLockupViewModel.overlayMetadata;
+  assert.equal(got.secondaryText.content, '62.532 Aufrufe · vor 5 Std.');
+  const old = body({ ...row, secondaryText: { content: 'alt' } });
+  assert.equal(JSON.parse(withOldTexts(old)).contents[0].shortsLockupViewModel.overlayMetadata.secondaryText.content, 'alt');
+  assert.equal(withOldTexts('{"kein":"Short"}'), '{"kein":"Short"}');
+});
+
+test('Kurze Zeitangaben zählen für die Sortierung', async () => {
+  const { approxPublished, feedOrder } = await import('../src/main/youtube.js');
+  const now = Date.UTC(2026, 11, 30);
+  assert.equal(approxPublished('vor 7 Std.', now), now - 7 * 36e5);
+  assert.equal(approxPublished('vor 2 Min.', now), now - 2 * 6e4);
+  assert.equal(approxPublished('vor 3 Mon.', now), now - 3 * 2592e6);
+  assert.equal(approxPublished('vor 5 Monaten gestreamt', now), now - 5 * 2592e6);
+  assert.equal(approxPublished('3 yr ago', now), now - 3 * 31536e6);
+  // Abo-Feed: live nach oben, ein Stream in ferner Zukunft nicht
+  const list = [{ n: 'alt', publishedAt: now - 9e8 }, { n: 'fern', isUpcoming: true, publishedAt: now + 9e8 }, { n: 'live', isLive: true, publishedAt: 0 }, { n: 'neu', publishedAt: now - 1e6 }];
+  assert.deepEqual(list.sort((a, b) => feedOrder(b, now) - feedOrder(a, now)).map((v) => v.n), ['live', 'neu', 'alt', 'fern']);
+});
+
+test('Kanalkopf: Abonnenten und Videos in einem Text, nur durch Symbole getrennt', async () => {
+  const { withOldTexts } = await import('../src/main/youtube.js');
+  const icon = (name) => ({ sources: [{ customImageSource: { youtubeIconSource: { clientResource: { icon: name } } } }] });
+  const parts = (content, cut) => {
+    const part = { text: { content, attachmentRuns: cut == null ? undefined : [{ startIndex: cut, length: 0, element: { image: icon('YTICON_OUTLINE_VIDEO_S24') } }] }, leadingIcon: { ytIcon: icon('YTICON_OUTLINE_PERSON2_S24') } };
+    const body = JSON.stringify({ header: { pageHeaderViewModel: { metadata: { contentMetadataViewModel: { metadataRows: [{ metadataParts: [{ text: { content: '@tagesschau' } }, part] }] } } } } });
+    return JSON.parse(withOldTexts(body)).header.pageHeaderViewModel.metadata.contentMetadataViewModel.metadataRows[0].metadataParts.map((p) => p.text.content);
+  };
+  assert.deepEqual(parts('2,31 Mio.38.618', 9), ['@tagesschau', '2,31 Mio. Abonnenten', '38.618 Videos']);
+  assert.deepEqual(parts('11', 1), ['@tagesschau', '1 Abonnent', '1 Video']);
+  assert.deepEqual(parts('2,31 Mio. Abonnenten'), ['@tagesschau', '2,31 Mio. Abonnenten']);
 });

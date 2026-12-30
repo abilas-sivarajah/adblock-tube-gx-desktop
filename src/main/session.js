@@ -3,6 +3,9 @@
 import { EventEmitter } from 'node:events';
 import { MAX_QUEUE } from './protocol.js';
 
+/** So viele abgelöste Warteschlangen merkt sich „Zurück“. */
+const MAX_TRAIL = 50;
+
 /**
  * Ereignisse:
  *  - 'load'  ({ video, startMs, reason })  → Player soll dieses Video laden
@@ -10,8 +13,12 @@ import { MAX_QUEUE } from './protocol.js';
  *  - 'queue' ({ items, index, autoplay })  → Warteschlange hat sich geändert
  */
 export class Session extends EventEmitter {
-  constructor({ autoplay = true, recentlyWatched = () => [] } = {}) {
+  /** [broken]: Ließ sich das laufende Video nicht laden? Dann führt „Zurück“ später nicht wieder dorthin. */
+  constructor({ autoplay = true, recentlyWatched = () => [], broken = () => false } = {}) {
     super();
+    // Was vorher lief – [{ items, index }]: Ein angeklickter Vorschlag ersetzt die ganze Warteschlange
+    this.trail = [];
+    this.broken = broken;
     this.items = [];
     this.index = -1;
     this.autoplay = autoplay;
@@ -25,6 +32,11 @@ export class Session extends EventEmitter {
 
   get hasNext() {
     return this.index >= 0 && this.index < this.items.length - 1;
+  }
+
+  /** Gibt es ein voriges Video – in der Warteschlange oder davor? */
+  get hasPrevious() {
+    return this.index > 0 || this.trail.length > 0;
   }
 
   snapshot() {
@@ -43,8 +55,12 @@ export class Session extends EventEmitter {
 
   /** Video sofort abspielen. Mit Warteschlange (z. B. Playlist) wird sie übernommen. */
   play(video, { queue = null, startMs = null } = {}) {
-    const list = Array.isArray(queue) && queue.length ? queue.slice(0, MAX_QUEUE) : null;
+    const list = Array.isArray(queue) && queue.length ? aroundVideo(queue, video.id) : null;
     const at = list ? list.findIndex((v) => v.id === video.id) : -1;
+    if (this.current && this.current.id !== video.id && !this.broken()) {
+      this.trail.push({ items: this.items, index: this.index });
+      if (this.trail.length > MAX_TRAIL) this.trail.shift();
+    }
     if (list && at >= 0) {
       this.items = list;
       this.index = at;
@@ -73,6 +89,24 @@ export class Session extends EventEmitter {
     this.#changed();
     if (start) this.#load(null, 'next');
     return start ? 'started' : 'queued';
+  }
+
+  /**
+   * Restliche Seiten einer Playlist nachreichen – nur, solange noch diese Playlist in der Warteschlange steht ([last]
+   * ist ihr letzter Eintrag). [shuffle]: unter die noch kommenden mischen. Gibt false zurück, wenn sie nicht mehr passt.
+   */
+  extend(last, videos, shuffle = false) {
+    if (!this.current || !this.items.some((v) => v.id === last)) return false;
+    const have = new Set(this.items.map((v) => v.id));
+    const fresh = videos.filter((v) => !have.has(v.id)).slice(0, Math.max(0, MAX_QUEUE - this.items.length));
+    if (!fresh.length) return this.items.length < MAX_QUEUE;
+    if (shuffle) {
+      for (const v of fresh) this.items.splice(this.index + 1 + Math.floor(Math.random() * (this.items.length - this.index)), 0, v);
+    } else {
+      this.items.splice(this.items.findIndex((v) => v.id === last) + 1, 0, ...fresh);
+    }
+    this.#changed();
+    return this.items.length < MAX_QUEUE;
   }
 
   jump(index) {
@@ -109,6 +143,7 @@ export class Session extends EventEmitter {
   }
 
   clear() {
+    this.trail = [];
     this.items = [];
     this.index = -1;
     this.#changed();
@@ -128,8 +163,9 @@ export class Session extends EventEmitter {
   nextRelated() {
     const cur = this.current;
     if (!cur || this.related.id !== cur.id) return null;
-    const recent = new Set([...this.recentlyWatched(), ...this.items.map((v) => v.id)]);
-    const ok = (v) => v && !v.isLive && !v.isShort && v.durationSec !== 0;
+    // Der Verlauf kann ausgeschaltet sein – dann weiß nur [trail], was gerade erst lief
+    const recent = new Set([...this.recentlyWatched(), ...this.items.map((v) => v.id), ...this.trail.map((t) => t.items[t.index]?.id)]);
+    const ok = (v) => v && !v.isLive && !v.isUpcoming && !v.isShort && v.durationSec !== 0;
     return this.related.list.find((v) => ok(v) && !recent.has(v.id)) ?? this.related.list.find((v) => ok(v) && v.id !== cur.id) ?? null;
   }
 
@@ -156,12 +192,27 @@ export class Session extends EventEmitter {
     return true;
   }
 
-  /** Zurück: nach 5 Sekunden an den Anfang, sonst vorheriges Video. Gibt true zurück, wenn neu geladen wird. */
+  /**
+   * Zurück. In einer Warteschlange (Playlist) nach 5 Sekunden erst an den Anfang, sonst zum vorigen Eintrag. Hat
+   * Autoplay das laufende Video geholt oder gibt es keinen vorigen Eintrag, gleich zu dem Video, das vorher lief.
+   * Gibt true zurück, wenn neu geladen wird – sonst soll das laufende an den Anfang.
+   */
   previous(positionMs = 0) {
-    if (positionMs > 5000 || this.index <= 0) return false;
-    this.index--;
+    if (this.index > 0) {
+      const auto = this.current.autoplay === true;
+      if (positionMs > 5000 && !auto) return false;
+      this.index--;
+      this.#changed();
+      this.#load(auto ? null : 0, 'previous');
+      return true;
+    }
+    const before = this.trail.pop();
+    if (!before) return false;
+    this.items = before.items;
+    this.index = before.index;
     this.#changed();
-    this.#load(0, 'previous');
+    // Weiter, wo man war (gemerkte Stelle)
+    this.#load(null, 'previous');
     return true;
   }
 
@@ -171,4 +222,12 @@ export class Session extends EventEmitter {
     if (this.autoplay) return this.next();
     return false;
   }
+}
+
+/** Höchstens MAX_QUEUE Einträge – bei einer längeren Playlist die um das gewählte Video, sonst fehlte es darin. */
+function aroundVideo(queue, id) {
+  if (queue.length <= MAX_QUEUE) return queue.slice();
+  const at = queue.findIndex((v) => v.id === id);
+  const from = Math.min(Math.max(0, at - 50), queue.length - MAX_QUEUE);
+  return queue.slice(from, from + MAX_QUEUE);
 }

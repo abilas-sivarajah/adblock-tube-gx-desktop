@@ -87,7 +87,7 @@ einer Warteschlange gemischt sein.
 | `jump` | `index` | Video aus der Warteschlange abspielen |
 | `remove` | `index` | Aus der Warteschlange entfernen |
 | `clearQueue` | – | Alles außer dem laufenden Video entfernen |
-| `next` / `previous` | – | Weiter / zurück (zurück springt nach 5 s erst an den Anfang, wie bei YouTube) |
+| `next` / `previous` | – | Weiter / zurück. Zurück springt in einer Playlist nach 5 s erst an den Anfang, wie bei YouTube. Am Anfang der Warteschlange führt es zu dem, was vorher lief: Ein angeklickter Vorschlag ersetzt die Warteschlange, der PC merkt sich die alte. `hasPrevious` im Zustand sagt, ob es etwas gibt |
 | `pause` / `resume` / `toggle` | – | Wiedergabe |
 | `seek` | `positionMs` | Springen |
 | `seekBy` | `deltaMs` | ±Sekunden |
